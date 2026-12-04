@@ -183,7 +183,14 @@ void mme_gn_handle_sgsn_context_request(
 
     if (req->imsi.presence) {
         char imsi_bcd[OGS_MAX_IMSI_BCD_LEN+1];
-        ogs_buffer_to_bcd(req->imsi.data, req->imsi.len, imsi_bcd);
+        if (!ogs_buffer_to_bcd(req->imsi.data, req->imsi.len,
+                    imsi_bcd, sizeof(imsi_bcd))) {
+            ogs_warn("[Gn] Rx SGSN Context Request with invalid IMSI "
+                    "[len:%d]!", req->imsi.len);
+            mme_gtp1_send_sgsn_context_response(
+                    NULL, OGS_GTP1_CAUSE_MANDATORY_IE_INCORRECT, xact);
+            return;
+        }
         ogs_debug("    IMSI[%s]", imsi_bcd);
         mme_ue = mme_ue_find_by_imsi(req->imsi.data, req->imsi.len);
         if (!mme_ue)
@@ -247,13 +254,28 @@ static mme_sess_t *mme_ue_session_from_gtp1_pdp_ctx(mme_ue_t *mme_ue, const ogs_
     mme_sess_t *sess = NULL;
     mme_bearer_t *bearer = NULL;
     const ogs_gtp1_qos_profile_decoded_t *qos_pdec = &gtp1_pdp_ctx->qos_sub;
-    uint8_t pti = 1; /* Default PTI : 1 */
     uint8_t qci = 0;
     ogs_session_t *ogs_sess;
 
     ogs_sess = mme_session_find_by_apn(mme_ue, gtp1_pdp_ctx->apn);
+    if (!ogs_sess && mme_ue->num_of_session >= OGS_MAX_NUM_OF_SESS) {
+        ogs_error("No room for Gn APN [%s]", gtp1_pdp_ctx->apn);
+        return NULL;
+    }
+
+    /* A PTI identifies a NAS procedure. Use the APN to find a retained PDN. */
+    sess = mme_sess_find_by_apn(mme_ue, gtp1_pdp_ctx->apn);
+    if (!sess) {
+        sess = mme_sess_add(mme_ue,
+                OGS_NAS_PROCEDURE_TRANSACTION_IDENTITY_UNASSIGNED);
+        if (!sess) {
+            ogs_error("[%s] Failed to restore Gn session for APN [%s]",
+                    mme_ue->imsi_bcd, gtp1_pdp_ctx->apn);
+            return NULL;
+        }
+    }
+
     if (!ogs_sess) {
-        ogs_assert(mme_ue->num_of_session < OGS_MAX_NUM_OF_SESS);
         ogs_sess = &mme_ue->session[mme_ue->num_of_session];
         mme_ue->num_of_session++;
         ogs_sess->name = ogs_strdup(gtp1_pdp_ctx->apn);
@@ -274,13 +296,9 @@ static mme_sess_t *mme_ue_session_from_gtp1_pdp_ctx(mme_ue_t *mme_ue, const ogs_
         ogs_sess->ambr.uplink = qos_pdec->dec_mbr_kbps_ul * 1000;
     }
 
-    sess = mme_sess_find_by_pti(mme_ue, pti);
-    if (!sess) {
-        sess = mme_sess_add(mme_ue, pti);
-        ogs_assert(sess);
-    }
-
-    sess->session = ogs_sess;
+    mme_sess_set_session(sess, ogs_sess);
+    if (!sess->session->session_type)
+        sess->session->session_type = gtp1_pdp_ctx->pdp_type_num[0];
     sess->pgw_s5c_teid = gtp1_pdp_ctx->ul_teic;
     sess->pgw_s5c_ip = gtp1_pdp_ctx->ggsn_address_c;
     ogs_ip_to_paa(&gtp1_pdp_ctx->pdp_address[0], &sess->paa);
@@ -379,10 +397,14 @@ int mme_gn_handle_sgsn_context_response(
         goto nack_and_reject;
     }
 
-    ogs_buffer_to_bcd(resp->imsi.data, resp->imsi.len, imsi_bcd);
+    if (!ogs_buffer_to_bcd(resp->imsi.data, resp->imsi.len,
+                imsi_bcd, sizeof(imsi_bcd))) {
+        ogs_error("[Gn] Rx SGSN Context Response with invalid IMSI [len:%d]!",
+                resp->imsi.len);
+        gtp1_cause = OGS_GTP1_CAUSE_MANDATORY_IE_INCORRECT;
+        goto nack_and_reject;
+    }
     ogs_info("    IMSI[%s]", imsi_bcd);
-    mme_ue_set_imsi(mme_ue, imsi_bcd,
-            MME_UE_IMSI_FROM_SGSN_CONTEXT_RESPONSE);
 
     if (!resp->tunnel_endpoint_identifier_control_plane.presence) {
         ogs_error("[Gn] Rx SGSN Context Response with no Tunnel Endpoint Identifier Control Plane!");
@@ -418,6 +440,10 @@ int mme_gn_handle_sgsn_context_response(
         goto nack_and_reject;
     }
 
+    /* Binding the IMSI can transfer sessions from the old UE context. */
+    mme_ue_set_imsi(mme_ue, imsi_bcd,
+            MME_UE_IMSI_FROM_SGSN_CONTEXT_RESPONSE);
+
     if (gtp1_mm_ctx.imeisv_len > 0) {
         memcpy(&mme_ue->nas_mobile_identity_imeisv, &gtp1_mm_ctx.imeisv[0],
                ogs_min(gtp1_mm_ctx.imeisv_len, sizeof(mme_ue->nas_mobile_identity_imeisv)));
@@ -432,6 +458,8 @@ int mme_gn_handle_sgsn_context_response(
              ogs_min(gtp1_mm_ctx.ms_network_capability_len, sizeof(mme_ue->ms_network_capability) - 1));
     /* TODO: how to fill first byte of mme_ue->ms_network_capability ? */
 
+    /* The KASME derived from the SGSN context is a mapped EPS context. */
+    mme_ue->nas_eps.mme.tsc = 1;
     mme_ue->nas_eps.mme.ksi = gtp1_mm_ctx.ksi;
     /* 3GPP TS 33.401 A.10, A.11: */
     mme_ue->noncemme = ogs_random32();
@@ -454,8 +482,7 @@ int mme_gn_handle_sgsn_context_response(
         gtp1_cause = OGS_GTP1_CAUSE_SYSTEM_FAILURE;
         goto nack_and_reject;
     }
-    /* Store sess id to be able to retrieve it later on from xact: */
-    xact->data = OGS_UINT_TO_POINTER(sess->pti);
+    xact->data = OGS_UINT_TO_POINTER(sess->id);
 
     return ret_cause;
 
@@ -578,7 +605,11 @@ void mme_gn_handle_ran_information_relay(
         goto cleanup;
     }
 
-    ogs_s1ap_ENB_ID_to_uint32(global_ENB_ID->eNB_ID, &target_enb_id);
+    if (ogs_s1ap_ENB_ID_to_uint32(
+                global_ENB_ID->eNB_ID, &target_enb_id) != OGS_OK) {
+        ogs_warn("[Gn] Rx RAN Information Relay: invalid or unsupported eNB-ID");
+        goto cleanup;
+    }
 
     ogs_debug("    Target : ENB_ID[%s:%d], TAC[%d]",
               global_ENB_ID->eNB_ID->present ==

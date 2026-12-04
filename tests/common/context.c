@@ -28,6 +28,8 @@ static OGS_POOL(test_bearer_pool, test_bearer_t);
 
 static int context_initialized = 0;
 
+static int test_db_remove_eir_fixture(test_ue_t *test_ue);
+
 void test_context_init(void)
 {
     int rv;
@@ -184,20 +186,29 @@ int test_context_parse_config(void)
     ogs_yaml_iter_init(&root_iter, document);
     while (ogs_yaml_iter_next(&root_iter)) {
         const char *root_key = ogs_yaml_iter_key(&root_iter);
-        ogs_assert(root_key);
+        if (!root_key) {
+            ogs_error("Invalid top-level configuration key");
+            return OGS_ERROR;
+        }
 
         if (!strcmp(root_key, "amf")) {
             ogs_yaml_iter_t amf_iter;
             ogs_yaml_iter_recurse(&root_iter, &amf_iter);
             while (ogs_yaml_iter_next(&amf_iter)) {
                 const char *amf_key = ogs_yaml_iter_key(&amf_iter);
-                ogs_assert(amf_key);
+                if (!amf_key) {
+                    ogs_error("Invalid key in amf");
+                    return OGS_ERROR;
+                }
                 if (!strcmp(amf_key, "ngap")) {
                     ogs_yaml_iter_t ngap_iter;
                     ogs_yaml_iter_recurse(&amf_iter, &ngap_iter);
                     while (ogs_yaml_iter_next(&ngap_iter)) {
                         const char *ngap_key = ogs_yaml_iter_key(&ngap_iter);
-                        ogs_assert(ngap_key);
+                        if (!ngap_key) {
+                            ogs_error("Invalid key in amf.ngap");
+                            return OGS_ERROR;
+                        }
                         if (!strcmp(ngap_key, "server")) {
                             ogs_yaml_iter_t server_iter, server_array;
                             ogs_yaml_iter_recurse(&ngap_iter, &server_array);
@@ -231,11 +242,20 @@ int test_context_parse_config(void)
                                 while (ogs_yaml_iter_next(&server_iter)) {
                                     const char *server_key =
                                         ogs_yaml_iter_key(&server_iter);
-                                    ogs_assert(server_key);
+                                    if (!server_key) {
+                                        ogs_error("Invalid key in "
+                                                "amf.ngap.server");
+                                        return OGS_ERROR;
+                                    }
                                     if (!strcmp(server_key, "family")) {
                                         const char *v =
                                             ogs_yaml_iter_value(&server_iter);
-                                        if (v) family = atoi(v);
+                                        if (!v) {
+                                            ogs_error("Invalid "
+                                                    "amf.ngap.server.family");
+                                            return OGS_ERROR;
+                                        }
+                                        family = atoi(v);
                                         if (family != AF_UNSPEC &&
                                             family != AF_INET &&
                                             family != AF_INET6) {
@@ -248,11 +268,13 @@ int test_context_parse_config(void)
                                         }
                                     } else if (!strcmp(server_key, "address")) {
                                         ogs_yaml_iter_t hostname_iter;
-                                        ogs_yaml_iter_recurse(
-                                                &server_iter, &hostname_iter);
-                                        ogs_assert(ogs_yaml_iter_type(
-                                                    &hostname_iter) !=
-                                                YAML_MAPPING_NODE);
+                                        if (ogs_yaml_iter_recurse_values(
+                                                &server_iter, &hostname_iter) !=
+                                                OGS_OK) {
+                                            ogs_error("Invalid "
+                                                    "amf.ngap.server.address");
+                                            return OGS_ERROR;
+                                        }
 
                                         do {
                                             if (ogs_yaml_iter_type(
@@ -275,9 +297,19 @@ int test_context_parse_config(void)
                                     } else if (!strcmp(server_key, "port")) {
                                         const char *v =
                                             ogs_yaml_iter_value(&server_iter);
-                                        if (v) port = atoi(v);
+                                        if (!v) {
+                                            ogs_error("Invalid "
+                                                    "amf.ngap.server.port");
+                                            return OGS_ERROR;
+                                        }
+                                        port = atoi(v);
                                     } else if (!strcmp(server_key, "dev")) {
                                         dev = ogs_yaml_iter_value(&server_iter);
+                                        if (!dev) {
+                                            ogs_error("Invalid "
+                                                    "amf.ngap.server.dev");
+                                            return OGS_ERROR;
+                                        }
                                     } else if (!strcmp(server_key, "option")) {
                                         rv = ogs_app_parse_sockopt_config(
                                                 &server_iter, &option);
@@ -373,7 +405,10 @@ int test_context_parse_config(void)
 
                         while (ogs_yaml_iter_next(&tai_iter)) {
                             const char *tai_key = ogs_yaml_iter_key(&tai_iter);
-                            ogs_assert(tai_key);
+                            if (!tai_key) {
+                                ogs_error("Invalid key in amf.tai");
+                                return OGS_ERROR;
+                            }
                             if (!strcmp(tai_key, "plmn_id")) {
                                 ogs_yaml_iter_t plmn_id_iter;
 
@@ -381,20 +416,36 @@ int test_context_parse_config(void)
                                 while (ogs_yaml_iter_next(&plmn_id_iter)) {
                                     const char *plmn_id_key =
                                         ogs_yaml_iter_key(&plmn_id_iter);
-                                    ogs_assert(plmn_id_key);
+                                    if (!plmn_id_key) {
+                                        ogs_error("Invalid key in "
+                                                "amf.tai.plmn_id");
+                                        return OGS_ERROR;
+                                    }
                                     if (!strcmp(plmn_id_key, "mcc")) {
                                         mcc = ogs_yaml_iter_value(
                                                 &plmn_id_iter);
+                                        if (!mcc) {
+                                            ogs_error("Invalid "
+                                                    "amf.tai.plmn_id.mcc");
+                                            return OGS_ERROR;
+                                        }
                                     } else if (!strcmp(plmn_id_key, "mnc")) {
                                         mnc = ogs_yaml_iter_value(
                                                 &plmn_id_iter);
+                                        if (!mnc) {
+                                            ogs_error("Invalid "
+                                                    "amf.tai.plmn_id.mnc");
+                                            return OGS_ERROR;
+                                        }
                                     }
                                 }
                             } else if (!strcmp(tai_key, "tac")) {
                                 ogs_yaml_iter_t tac_iter;
-                                ogs_yaml_iter_recurse(&tai_iter, &tac_iter);
-                                ogs_assert(ogs_yaml_iter_type(&tac_iter) !=
-                                            YAML_MAPPING_NODE);
+                                if (ogs_yaml_iter_recurse_values(
+                                        &tai_iter, &tac_iter) != OGS_OK) {
+                                    ogs_error("Invalid amf.tai.tac");
+                                    return OGS_ERROR;
+                                }
                                 do {
                                     char *v = NULL;
                                     char *low = NULL, *high = NULL;
@@ -545,7 +596,10 @@ int test_context_parse_config(void)
                         while (ogs_yaml_iter_next(&plmn_support_iter)) {
                             const char *plmn_support_key =
                                 ogs_yaml_iter_key(&plmn_support_iter);
-                            ogs_assert(plmn_support_key);
+                            if (!plmn_support_key) {
+                                ogs_error("Invalid key in amf.plmn_support");
+                                return OGS_ERROR;
+                            }
                             if (!strcmp(plmn_support_key, "plmn_id")) {
                                 ogs_yaml_iter_t plmn_id_iter;
 
@@ -554,13 +608,27 @@ int test_context_parse_config(void)
                                 while (ogs_yaml_iter_next(&plmn_id_iter)) {
                                     const char *plmn_id_key =
                                         ogs_yaml_iter_key(&plmn_id_iter);
-                                    ogs_assert(plmn_id_key);
+                                    if (!plmn_id_key) {
+                                        ogs_error("Invalid key in "
+                                            "amf.plmn_support.plmn_id");
+                                        return OGS_ERROR;
+                                    }
                                     if (!strcmp(plmn_id_key, "mcc")) {
                                         mcc = ogs_yaml_iter_value(
                                                 &plmn_id_iter);
+                                        if (!mcc) {
+                                            ogs_error("Invalid "
+                                                "amf.plmn_support.plmn_id.mcc");
+                                            return OGS_ERROR;
+                                        }
                                     } else if (!strcmp(plmn_id_key, "mnc")) {
                                         mnc = ogs_yaml_iter_value(
                                                 &plmn_id_iter);
+                                        if (!mnc) {
+                                            ogs_error("Invalid "
+                                                "amf.plmn_support.plmn_id.mnc");
+                                            return OGS_ERROR;
+                                        }
                                     }
                                 }
 
@@ -611,14 +679,30 @@ int test_context_parse_config(void)
                                     while (ogs_yaml_iter_next(&s_nssai_iter)) {
                                         const char *s_nssai_key =
                                             ogs_yaml_iter_key(&s_nssai_iter);
-                                        ogs_assert(s_nssai_key);
+                                        if (!s_nssai_key) {
+                                            ogs_error("Invalid key in "
+                                                "amf.plmn_support.s_nssai");
+                                            return OGS_ERROR;
+                                        }
                                         if (!strcmp(s_nssai_key, "sst")) {
                                             sst = ogs_yaml_iter_value(
                                                     &s_nssai_iter);
+                                            if (!sst) {
+                                                ogs_error("Invalid "
+                                                        "amf.plmn_support."
+                                                        "s_nssai.sst");
+                                                return OGS_ERROR;
+                                            }
                                         } else if (!strcmp(
                                                     s_nssai_key, "sd")) {
                                             sd = ogs_yaml_iter_value(
                                                     &s_nssai_iter);
+                                            if (!sd) {
+                                                ogs_error("Invalid "
+                                                        "amf.plmn_support."
+                                                        "s_nssai.sd");
+                                                return OGS_ERROR;
+                                            }
                                         }
                                     }
 
@@ -672,13 +756,19 @@ int test_context_parse_config(void)
             ogs_yaml_iter_recurse(&root_iter, &mme_iter);
             while (ogs_yaml_iter_next(&mme_iter)) {
                 const char *mme_key = ogs_yaml_iter_key(&mme_iter);
-                ogs_assert(mme_key);
+                if (!mme_key) {
+                    ogs_error("Invalid key in mme");
+                    return OGS_ERROR;
+                }
                 if (!strcmp(mme_key, "s1ap")) {
                     ogs_yaml_iter_t s1ap_iter;
                     ogs_yaml_iter_recurse(&mme_iter, &s1ap_iter);
                     while (ogs_yaml_iter_next(&s1ap_iter)) {
                         const char *s1ap_key = ogs_yaml_iter_key(&s1ap_iter);
-                        ogs_assert(s1ap_key);
+                        if (!s1ap_key) {
+                            ogs_error("Invalid key in mme.s1ap");
+                            return OGS_ERROR;
+                        }
                         if (!strcmp(s1ap_key, "server")) {
                             ogs_yaml_iter_t server_iter, server_array;
                             ogs_yaml_iter_recurse(&s1ap_iter, &server_array);
@@ -712,11 +802,20 @@ int test_context_parse_config(void)
                                 while (ogs_yaml_iter_next(&server_iter)) {
                                     const char *server_key =
                                         ogs_yaml_iter_key(&server_iter);
-                                    ogs_assert(server_key);
+                                    if (!server_key) {
+                                        ogs_error("Invalid key in "
+                                                "mme.s1ap.server");
+                                        return OGS_ERROR;
+                                    }
                                     if (!strcmp(server_key, "family")) {
                                         const char *v =
                                             ogs_yaml_iter_value(&server_iter);
-                                        if (v) family = atoi(v);
+                                        if (!v) {
+                                            ogs_error("Invalid "
+                                                    "mme.s1ap.server.family");
+                                            return OGS_ERROR;
+                                        }
+                                        family = atoi(v);
                                         if (family != AF_UNSPEC &&
                                             family != AF_INET &&
                                             family != AF_INET6) {
@@ -729,11 +828,13 @@ int test_context_parse_config(void)
                                         }
                                     } else if (!strcmp(server_key, "address")) {
                                         ogs_yaml_iter_t hostname_iter;
-                                        ogs_yaml_iter_recurse(
-                                                &server_iter, &hostname_iter);
-                                        ogs_assert(ogs_yaml_iter_type(
-                                                &hostname_iter) !=
-                                            YAML_MAPPING_NODE);
+                                        if (ogs_yaml_iter_recurse_values(
+                                                &server_iter, &hostname_iter) !=
+                                                OGS_OK) {
+                                            ogs_error("Invalid "
+                                                    "mme.s1ap.server.address");
+                                            return OGS_ERROR;
+                                        }
 
                                         do {
                                             if (ogs_yaml_iter_type(
@@ -755,9 +856,19 @@ int test_context_parse_config(void)
                                     } else if (!strcmp(server_key, "port")) {
                                         const char *v =
                                             ogs_yaml_iter_value(&server_iter);
-                                        if (v) port = atoi(v);
+                                        if (!v) {
+                                            ogs_error("Invalid "
+                                                    "mme.s1ap.server.port");
+                                            return OGS_ERROR;
+                                        }
+                                        port = atoi(v);
                                     } else if (!strcmp(server_key, "dev")) {
                                         dev = ogs_yaml_iter_value(&server_iter);
+                                        if (!dev) {
+                                            ogs_error("Invalid "
+                                                    "mme.s1ap.server.dev");
+                                            return OGS_ERROR;
+                                        }
                                     } else if (!strcmp(server_key, "option")) {
                                         rv = ogs_app_parse_sockopt_config(
                                                 &server_iter, &option);
@@ -850,7 +961,10 @@ int test_context_parse_config(void)
 
                         while (ogs_yaml_iter_next(&tai_iter)) {
                             const char *tai_key = ogs_yaml_iter_key(&tai_iter);
-                            ogs_assert(tai_key);
+                            if (!tai_key) {
+                                ogs_error("Invalid key in mme.tai");
+                                return OGS_ERROR;
+                            }
                             if (!strcmp(tai_key, "plmn_id")) {
                                 ogs_yaml_iter_t plmn_id_iter;
 
@@ -858,20 +972,36 @@ int test_context_parse_config(void)
                                 while (ogs_yaml_iter_next(&plmn_id_iter)) {
                                     const char *plmn_id_key =
                                         ogs_yaml_iter_key(&plmn_id_iter);
-                                    ogs_assert(plmn_id_key);
+                                    if (!plmn_id_key) {
+                                        ogs_error("Invalid key in "
+                                                "mme.tai.plmn_id");
+                                        return OGS_ERROR;
+                                    }
                                     if (!strcmp(plmn_id_key, "mcc")) {
                                         mcc = ogs_yaml_iter_value(
                                                 &plmn_id_iter);
+                                        if (!mcc) {
+                                            ogs_error("Invalid "
+                                                    "mme.tai.plmn_id.mcc");
+                                            return OGS_ERROR;
+                                        }
                                     } else if (!strcmp(plmn_id_key, "mnc")) {
                                         mnc = ogs_yaml_iter_value(
                                                 &plmn_id_iter);
+                                        if (!mnc) {
+                                            ogs_error("Invalid "
+                                                    "mme.tai.plmn_id.mnc");
+                                            return OGS_ERROR;
+                                        }
                                     }
                                 }
                             } else if (!strcmp(tai_key, "tac")) {
                                 ogs_yaml_iter_t tac_iter;
-                                ogs_yaml_iter_recurse(&tai_iter, &tac_iter);
-                                ogs_assert(ogs_yaml_iter_type(&tac_iter) !=
-                                            YAML_MAPPING_NODE);
+                                if (ogs_yaml_iter_recurse_values(
+                                        &tai_iter, &tac_iter) != OGS_OK) {
+                                    ogs_error("Invalid mme.tai.tac");
+                                    return OGS_ERROR;
+                                }
                                 do {
                                     char *v = NULL;
                                     char *low = NULL, *high = NULL;
@@ -1026,6 +1156,26 @@ static void test_ue_set_mobile_identity(test_ue_t *test_ue,
             scheme_output_string, strlen(scheme_output_string),
             scheme_output, scheme_output_size);
     ogs_assert(scheme_output_size);
+
+    /* Ordinary test identities use a zero-padded ten-digit MSIN. A three-
+     * digit MNC leaves room for only nine digits in a 15-digit IMSI. Adapt
+     * that padding without changing encrypted or intentionally invalid IDs. */
+    if (mobile_identity_suci->h.type == OGS_NAS_5GS_MOBILE_IDENTITY_SUCI &&
+            mobile_identity_suci->h.supi_format == OGS_NAS_5GS_SUPI_FORMAT_IMSI &&
+            mobile_identity_suci->protection_scheme_id ==
+                OGS_PROTECTION_SCHEME_NULL && scheme_output_size == 5) {
+        ogs_plmn_id_t plmn_id;
+        char msin[11];
+        int encoded_size;
+
+        ogs_nas_to_plmn_id(&plmn_id, &mobile_identity_suci->nas_plmn_id);
+        ogs_buffer_to_bcd(scheme_output, scheme_output_size, msin, sizeof(msin));
+        if (ogs_plmn_id_mnc_len(&plmn_id) == 3 && strlen(msin) == 10 &&
+                msin[0] == '0' && ogs_bcd_string_is_valid(msin, 10)) {
+            ogs_bcd_to_buffer(msin + 1, scheme_output, &encoded_size);
+            ogs_assert(encoded_size == scheme_output_size);
+        }
+    }
 
     mobile_identity = &test_ue->mobile_identity;
 
@@ -1199,6 +1349,7 @@ void test_ue_remove(test_ue_t *test_ue)
 {
     ogs_assert(test_ue);
 
+    ogs_assert(test_db_remove_eir_fixture(test_ue) == OGS_OK);
     ogs_list_remove(&self.test_ue_list, test_ue);
 
     if (test_ue->mobile_identity.buffer)
@@ -1461,12 +1612,145 @@ test_bearer_t *test_qos_flow_find_by_qfi(test_sess_t *sess, uint8_t qfi)
     return NULL;
 }
 
-int test_db_insert_ue(test_ue_t *test_ue, bson_t *doc)
+static int64_t test_db_count(mongoc_collection_t *collection,
+        const bson_t *query, bson_error_t *error)
+{
+#if MONGOC_CHECK_VERSION(1, 11, 0)
+    return mongoc_collection_count_documents(
+            collection, query, NULL, NULL, NULL, error);
+#else
+    return mongoc_collection_count(
+            collection, MONGOC_QUERY_NONE, query, 0, 0, NULL, error);
+#endif
+}
+
+static int test_db_remove_eir_fixture(test_ue_t *test_ue)
+{
+    test_ue_t *other;
+    bson_t *query;
+    bson_error_t error;
+
+    if (!test_ue->eir_fixture_id)
+        return OGS_OK;
+
+    /* Two local UE contexts can refer to the same subscriber/equipment pair.
+     * Keep its record until the last owning context is removed. */
+    ogs_list_for_each(&self.test_ue_list, other) {
+        if (other != test_ue && other->eir_fixture_id &&
+                !strcmp(other->eir_fixture_id, test_ue->eir_fixture_id)) {
+            ogs_free(test_ue->eir_fixture_id);
+            test_ue->eir_fixture_id = NULL;
+            return OGS_OK;
+        }
+    }
+
+    query = BCON_NEW("_id", BCON_UTF8(test_ue->eir_fixture_id));
+    if (!mongoc_collection_delete_one(ogs_mongoc()->collection.eir,
+                query, NULL, NULL, &error)) {
+        ogs_error("Cannot remove test EIR fixture: %s", error.message);
+        bson_destroy(query);
+        return OGS_ERROR;
+    }
+    bson_destroy(query);
+    ogs_free(test_ue->eir_fixture_id);
+    test_ue->eir_fixture_id = NULL;
+    return OGS_OK;
+}
+
+int test_db_cleanup_eir(void)
+{
+    test_ue_t *test_ue;
+    int rv = OGS_OK;
+
+    if (!context_initialized)
+        return OGS_OK;
+    ogs_list_for_each(&self.test_ue_list, test_ue) {
+        if (test_db_remove_eir_fixture(test_ue) != OGS_OK)
+            rv = OGS_ERROR;
+    }
+    return rv;
+}
+
+static int test_db_insert_eir_fixture(test_ue_t *test_ue)
+{
+    char imeisv[OGS_MAX_IMEISV_BCD_LEN + 1];
+    char *pei, *id;
+    bson_t *query, *update, *opts;
+    bson_error_t error;
+    int64_t count;
+    bool inserted;
+
+    if (!test_ue->supi || ogs_nas_imeisv_to_bcd(
+                &test_ue->mobile_identity_imeisv,
+                sizeof(test_ue->mobile_identity_imeisv), imeisv) != OGS_OK ||
+            !ogs_bcd_string_is_valid(imeisv, OGS_MAX_IMEISV_BCD_LEN)) {
+        ogs_error("Cannot provision equipment for an invalid test UE identity");
+        return OGS_ERROR;
+    }
+
+    pei = ogs_msprintf("imeisv-%s", imeisv);
+    ogs_assert(pei);
+    /* Stable ownership lets an interrupted run recover only its own pair. */
+    id = ogs_msprintf("open5gs-test-eir:%s:%s", pei, test_ue->supi);
+    ogs_assert(id);
+    if (test_ue->eir_fixture_id && strcmp(test_ue->eir_fixture_id, id)) {
+        ogs_error("Remove the previous test EIR fixture before changing identity");
+        ogs_free(id);
+        ogs_free(pei);
+        return OGS_ERROR;
+    }
+
+    /* Never replace another fixture or an operator's subscriber-specific
+     * record, even when the collection has no unique index yet. */
+    query = BCON_NEW("pei", BCON_UTF8(pei),
+            "supi", BCON_UTF8(test_ue->supi),
+            "_id", "{", "$ne", BCON_UTF8(id), "}");
+    count = test_db_count(ogs_mongoc()->collection.eir, query, &error);
+    bson_destroy(query);
+    if (count != 0) {
+        if (count < 0)
+            ogs_error("Cannot inspect test EIR fixture: %s", error.message);
+        else
+            ogs_warn("An unowned EIR record already exists for [%s,%s]",
+                    pei, test_ue->supi);
+        ogs_free(id);
+        ogs_free(pei);
+        return OGS_ERROR;
+    }
+
+    query = BCON_NEW("_id", BCON_UTF8(id));
+    update = BCON_NEW("$set", "{", "pei", BCON_UTF8(pei),
+            "supi", BCON_UTF8(test_ue->supi),
+            "status", BCON_UTF8("WHITELISTED"), "}");
+    opts = BCON_NEW("upsert", BCON_BOOL(true));
+    /* Track ownership before writing: an uncertain write is cleaned up too. */
+    if (!test_ue->eir_fixture_id)
+        test_ue->eir_fixture_id = id;
+    else
+        ogs_free(id);
+    inserted = mongoc_collection_update_one(ogs_mongoc()->collection.eir,
+            query, update, opts, NULL, &error);
+    bson_destroy(opts);
+    bson_destroy(update);
+    bson_destroy(query);
+    ogs_free(pei);
+    if (!inserted) {
+        ogs_error("Cannot provision test EIR fixture: %s", error.message);
+        return OGS_ERROR;
+    }
+
+    /* EPS Security Mode Complete carries IMEISV only when explicitly set. */
+    test_ue->mobile_identity_imeisv_presence = true;
+    return OGS_OK;
+}
+
+int test_db_insert_subscriber(test_ue_t *test_ue, bson_t *doc)
 {
     mongoc_collection_t *collection = NULL;
     bson_t *key = NULL;
-    int64_t count = 0;
+    int64_t count;
     bson_error_t error;
+    int rv = OGS_ERROR;
 
     ogs_assert(test_ue);
     ogs_assert(doc);
@@ -1480,74 +1764,48 @@ int test_db_insert_ue(test_ue_t *test_ue, bson_t *doc)
         ogs_mongoc()->client, ogs_mongoc()->name, "subscribers");
     if (!collection) {
         ogs_error("mongoc_client_get_collection() failed");
-        return OGS_ERROR;
+        goto cleanup;
     }
     key = BCON_NEW("imsi", BCON_UTF8(test_ue->imsi));
     ogs_assert(key);
 
-#if MONGOC_CHECK_VERSION(1, 11, 0)
-    count = mongoc_collection_count_documents(
-            collection,
-            key,
-            NULL,
-            NULL,
-            NULL,
-            &error);
-#else
-    count = mongoc_collection_count(
-            collection,
-            MONGOC_QUERY_NONE,
-            key,
-            0,
-            0,
-            NULL,
-            &error);
-#endif
-    if (count) {
-        if (mongoc_collection_remove(collection,
-                MONGOC_REMOVE_SINGLE_REMOVE, key, NULL, &error) != true) {
-            ogs_error("mongoc_collection_remove() failed");
-            bson_destroy(key);
-            return OGS_ERROR;
-        }
+    count = test_db_count(collection, key, &error);
+    if (count < 0) {
+        ogs_error("Cannot inspect test subscriber: %s", error.message);
+        goto cleanup;
     }
-    bson_destroy(key);
+    if (count && !mongoc_collection_remove(collection,
+                MONGOC_REMOVE_SINGLE_REMOVE, key, NULL, &error)) {
+        ogs_error("Cannot remove previous test subscriber: %s", error.message);
+        goto cleanup;
+    }
+    if (!mongoc_collection_insert(collection,
+                MONGOC_INSERT_NONE, doc, NULL, &error)) {
+        ogs_error("Cannot insert test subscriber: %s", error.message);
+        goto cleanup;
+    }
+    /* An acknowledged insert is visible; do not busy-wait on a count query. */
+    rv = OGS_OK;
 
-    if (mongoc_collection_insert(collection,
-                MONGOC_INSERT_NONE, doc, NULL, &error) != true) {
-        ogs_error("mongoc_collection_insert() failed");
-        bson_destroy(doc);
-        return OGS_ERROR;
-    }
+cleanup:
+    if (key) bson_destroy(key);
+    if (collection) mongoc_collection_destroy(collection);
     bson_destroy(doc);
+    return rv;
+}
 
-    key = BCON_NEW("imsi", BCON_UTF8(test_ue->imsi));
-    ogs_assert(key);
-    do {
-#if MONGOC_CHECK_VERSION(1, 11, 0)
-        count = mongoc_collection_count_documents(
-                collection,
-                key,
-                NULL,
-                NULL,
-                NULL,
-                &error);
-#else
-        count = mongoc_collection_count(
-                collection,
-                MONGOC_QUERY_NONE,
-                key,
-                0,
-                0,
-                NULL,
-                &error);
-#endif
-    } while (count == 0);
-    bson_destroy(key);
+int test_db_insert_ue(test_ue_t *test_ue, bson_t *doc)
+{
+    int rv = test_db_insert_subscriber(test_ue, doc);
 
-    mongoc_collection_destroy(collection);
-
-    return OGS_OK;
+    /* no_eir controls process startup, including external EIR deployments.
+     * The configured EIR endpoint is what makes this equipment fixture useful. */
+    if (rv == OGS_OK && ogs_global_conf()->parameter.eir_count > 0) {
+        rv = test_db_insert_eir_fixture(test_ue);
+        if (rv != OGS_OK && test_db_remove_ue(test_ue) != OGS_OK)
+            ogs_error("Cannot roll back the failed test UE fixture");
+    }
+    return rv;
 }
 
 int test_db_remove_ue(test_ue_t *test_ue)
@@ -1555,8 +1813,10 @@ int test_db_remove_ue(test_ue_t *test_ue)
     mongoc_collection_t *collection = NULL;
     bson_t *key = NULL;
     bson_error_t error;
+    int rv;
 
     ogs_assert(test_ue);
+    rv = test_db_remove_eir_fixture(test_ue);
 
     collection = mongoc_client_get_collection(
         ogs_mongoc()->client, ogs_mongoc()->name, "subscribers");
@@ -1567,17 +1827,14 @@ int test_db_remove_ue(test_ue_t *test_ue)
 
     key = BCON_NEW("imsi", BCON_UTF8(test_ue->imsi));
     ogs_assert(key);
-    if (mongoc_collection_remove(collection,
-            MONGOC_REMOVE_SINGLE_REMOVE, key, NULL, &error) != true) {
-        ogs_error("mongoc_collection_remove() failed");
-        bson_destroy(key);
-        return OGS_ERROR;
+    if (!mongoc_collection_remove(collection,
+                MONGOC_REMOVE_SINGLE_REMOVE, key, NULL, &error)) {
+        ogs_error("Cannot remove test subscriber: %s", error.message);
+        rv = OGS_ERROR;
     }
     bson_destroy(key);
-
     mongoc_collection_destroy(collection);
-
-    return OGS_OK;
+    return rv;
 }
 
 bson_t *test_db_new_simple(test_ue_t *test_ue)

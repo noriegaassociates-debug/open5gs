@@ -59,7 +59,17 @@ int amf_nnssf_nsselection_handle_get(
     if (recvmsg->res_status != OGS_SBI_HTTP_STATUS_OK) {
         ogs_error("[%s] HTTP response error [%d]",
                 amf_ue->supi, recvmsg->res_status);
-        r = nas_5gs_send_gmm_status(amf_ue, recvmsg->res_status);
+        /*
+         * The AMF asks the NSSF which NRF to use for SMF discovery.
+         * The UE's N1 SM message is still in sess->payload_container.
+         * It is sent to the SMF later, in the CreateSMContext request.
+         *
+         * If this lookup fails, no SMF has received the message. Return
+         * it to the UE in DL NAS TRANSPORT with 5GMM cause #90
+         * (payload was not forwarded), as specified in TS 24.501 5.4.5.3.2.
+         */
+        r = nas_5gs_send_back_gsm_message(ran_ue, sess,
+                OGS_5GMM_CAUSE_PAYLOAD_WAS_NOT_FORWARDED, 0);
         ogs_expect(r == OGS_OK);
         ogs_assert(r != OGS_ERROR);
         return OGS_ERROR;
@@ -154,16 +164,27 @@ int amf_nnssf_nsselection_handle_get(
     if (scp_client) {
         /* SCP can only be used with Non-Roaming or LBO. */
         amf_nsmf_pdusession_sm_context_param_t param;
+        int rv;
 
         memset(&param, 0, sizeof(param));
         param.nrf_uri = sess->nssf.nrf_uri;
 
-        r = amf_sess_sbi_discover_and_send(
+        rv = amf_sess_sbi_discover_and_send(
                 OpenAPI_service_name_nsmf_pdusession, discovery_option,
                 amf_nsmf_pdusession_build_create_sm_context,
                 ran_ue, sess, AMF_CREATE_SM_CONTEXT_NO_STATE, &param);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
+        if (rv != OGS_OK) {
+            ogs_error("[%s:%d] Cannot send Create SM Context after "
+                    "NSSF selection [%d]", amf_ue->supi, sess->psi, rv);
+            /* Create SM Context would have carried the UE's saved N1 SM. */
+            r = nas_5gs_send_back_gsm_message(ran_ue, sess,
+                    OGS_5GMM_CAUSE_PAYLOAD_WAS_NOT_FORWARDED,
+                    AMF_NAS_BACKOFF_TIME);
+            if (r != OGS_OK)
+                ogs_error("[%s:%d] Cannot return N1 SM after NSSF selection "
+                        "[%d]", amf_ue->supi, sess->psi, r);
+            return rv;
+        }
     } else {
         /*
          * In Home Routed, obtaining NRF from NSSF and selecting SMF

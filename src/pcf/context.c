@@ -109,6 +109,7 @@ static void pcf_qos_profile_clear(void)
 static int pcf_context_prepare(void)
 {
     pcf_qos_profile_clear();
+    memset(self.arp_priority_level, 0, sizeof(self.arp_priority_level));
     return OGS_OK;
 }
 
@@ -152,18 +153,32 @@ static int parse_slice_conf(
         OGS_YAML_ARRAY_NEXT(&slice_array, &slice_iter);
         while (ogs_yaml_iter_next(&slice_iter)) {
             const char *slice_key = ogs_yaml_iter_key(&slice_iter);
-            ogs_assert(slice_key);
+            if (!slice_key) {
+                ogs_error("Invalid key in pcf.policy.slice");
+                return OGS_ERROR;
+            }
             if (!strcmp(slice_key, OGS_SST_STRING)) {
                 const char *v = ogs_yaml_iter_value(&slice_iter);
-                if (v) {
-                    sst_presence = true;
-                    s_nssai.sst = atoi(v);
+                if (!v) {
+                    ogs_error("Cannot read pcf.policy.slice.sst");
+                    return OGS_ERROR;
                 }
+                sst_presence = true;
+                s_nssai.sst = atoi(v);
             } else if (!strcmp(slice_key, OGS_SD_STRING)) {
                 const char *v = ogs_yaml_iter_value(&slice_iter);
-                if (v) s_nssai.sd = ogs_s_nssai_sd_from_string(v);
+                if (!v) {
+                    ogs_error("Cannot read pcf.policy.slice.sd");
+                    return OGS_ERROR;
+                }
+                s_nssai.sd = ogs_s_nssai_sd_from_string(v);
             } else if (!strcmp(slice_key, OGS_DEFAULT_INDICATOR_STRING)) {
-                default_indicator = ogs_yaml_iter_bool(&slice_iter);
+                int enabled = ogs_yaml_iter_bool(&slice_iter);
+                if (enabled == OGS_ERROR) {
+                    ogs_error("Cannot read pcf.policy.slice.default_indicator");
+                    return OGS_ERROR;
+                }
+                default_indicator = enabled;
             }
         }
 
@@ -183,7 +198,10 @@ static int parse_slice_conf(
         OGS_YAML_ARRAY_RECURSE(&slice_array, &slice_iter);
         while (ogs_yaml_iter_next(&slice_iter)) {
             const char *slice_key = ogs_yaml_iter_key(&slice_iter);
-            ogs_assert(slice_key);
+            if (!slice_key) {
+                ogs_error("Invalid key in pcf.policy.slice");
+                return OGS_ERROR;
+            }
             if (!strcmp(slice_key, OGS_SESSION_STRING)) {
                 rv = ogs_app_parse_session_conf(&slice_iter, slice_conf);
                 if (rv != OGS_OK) {
@@ -254,18 +272,32 @@ static int parse_policy_conf(ogs_yaml_iter_t *parent)
         OGS_YAML_ARRAY_NEXT(&policy_array, &policy_iter);
         while (ogs_yaml_iter_next(&policy_iter)) {
             const char *policy_key = ogs_yaml_iter_key(&policy_iter);
-            ogs_assert(policy_key);
+            if (!policy_key) {
+                ogs_error("Invalid key in pcf.policy");
+                return OGS_ERROR;
+            }
             if (!strcmp(policy_key, "plmn_id")) {
                 ogs_yaml_iter_t plmn_id_iter;
 
                 ogs_yaml_iter_recurse(&policy_iter, &plmn_id_iter);
                 while (ogs_yaml_iter_next(&plmn_id_iter)) {
                     const char *id_key = ogs_yaml_iter_key(&plmn_id_iter);
-                    ogs_assert(id_key);
+                    if (!id_key) {
+                        ogs_error("Invalid key in pcf.policy.plmn_id");
+                        return OGS_ERROR;
+                    }
                     if (!strcmp(id_key, "mcc")) {
                         mcc = ogs_yaml_iter_value(&plmn_id_iter);
+                        if (!mcc) {
+                            ogs_error("Cannot read pcf.policy.plmn_id.mcc");
+                            return OGS_ERROR;
+                        }
                     } else if (!strcmp(id_key, "mnc")) {
                         mnc = ogs_yaml_iter_value(&plmn_id_iter);
+                        if (!mnc) {
+                            ogs_error("Cannot read pcf.policy.plmn_id.mnc");
+                            return OGS_ERROR;
+                        }
                     }
                 }
             } else if (!strcmp(policy_key, "supi_range")) {
@@ -299,7 +331,10 @@ static int parse_policy_conf(ogs_yaml_iter_t *parent)
         OGS_YAML_ARRAY_RECURSE(&policy_array, &policy_iter);
         while (ogs_yaml_iter_next(&policy_iter)) {
             const char *policy_key = ogs_yaml_iter_key(&policy_iter);
-            ogs_assert(policy_key);
+            if (!policy_key) {
+                ogs_error("Invalid key in pcf.policy");
+                return OGS_ERROR;
+            }
             if (!strcmp(policy_key, OGS_SLICE_STRING)) {
                 rv = parse_slice_conf(&policy_iter, policy_conf);
                 if (rv != OGS_OK) {
@@ -333,12 +368,23 @@ static int parse_qos_profiles_conf(ogs_yaml_iter_t *parent)
         OGS_YAML_ARRAY_NEXT(&profile_array, &profile_iter);
         while (ogs_yaml_iter_next(&profile_iter)) {
             const char *profile_key = ogs_yaml_iter_key(&profile_iter);
-            ogs_assert(profile_key);
+            if (!profile_key) {
+                ogs_error("Invalid key in pcf.qos_profiles");
+                return OGS_ERROR;
+            }
 
             if (!strcmp(profile_key, "reference")) {
                 reference = ogs_yaml_iter_value(&profile_iter);
+                if (!reference) {
+                    ogs_error("Cannot read pcf.qos_profiles.reference");
+                    return OGS_ERROR;
+                }
             } else if (!strcmp(profile_key, "qos_index")) {
                 qos_index_string = ogs_yaml_iter_value(&profile_iter);
+                if (!qos_index_string) {
+                    ogs_error("Cannot read pcf.qos_profiles.qos_index");
+                    return OGS_ERROR;
+                }
             } else {
                 ogs_warn("unknown qos_profiles key `%s`", profile_key);
             }
@@ -386,6 +432,88 @@ next:
     return OGS_OK;
 }
 
+static int parse_reservation_priorities_conf(ogs_yaml_iter_t *parent)
+{
+    ogs_yaml_iter_t array, iter;
+
+    ogs_assert(parent);
+
+    ogs_yaml_iter_recurse(parent, &array);
+    do {
+        const char *res_prio_string = NULL;
+        const char *priority_level_string = NULL;
+        OpenAPI_reserv_priority_e res_prio = OpenAPI_reserv_priority_NULL;
+        char *end = NULL;
+        long priority_level = 0;
+
+        OGS_YAML_ARRAY_NEXT(&array, &iter);
+        while (ogs_yaml_iter_next(&iter)) {
+            const char *key = ogs_yaml_iter_key(&iter);
+            if (!key) {
+                ogs_error("Invalid key in pcf.reservation_priorities");
+                return OGS_ERROR;
+            }
+
+            if (!strcmp(key, "res_prio")) {
+                res_prio_string = ogs_yaml_iter_value(&iter);
+                if (!res_prio_string) {
+                    ogs_error("Cannot read "
+                            "pcf.reservation_priorities.res_prio");
+                    return OGS_ERROR;
+                }
+            } else if (!strcmp(key, "priority_level")) {
+                priority_level_string = ogs_yaml_iter_value(&iter);
+                if (!priority_level_string) {
+                    ogs_error("Cannot read "
+                            "pcf.reservation_priorities.priority_level");
+                    return OGS_ERROR;
+                }
+            } else {
+                ogs_warn("unknown reservation_priorities key `%s`", key);
+            }
+        }
+
+        if (!res_prio_string || !res_prio_string[0]) {
+            ogs_warn("Ignore reservation_priorities entry without res_prio");
+            goto next;
+        }
+
+        res_prio = OpenAPI_reserv_priority_FromString((char *)res_prio_string);
+        if (res_prio == OpenAPI_reserv_priority_NULL) {
+            ogs_warn("Ignore reservation_priorities invalid res_prio [%s]",
+                    res_prio_string);
+            goto next;
+        }
+
+        if (!priority_level_string || !priority_level_string[0]) {
+            ogs_warn("Ignore reservation_priorities[%s] "
+                    "without priority_level", res_prio_string);
+            goto next;
+        }
+
+        priority_level = strtol(priority_level_string, &end, 10);
+        if (*end || priority_level < 1 || priority_level > 15) {
+            ogs_warn("Ignore reservation_priorities[%s] "
+                    "invalid priority_level [%s]",
+                    res_prio_string, priority_level_string);
+            goto next;
+        }
+
+        if (self.arp_priority_level[res_prio]) {
+            ogs_warn("Ignore duplicate reservation_priorities res_prio [%s]",
+                    res_prio_string);
+            goto next;
+        }
+
+        self.arp_priority_level[res_prio] = (uint8_t)priority_level;
+
+next:
+        ;
+    } while (ogs_yaml_iter_type(&array) == YAML_SEQUENCE_NODE);
+
+    return OGS_OK;
+}
+
 int pcf_context_parse_config(void)
 {
     int rv;
@@ -402,14 +530,20 @@ int pcf_context_parse_config(void)
     ogs_yaml_iter_init(&root_iter, document);
     while (ogs_yaml_iter_next(&root_iter)) {
         const char *root_key = ogs_yaml_iter_key(&root_iter);
-        ogs_assert(root_key);
+        if (!root_key) {
+            ogs_error("Invalid top-level configuration key");
+            return OGS_ERROR;
+        }
         if ((!strcmp(root_key, "pcf")) &&
             (idx++ == ogs_app()->config_section_id)) {
             ogs_yaml_iter_t pcf_iter;
             ogs_yaml_iter_recurse(&root_iter, &pcf_iter);
             while (ogs_yaml_iter_next(&pcf_iter)) {
                 const char *pcf_key = ogs_yaml_iter_key(&pcf_iter);
-                ogs_assert(pcf_key);
+                if (!pcf_key) {
+                    ogs_error("Invalid key in pcf");
+                    return OGS_ERROR;
+                }
                 if (!strcmp(pcf_key, "default")) {
                     /* handle config in sbi library */
                 } else if (!strcmp(pcf_key, "sbi")) {
@@ -428,6 +562,13 @@ int pcf_context_parse_config(void)
                     rv = parse_qos_profiles_conf(&pcf_iter);
                     if (rv != OGS_OK) {
                         ogs_error("parse_qos_profiles_conf() failed");
+                        return rv;
+                    }
+                } else if (!strcmp(pcf_key, "reservation_priorities")) {
+                    rv = parse_reservation_priorities_conf(&pcf_iter);
+                    if (rv != OGS_OK) {
+                        ogs_error(
+                            "parse_reservation_priorities_conf() failed");
                         return rv;
                     }
                 } else if (!strcmp(pcf_key, OGS_POLICY_STRING)) {
@@ -456,7 +597,10 @@ pcf_ue_am_t *pcf_ue_am_add(char *supi)
     ogs_assert(supi);
 
     ogs_pool_id_calloc(&pcf_ue_am_pool, &pcf_ue_am);
-    ogs_assert(pcf_ue_am);
+    if (!pcf_ue_am) {
+        ogs_error("No PCF AM UE context available");
+        return NULL;
+    }
 
     /* SBI Type */
     pcf_ue_am->sbi.type = OGS_SBI_OBJ_UE_TYPE;
@@ -552,7 +696,10 @@ pcf_ue_sm_t *pcf_ue_sm_add(char *supi)
     ogs_assert(supi);
 
     ogs_pool_id_calloc(&pcf_ue_sm_pool, &pcf_ue_sm);
-    ogs_assert(pcf_ue_sm);
+    if (!pcf_ue_sm) {
+        ogs_error("No PCF SM UE context available");
+        return NULL;
+    }
 
     pcf_ue_sm->supi = ogs_strdup(supi);
     ogs_assert(pcf_ue_sm->supi);
@@ -611,7 +758,10 @@ pcf_sess_t *pcf_sess_add(pcf_ue_sm_t *pcf_ue_sm, uint8_t psi)
     ogs_assert(psi != OGS_NAS_PDU_SESSION_IDENTITY_UNASSIGNED);
 
     ogs_pool_id_calloc(&pcf_sess_pool, &sess);
-    ogs_assert(sess);
+    if (!sess) {
+        ogs_error("No PCF session context available");
+        return NULL;
+    }
 
     ogs_list_init(&sess->app_list);
 
@@ -721,6 +871,7 @@ static void clear_ipv4addr(pcf_sess_t *sess)
         ogs_hash_set(self.ipv4addr_hash,
                 &sess->ipv4addr, sizeof(sess->ipv4addr), NULL);
         ogs_free(sess->ipv4addr_string);
+        sess->ipv4addr_string = NULL;
     }
 }
 
@@ -732,6 +883,7 @@ static void clear_ipv6prefix(pcf_sess_t *sess)
         ogs_hash_set(self.ipv6prefix_hash,
                 &sess->ipv6prefix, (sess->ipv6prefix.len >> 3) + 1, NULL);
         ogs_free(sess->ipv6prefix_string);
+        sess->ipv6prefix_string = NULL;
     }
 }
 
@@ -927,7 +1079,10 @@ pcf_app_t *pcf_app_add(pcf_sess_t *sess)
     ogs_assert(sess);
 
     ogs_pool_alloc(&pcf_app_pool, &app);
-    ogs_assert(app);
+    if (!app) {
+        ogs_error("No PCF application session available");
+        return NULL;
+    }
     memset(app, 0, sizeof *app);
 
     app->app_session_id = ogs_msprintf("%d",

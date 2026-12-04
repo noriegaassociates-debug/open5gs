@@ -237,10 +237,16 @@ void sgwc_s11_handle_create_session_request(
     if (req->sender_f_teid_for_control_plane.presence == 0) {
         ogs_error("No Sender F-TEID");
         cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_MISSING;
+    } else if (ogs_gtp2_f_teid_check(
+                &req->sender_f_teid_for_control_plane) != OGS_OK) {
+        cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
     }
     if (req->pgw_s5_s8_address_for_control_plane_or_pmip.presence == 0) {
         ogs_error("No PGW IP");
         cause_value = OGS_GTP2_CAUSE_CONDITIONAL_IE_MISSING;
+    } else if (ogs_gtp2_f_teid_check(
+                &req->pgw_s5_s8_address_for_control_plane_or_pmip) != OGS_OK) {
+        cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
     }
 
     if (cause_value != OGS_GTP2_CAUSE_REQUEST_ACCEPTED)
@@ -262,7 +268,7 @@ void sgwc_s11_handle_create_session_request(
     /* Set User Location Information */
     if (req->user_location_information.presence == 1) {
         decoded = ogs_gtp2_parse_uli(&uli, &req->user_location_information);
-        if (req->user_location_information.len == decoded) {
+        if (decoded > 0 && req->user_location_information.len == decoded) {
             sgwc_ue->uli_presence = true;
 
             ogs_nas_to_plmn_id(&sgwc_ue->e_tai.plmn_id, &uli.tai.nas_plmn_id);
@@ -341,6 +347,11 @@ void sgwc_s11_handle_create_session_request(
             ogs_assert(dl_tunnel);
 
             /* Data Plane(DL) : eNB-S1U */
+            if (ogs_gtp2_f_teid_check(&req->bearer_contexts_to_be_created[i].
+                        s1_u_enodeb_f_teid) != OGS_OK) {
+                cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
+                goto cleanup;
+            }
             enb_s1u_teid = req->bearer_contexts_to_be_created[i].
                             s1_u_enodeb_f_teid.data;
             dl_tunnel->remote_teid = be32toh(enb_s1u_teid->teid);
@@ -355,8 +366,6 @@ void sgwc_s11_handle_create_session_request(
             far = dl_tunnel->far;
             ogs_assert(far);
 
-            far->apply_action = OGS_PFCP_APPLY_ACTION_FORW;
-
             rv = ogs_pfcp_ip_to_outer_header_creation(
                     &dl_tunnel->remote_ip, &far->outer_header_creation,
                     &far->outer_header_creation_len);
@@ -365,6 +374,7 @@ void sgwc_s11_handle_create_session_request(
                 cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
                 goto cleanup;
             }
+            far->apply_action = OGS_PFCP_APPLY_ACTION_FORW;
             far->outer_header_creation.teid = dl_tunnel->remote_teid;
         }
 
@@ -378,6 +388,11 @@ void sgwc_s11_handle_create_session_request(
             ogs_assert(ul_tunnel);
 
             /* Data Plane(UL) : PGW-S5U */
+            if (ogs_gtp2_f_teid_check(&req->bearer_contexts_to_be_created[i].
+                        s5_s8_u_sgw_f_teid) != OGS_OK) {
+                cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
+                goto cleanup;
+            }
             pgw_s5u_teid = req->bearer_contexts_to_be_created[i].
                             s5_s8_u_sgw_f_teid.data;
             ul_tunnel->remote_teid = be32toh(pgw_s5u_teid->teid);
@@ -392,8 +407,6 @@ void sgwc_s11_handle_create_session_request(
             far = ul_tunnel->far;
             ogs_assert(far);
 
-            far->apply_action = OGS_PFCP_APPLY_ACTION_FORW;
-
             rv = ogs_pfcp_ip_to_outer_header_creation(
                     &ul_tunnel->remote_ip, &far->outer_header_creation,
                     &far->outer_header_creation_len);
@@ -402,6 +415,7 @@ void sgwc_s11_handle_create_session_request(
                 cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
                 goto cleanup;
             }
+            far->apply_action = OGS_PFCP_APPLY_ACTION_FORW;
             far->outer_header_creation.teid = ul_tunnel->remote_teid;
         }
 
@@ -512,6 +526,11 @@ void sgwc_s11_handle_modify_bearer_request(
             cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_MISSING;
             break;
         }
+        if (ogs_gtp2_f_teid_check(&req->bearer_contexts_to_be_modified[i].
+                    s1_u_enodeb_f_teid) != OGS_OK) {
+            cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
+            break;
+        }
 
         bearer = sgwc_bearer_find_by_ue_ebi(sgwc_ue,
                     req->bearer_contexts_to_be_modified[i].eps_bearer_id.u8);
@@ -599,8 +618,6 @@ void sgwc_s11_handle_modify_bearer_request(
         far = dl_tunnel->far;
         ogs_assert(far);
 
-        far->apply_action = OGS_PFCP_APPLY_ACTION_FORW;
-
         rv = ogs_pfcp_ip_to_outer_header_creation(&dl_tunnel->remote_ip,
                 &far->outer_header_creation, &far->outer_header_creation_len);
         if (rv != OGS_OK) {
@@ -608,6 +625,7 @@ void sgwc_s11_handle_modify_bearer_request(
             cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
             goto cleanup;
         }
+        far->apply_action = OGS_PFCP_APPLY_ACTION_FORW;
         far->outer_header_creation.teid = dl_tunnel->remote_teid;
 
         ogs_info("    sess_id=%d current_xact=%p flags=0x%llx, bearer[EBI=%d]",
@@ -625,7 +643,7 @@ void sgwc_s11_handle_modify_bearer_request(
 
     if (req->user_location_information.presence == 1) {
         decoded = ogs_gtp2_parse_uli(&uli, &req->user_location_information);
-        if (req->user_location_information.len == decoded) {
+        if (decoded > 0 && req->user_location_information.len == decoded) {
             sgwc_ue->uli_presence = true;
 
             ogs_nas_to_plmn_id(&sgwc_ue->e_tai.plmn_id, &uli.tai.nas_plmn_id);
@@ -932,10 +950,19 @@ void sgwc_s11_handle_create_bearer_response(
     if (rsp->bearer_contexts.s1_u_enodeb_f_teid.presence == 0) {
         ogs_error("No eNB TEID");
         cause_value = OGS_GTP2_CAUSE_CONDITIONAL_IE_MISSING;
+    } else if (ogs_gtp2_f_teid_check(
+                &rsp->bearer_contexts.s1_u_enodeb_f_teid) != OGS_OK) {
+        cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
     }
     if (rsp->bearer_contexts.s4_u_sgsn_f_teid.presence == 0) {
         ogs_error("No SGW TEID");
         cause_value = OGS_GTP2_CAUSE_CONDITIONAL_IE_MISSING;
+    } else if (rsp->bearer_contexts.s4_u_sgsn_f_teid.len <
+            OGS_GTP2_F_TEID_HDR_LEN) {
+        /* Only the TEID is used to correlate the bearer */
+        ogs_error("Invalid SGW TEID length [%d]",
+                rsp->bearer_contexts.s4_u_sgsn_f_teid.len);
+        cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
     }
 
     if (rsp->cause.presence == 0) {
@@ -1043,8 +1070,6 @@ void sgwc_s11_handle_create_bearer_response(
     far = dl_tunnel->far;
     ogs_assert(far);
 
-    far->apply_action = OGS_PFCP_APPLY_ACTION_FORW;
-
     rv = ogs_pfcp_ip_to_outer_header_creation(&dl_tunnel->remote_ip,
             &far->outer_header_creation, &far->outer_header_creation_len);
     if (rv != OGS_OK) {
@@ -1052,11 +1077,12 @@ void sgwc_s11_handle_create_bearer_response(
         cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
         goto cleanup;
     }
+    far->apply_action = OGS_PFCP_APPLY_ACTION_FORW;
     far->outer_header_creation.teid = dl_tunnel->remote_teid;
 
     if (rsp->user_location_information.presence == 1) {
         decoded = ogs_gtp2_parse_uli(&uli, &rsp->user_location_information);
-        if (rsp->user_location_information.len == decoded) {
+        if (decoded > 0 && rsp->user_location_information.len == decoded) {
             sgwc_ue->uli_presence = true;
 
             ogs_nas_to_plmn_id(&sgwc_ue->e_tai.plmn_id, &uli.tai.nas_plmn_id);
@@ -1115,7 +1141,13 @@ void sgwc_s11_handle_update_bearer_response(
      ********************/
     ogs_assert(s11_xact);
     s5c_xact = ogs_gtp_xact_find_by_id(s11_xact->assoc_xact_id);
-    ogs_assert(s5c_xact);
+    if (!s5c_xact) {
+        ogs_warn("No S5-C transaction for Update Bearer Response [XID:%d]",
+                s11_xact->xid);
+        rv = ogs_gtp_xact_commit(s11_xact);
+        ogs_expect(rv == OGS_OK);
+        return;
+    }
 
     if (s11_xact->xid & OGS_GTP_CMD_XACT_ID) {
         /* MME received Bearer Resource Modification Request */
@@ -1698,6 +1730,11 @@ void sgwc_s11_handle_create_indirect_data_forwarding_tunnel_request(
         ogs_assert(sess);
 
         if (req->bearer_contexts[i].s1_u_enodeb_f_teid.presence) {
+            if (ogs_gtp2_f_teid_check(
+                    &req->bearer_contexts[i].s1_u_enodeb_f_teid) != OGS_OK) {
+                cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
+                goto cleanup;
+            }
             req_teid = req->bearer_contexts[i].s1_u_enodeb_f_teid.data;
             ogs_assert(req_teid);
 
@@ -1745,8 +1782,6 @@ void sgwc_s11_handle_create_indirect_data_forwarding_tunnel_request(
             far = tunnel->far;
             ogs_assert(far);
 
-            far->apply_action = OGS_PFCP_APPLY_ACTION_FORW;
-
             rv = ogs_pfcp_ip_to_outer_header_creation(
                     &tunnel->remote_ip,
                     &far->outer_header_creation,
@@ -1756,6 +1791,7 @@ void sgwc_s11_handle_create_indirect_data_forwarding_tunnel_request(
                 cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
                 goto cleanup;
             }
+            far->apply_action = OGS_PFCP_APPLY_ACTION_FORW;
             far->outer_header_creation.teid = tunnel->remote_teid;
 
             ogs_info("    SGW_DL_TEID[%d] ENB_DL_TEID[%d]",
@@ -1763,6 +1799,11 @@ void sgwc_s11_handle_create_indirect_data_forwarding_tunnel_request(
         }
 
         if (req->bearer_contexts[i].s12_rnc_f_teid.presence) {
+            if (ogs_gtp2_f_teid_check(
+                    &req->bearer_contexts[i].s12_rnc_f_teid) != OGS_OK) {
+                cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
+                goto cleanup;
+            }
             req_teid = req->bearer_contexts[i].s12_rnc_f_teid.data;
             ogs_assert(req_teid);
 
@@ -1801,8 +1842,6 @@ void sgwc_s11_handle_create_indirect_data_forwarding_tunnel_request(
             far = tunnel->far;
             ogs_assert(far);
 
-            far->apply_action = OGS_PFCP_APPLY_ACTION_FORW;
-
             rv = ogs_pfcp_ip_to_outer_header_creation(
                     &tunnel->remote_ip,
                     &far->outer_header_creation,
@@ -1812,6 +1851,7 @@ void sgwc_s11_handle_create_indirect_data_forwarding_tunnel_request(
                 cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
                 goto cleanup;
             }
+            far->apply_action = OGS_PFCP_APPLY_ACTION_FORW;
             far->outer_header_creation.teid = tunnel->remote_teid;
 
             ogs_info("    SGW_UL_TEID[%d] ENB_UL_TEID[%d]",
@@ -1971,6 +2011,9 @@ void sgwc_s11_handle_bearer_resource_command(
     ogs_assert(cmd);
 
     ogs_info("Bearer Resource Command");
+
+    s11_xact->linked_eps_bearer_id = cmd->linked_eps_bearer_id;
+    s11_xact->procedure_transaction_id = cmd->procedure_transaction_id;
 
     /************************
      * Check SGWC-UE Context

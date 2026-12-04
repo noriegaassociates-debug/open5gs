@@ -37,6 +37,7 @@ static bool nudr_validate_imsi_supi(
     }
 
     if (ogs_id_get_type_value(supi, &type, &value) == false) {
+        ogs_error("Invalid SUPI [%s]", supi);
         ogs_assert(true ==
             ogs_sbi_server_send_error(stream, OGS_SBI_HTTP_STATUS_BAD_REQUEST,
                 recvmsg, "Invalid SUPI", supi, NULL));
@@ -44,6 +45,7 @@ static bool nudr_validate_imsi_supi(
     }
 
     if (strcmp(type, OGS_ID_SUPI_TYPE_IMSI) != 0) {
+        ogs_error("Unknown SUPI Type [%s]", supi);
         ogs_assert(true ==
             ogs_sbi_server_send_error(stream, OGS_SBI_HTTP_STATUS_FORBIDDEN,
                 recvmsg, "Unknwon SUPI Type", supi, NULL));
@@ -51,6 +53,7 @@ static bool nudr_validate_imsi_supi(
     }
 
     if (ogs_imsi_bcd_is_valid(value) == false) {
+        ogs_error("Invalid IMSI SUPI [%s]", supi);
         ogs_assert(true ==
             ogs_sbi_server_send_error(stream, OGS_SBI_HTTP_STATUS_BAD_REQUEST,
                 recvmsg, "Invalid SUPI", supi, NULL));
@@ -85,7 +88,7 @@ bool udr_nudr_dr_handle_subscription_authentication(
     char amf_string[OGS_KEYSTRLEN(OGS_AMF_LEN)];
     char sqn_string[OGS_KEYSTRLEN(OGS_SQN_LEN)];
 
-    char sqn[OGS_SQN_LEN];
+    uint8_t sqn[OGS_SQN_LEN];
     char *supi = NULL;
 
     OpenAPI_authentication_subscription_t AuthenticationSubscription;
@@ -98,7 +101,7 @@ bool udr_nudr_dr_handle_subscription_authentication(
 
     supi = recvmsg->h.resource.component[1];
     if (nudr_validate_imsi_supi(stream, recvmsg, supi) == false) {
-        ogs_error("Invalid SUPI [%s]", supi ? supi : "NULL");
+        ogs_error("Invalid SUPI");
         return false;
     }
 
@@ -158,58 +161,63 @@ bool udr_nudr_dr_handle_subscription_authentication(
             return true;
 
         CASE(OGS_SBI_HTTP_METHOD_PATCH)
-            char *sqn_string = NULL;
-            uint8_t sqn_ms[OGS_SQN_LEN];
-            uint64_t sqn = 0;
+            uint64_t next_sqn;
 
             PatchItemList = recvmsg->PatchItemList;
-            if (!PatchItemList) {
+            if (!PatchItemList || !PatchItemList->count) {
                 ogs_assert(true ==
                     ogs_sbi_server_send_error(stream,
                         OGS_SBI_HTTP_STATUS_BAD_REQUEST,
-                        recvmsg, "No PatchItemList Array", NULL, NULL));
+                        recvmsg, "No PatchItem", NULL, NULL));
                 return false;
             }
 
             OpenAPI_list_for_each(PatchItemList, node) {
-                if (node->data) {
-                    OpenAPI_patch_item_t *patch_item = node->data;
-                    if (OpenAPI_IsString(patch_item->value))
-                        sqn_string = cJSON_GetStringValue(patch_item->value->json);
-                    else
-                        ogs_error("Non-string value in patch not implemented");
+                OpenAPI_patch_item_t *patch_item = node->data;
+                const char *value;
+
+                if (!patch_item ||
+                    patch_item->op != OpenAPI_patch_operation_replace ||
+                    !patch_item->path ||
+                    strcmp(patch_item->path, OGS_SBI_PATCH_PATH_SQN) != 0) {
+                        ogs_error("[%s] Unsupported patch [op:%s path:%s]",
+                                supi,
+                                patch_item ?
+                                    OpenAPI_patch_operation_ToString(
+                                        patch_item->op) : "NULL",
+                                patch_item && patch_item->path ?
+                                    patch_item->path : "NULL");
+                    ogs_assert(true ==
+                        ogs_sbi_server_send_error(stream,
+                            OGS_SBI_HTTP_STATUS_BAD_REQUEST, recvmsg,
+                            "Unsupported authentication-subscription patch",
+                            NULL, NULL));
+                    return false;
+                }
+
+                value = patch_item->value ?
+                    cJSON_GetStringValue(patch_item->value->json) : NULL;
+                if (ogs_hex_from_string_checked(
+                            value, sqn, sizeof(sqn)) != OGS_OK) {
+                    ogs_error("[%s] Invalid SequenceNumber.sqn [%s]",
+                            supi, value ? value : "NULL");
+                    ogs_assert(true ==
+                        ogs_sbi_server_send_error(stream,
+                            OGS_SBI_HTTP_STATUS_BAD_REQUEST, recvmsg,
+                            "Invalid SequenceNumber.sqn", NULL, NULL));
+                    return false;
                 }
             }
 
-            if (!sqn_string) {
-                ogs_assert(true ==
-                    ogs_sbi_server_send_error(stream,
-                        OGS_SBI_HTTP_STATUS_BAD_REQUEST,
-                        recvmsg, "No PatchItemList", NULL, NULL));
-                return false;
-            }
-
-            ogs_ascii_to_hex(sqn_string, strlen(sqn_string),
-                    sqn_ms, sizeof(sqn_ms));
-            sqn = ogs_buffer_to_uint64(sqn_ms, OGS_SQN_LEN);
-
-            rv = ogs_dbi_update_sqn(supi, sqn);
+            /* The UDM supplied the next SQN in the replace operation. */
+            next_sqn = ogs_buffer_to_uint64(sqn, sizeof(sqn));
+            rv = ogs_dbi_update_sqn(supi, next_sqn);
             if (rv != OGS_OK) {
                 ogs_fatal("[%s] Cannot update SQN", supi);
                 ogs_assert(true ==
                     ogs_sbi_server_send_error(stream,
                         OGS_SBI_HTTP_STATUS_INTERNAL_SERVER_ERROR,
                         recvmsg, "Cannot update SQN", supi, NULL));
-                return false;
-            }
-
-            rv = ogs_dbi_increment_sqn(supi);
-            if (rv != OGS_OK) {
-                ogs_fatal("[%s] Cannot increment SQN", supi);
-                ogs_assert(true ==
-                    ogs_sbi_server_send_error(stream,
-                        OGS_SBI_HTTP_STATUS_INTERNAL_SERVER_ERROR,
-                        recvmsg, "Cannot increment SQN", supi, NULL));
                 return false;
             }
 
@@ -249,16 +257,9 @@ bool udr_nudr_dr_handle_subscription_authentication(
                 return false;
             }
 
+            /* The SQN was advanced at vector issuance. Recording or
+             * removing the authentication result must not advance it again. */
             memset(&sendmsg, 0, sizeof(sendmsg));
-            rv = ogs_dbi_increment_sqn(supi);
-            if (rv != OGS_OK) {
-                ogs_fatal("[%s] Cannot increment SQN", supi);
-                ogs_assert(true ==
-                    ogs_sbi_server_send_error(stream,
-                        OGS_SBI_HTTP_STATUS_INTERNAL_SERVER_ERROR,
-                        recvmsg, "Cannot increment SQN", supi, NULL));
-                return false;
-            }
 
             response = ogs_sbi_build_response(
                     &sendmsg, OGS_SBI_HTTP_STATUS_NO_CONTENT);
@@ -305,7 +306,7 @@ bool udr_nudr_dr_handle_subscription_context(
 
     supi = recvmsg->h.resource.component[1];
     if (nudr_validate_imsi_supi(stream, recvmsg, supi) == false) {
-        ogs_error("Invalid SUPI [%s]", supi ? supi : "NULL");
+        ogs_error("Invalid SUPI");
         return false;
     }
 
@@ -933,9 +934,6 @@ bool udr_nudr_dr_handle_subscription_provisioned(
                     continue;
                 }
 
-                dnnConfiguration = ogs_calloc(1, sizeof(*dnnConfiguration));
-                ogs_assert(dnnConfiguration);
-
                 pduSessionTypeList = ogs_calloc(1, sizeof(*pduSessionTypeList));
                 ogs_assert(pduSessionTypeList);
                 pduSessionTypeList->default_session_type =
@@ -962,11 +960,15 @@ bool udr_nudr_dr_handle_subscription_provisioned(
                             (void *)OpenAPI_pdu_session_type_IPV4V6);
                     break;
                 default:
-                    ogs_fatal("Unsupported PDN_TYPE[%d]",
-                            pduSessionTypeList->default_session_type);
-                    ogs_assert_if_reached();
+                    ogs_error("[%s] Skipping DNN[%s] with unsupported "
+                            "PDU session type [%d]",
+                            supi, session->name, session->session_type);
+                    OpenAPI_pdu_session_types_free(pduSessionTypeList);
+                    continue;
                 }
 
+                dnnConfiguration = ogs_calloc(1, sizeof(*dnnConfiguration));
+                ogs_assert(dnnConfiguration);
                 dnnConfiguration->pdu_session_types = pduSessionTypeList;
 
                 sscModeList = ogs_calloc(1, sizeof(*sscModeList));
@@ -1358,14 +1360,14 @@ bool udr_nudr_dr_handle_policy_data(
     CASE(OGS_SBI_RESOURCE_NAME_UES)
         char *supi = recvmsg->h.resource.component[2];
 
-        if (!supi) {
-            strerror = ogs_msprintf("No SUPI");
+        if (ogs_supi_is_valid(supi) == false) {
+            strerror = ogs_msprintf("Invalid SUPI");
             status = OGS_SBI_HTTP_STATUS_BAD_REQUEST;
             goto cleanup;
         }
 
-        if (strncmp(supi,
-                OGS_ID_SUPI_TYPE_IMSI, strlen(OGS_ID_SUPI_TYPE_IMSI)) != 0) {
+        if (strncmp(supi, OGS_ID_SUPI_TYPE_IMSI "-",
+                sizeof(OGS_ID_SUPI_TYPE_IMSI "-") - 1) != 0) {
             strerror = ogs_msprintf("[%s] Unknown SUPI Type", supi);
             status = OGS_SBI_HTTP_STATUS_FORBIDDEN;
             goto cleanup;

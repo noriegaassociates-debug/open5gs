@@ -25,6 +25,23 @@
 #include "mme-fd-path.h"
 #include "mme-sm.h"
 
+void mme_send_delete_session_or_update_location_request(
+        enb_ue_t *enb_ue, mme_ue_t *mme_ue)
+{
+    /* TS 23.401 5.3.2.1: authentication/NAS security (5a), optional
+     * EIR check (5b), old bearer deletion (7), then Update Location (8). */
+    if (mme_ue->nas_eps.type == MME_EPS_TYPE_ATTACH_REQUEST &&
+        mme_sess_count(mme_ue)) {
+        mme_ue->attach_session_delete_pending = true;
+        mme_gtp_send_delete_all_sessions(enb_ue, mme_ue,
+                OGS_GTP_DELETE_SEND_UPDATE_LOCATION_REQUEST);
+        if (mme_sess_count(mme_ue))
+            return;
+        mme_ue->attach_session_delete_pending = false;
+    }
+    mme_s6a_send_ulr(enb_ue, mme_ue, 0);
+}
+
 void mme_send_delete_session_or_detach(enb_ue_t *enb_ue, mme_ue_t *mme_ue)
 {
     int r, xact_count;
@@ -225,7 +242,9 @@ void mme_send_after_paging(mme_ue_t *mme_ue, bool failed)
             ogs_assert(r != OGS_ERROR);
         }
         break;
-    case MME_PAGING_TYPE_UPDATE_BEARER:
+    case MME_PAGING_TYPE_UPDATE_BEARER: {
+        ogs_gtp_xact_t *xact = NULL;
+
         bearer = mme_bearer_find_by_id(
                 OGS_POINTER_TO_UINT(mme_ue->paging.data));
         if (!bearer) {
@@ -233,23 +252,16 @@ void mme_send_after_paging(mme_ue_t *mme_ue, bool failed)
             goto cleanup;
         }
 
+        xact = mme_bearer_first_update_xact(bearer);
+        if (!xact) {
+            ogs_error("No Update Bearer transaction [EBI:%d]", bearer->ebi);
+            goto cleanup;
+        }
         if (failed == true) {
             ogs_assert(OGS_OK ==
                 mme_gtp_send_update_bearer_response(
-                    bearer, OGS_GTP2_CAUSE_UNABLE_TO_PAGE_UE));
+                    bearer, xact, OGS_GTP2_CAUSE_UNABLE_TO_PAGE_UE));
         } else {
-            ogs_gtp_xact_t *xact = NULL;
-
-            /* Get the first Entry */
-            ogs_list_for_each_entry(
-                    &bearer->update.xact_list, xact, to_update_node) {
-                break;
-            }
-            if (!xact) {
-                ogs_error("No GTP xact");
-                goto cleanup;
-            }
-
             /*
              * MME must wait for Modify Bearer Context Accept
              * before sending Update Bearer Response,
@@ -258,15 +270,12 @@ void mme_send_after_paging(mme_ue_t *mme_ue, bool failed)
             ogs_timer_start(xact->tm_peer,
                     ogs_local_conf()->time.message.gtp.t3_response_duration);
 
-            r = nas_eps_send_modify_bearer_context_request(bearer,
-                    (xact->update_flags &
-                        OGS_GTP_MODIFY_QOS_UPDATE) ? 1 : 0,
-                    (xact->update_flags &
-                        OGS_GTP_MODIFY_TFT_UPDATE) ? 1 : 0);
+            r = nas_eps_send_modify_bearer_context_request(bearer, xact);
             ogs_expect(r == OGS_OK);
             ogs_assert(r != OGS_ERROR);
         }
         break;
+    }
     case MME_PAGING_TYPE_DELETE_BEARER:
         bearer = mme_bearer_find_by_id(
                 OGS_POINTER_TO_UINT(mme_ue->paging.data));
@@ -442,8 +451,11 @@ void mme_send_tau_accept_and_check_release(enb_ue_t *enb_ue, mme_ue_t *mme_ue)
 
     r = nas_eps_send_tau_accept(mme_ue,
             mme_ue->tracking_area_update_accept_proc);
-    ogs_expect(r == OGS_OK);
-    ogs_assert(r != OGS_ERROR);
+    if (r != OGS_OK) {
+        ogs_error("[%s] Cannot send TAU Accept", mme_ue->imsi_bcd);
+        /* The normal S1 release below assumes that TAU Accept was sent. */
+        return;
+    }
 
     /*
      * TS 24.301 Ch5.5.3.3
@@ -454,12 +466,16 @@ void mme_send_tau_accept_and_check_release(enb_ue_t *enb_ue, mme_ue_t *mme_ue)
      * This ensures that the UE has acknowledged the new P-TMSI,
      * allowing the TAU procedure to complete successfully
      * and maintaining synchronization between the UE and the network.
+     *
+     * A pending GUTI also keeps the S1 connection, so that the UE can
+     * acknowledge it with TAU Complete.
      */
     ogs_info("[%s] TAU done (sgsap_connected=%d, next_ptmsi=%u)",
          mme_ue->imsi_bcd,
          MME_SGSAP_IS_CONNECTED(mme_ue),
          (unsigned)mme_ue->next.p_tmsi);
     if (!mme_ue->nas_eps.update.active_flag &&
+        !MME_NEXT_GUTI_IS_AVAILABLE(mme_ue) &&
         !MME_NEXT_P_TMSI_IS_AVAILABLE(mme_ue)) {
         enb_ue->relcause.group = S1AP_Cause_PR_nas;
         enb_ue->relcause.cause = S1AP_CauseNas_normal_release;

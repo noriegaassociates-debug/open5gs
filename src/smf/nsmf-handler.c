@@ -422,7 +422,15 @@ bool smf_nsmf_handle_create_sm_context(
     ogs_assert(sess->amf_nf_id);
 
     ogs_assert(SmContextCreateData->guami);
-    ogs_sbi_parse_guami(&sess->guami, SmContextCreateData->guami);
+    if (!ogs_sbi_parse_guami(&sess->guami, SmContextCreateData->guami)) {
+        ogs_error("[%s:%d] Invalid GUAMI", smf_ue->supi, sess->psi);
+        n1smbuf = gsm_build_pdu_session_establishment_reject(sess,
+                OGS_5GSM_CAUSE_INVALID_MANDATORY_INFORMATION);
+        smf_sbi_send_sm_context_create_error(stream,
+                OGS_SBI_HTTP_STATUS_BAD_REQUEST, OGS_SBI_APP_ERRNO_NULL,
+                "Invalid GUAMI", smf_ue->supi, n1smbuf);
+        return false;
+    }
 
     if (SmContextCreateData->pcf_id) {
         if (sess->pcf_id) ogs_free(sess->pcf_id);
@@ -983,19 +991,38 @@ bool smf_nsmf_handle_update_sm_context(
         if (SmContextUpdateData->ho_state == OpenAPI_ho_state_COMPLETED) {
             bool far_update = false;
             smf_bearer_t *qos_flow = NULL;
+            ogs_pfcp_outer_header_creation_t outer_header_creation;
+            int outer_header_creation_len;
+            ogs_ip_t *dl_ip = sess->handover.prepared ?
+                &sess->handover.gnb_n3_ip : &sess->remote_dl_ip;
+
+            /* Check the target tunnel before committing the handover. */
+            r = ogs_pfcp_ip_to_outer_header_creation(dl_ip,
+                    &outer_header_creation, &outer_header_creation_len);
+            if (r != OGS_OK) {
+                ogs_error("[%s:%d] No downlink tunnel address",
+                        smf_ue->supi, sess->psi);
+                smf_sbi_send_sm_context_update_error_log(
+                        stream, OGS_SBI_HTTP_STATUS_BAD_REQUEST,
+                        "No downlink tunnel address", smf_ue->supi);
+                return false;
+            }
 
             if (sess->handover.prepared == true) {
-                /* Need to Update? */
-                if (memcmp(&sess->remote_dl_ip, &sess->handover.remote_dl_ip,
+                /* Complete onto the target data tunnel, not the indirect
+                 * forwarding tunnel, which has done its work by this point
+                 * and is about to be removed. */
+                if (memcmp(&sess->remote_dl_ip, &sess->handover.gnb_n3_ip,
                             sizeof(sess->remote_dl_ip)) != 0 ||
-                    sess->remote_dl_teid != sess->handover.remote_dl_teid)
+                    sess->remote_dl_teid != sess->handover.gnb_n3_teid)
                     far_update = true;
 
                 memcpy(&sess->remote_dl_ip,
-                        &sess->handover.remote_dl_ip, sizeof(sess->remote_dl_ip));
-                sess->remote_dl_teid = sess->handover.remote_dl_teid;
+                        &sess->handover.gnb_n3_ip, sizeof(sess->remote_dl_ip));
+                sess->remote_dl_teid = sess->handover.gnb_n3_teid;
             }
             sess->handover.prepared = false;
+            outer_header_creation.teid = sess->remote_dl_teid;
 
             ogs_list_for_each(&sess->bearer_list, qos_flow) {
                 ogs_pfcp_far_t *dl_far = qos_flow->dl_far;
@@ -1008,12 +1035,9 @@ bool smf_nsmf_handle_update_sm_context(
                     }
 
                     dl_far->apply_action = OGS_PFCP_APPLY_ACTION_FORW;
-                    ogs_assert(OGS_OK ==
-                        ogs_pfcp_ip_to_outer_header_creation(
-                            &sess->remote_dl_ip,
-                            &dl_far->outer_header_creation,
-                            &dl_far->outer_header_creation_len));
-                    dl_far->outer_header_creation.teid = sess->remote_dl_teid;
+                    dl_far->outer_header_creation = outer_header_creation;
+                    dl_far->outer_header_creation_len =
+                        outer_header_creation_len;
                 }
                 dl_far->handover.prepared = false;
             }
@@ -1618,7 +1642,14 @@ bool smf_nsmf_handle_create_data_in_hsmf(
     sess->amf_nf_id = ogs_strdup(PduSessionCreateData->amf_nf_id);
     ogs_assert(sess->amf_nf_id);
 
-    ogs_sbi_parse_guami(&sess->guami, PduSessionCreateData->guami);
+    if (!ogs_sbi_parse_guami(&sess->guami, PduSessionCreateData->guami)) {
+        ogs_error("[%s:%d] Invalid GUAMI", smf_ue->supi, sess->psi);
+        smf_sbi_send_pdu_session_create_error(stream,
+                OGS_SBI_HTTP_STATUS_BAD_REQUEST, OGS_SBI_APP_ERRNO_NULL,
+                OGS_5GSM_CAUSE_INVALID_MANDATORY_INFORMATION,
+                "Invalid GUAMI", smf_ue->supi, NULL);
+        return false;
+    }
 
     sess->s_nssai.sst = sNssai->sst;
     sess->s_nssai.sd = ogs_s_nssai_sd_from_string(sNssai->sd);
@@ -1893,12 +1924,16 @@ bool smf_nsmf_handle_created_data_in_vsmf(
         ul_far = qos_flow->ul_far;
         ogs_assert(ul_far);
 
-        ul_far->apply_action = OGS_PFCP_APPLY_ACTION_FORW;
-        ogs_assert(OGS_OK ==
-            ogs_pfcp_ip_to_outer_header_creation(
+        rv = ogs_pfcp_ip_to_outer_header_creation(
                 &sess->remote_ul_ip,
                 &ul_far->outer_header_creation,
-                &ul_far->outer_header_creation_len));
+                &ul_far->outer_header_creation_len);
+        if (rv != OGS_OK) {
+            ogs_error("[%s:%d] No uplink tunnel address",
+                    smf_ue->supi, sess->psi);
+            return false;
+        }
+        ul_far->apply_action = OGS_PFCP_APPLY_ACTION_FORW;
         ul_far->outer_header_creation.teid = sess->remote_ul_teid;
 
         if (!PduSessionCreatedData->qos_flows_setup_list ||
@@ -1929,7 +1964,8 @@ bool smf_nsmf_handle_created_data_in_vsmf(
                 return false;
             }
             if (src->qos_flow_description &&
-                ogs_base64_decoded_size(src->qos_flow_description) <= 0) {
+                !gsm_qos_flow_description_ie_is_valid(
+                    src->qos_flow_description)) {
                 ogs_error("[%s:%d] Invalid qosFlowDescription",
                         smf_ue->supi, sess->psi);
                 return false;
@@ -2341,6 +2377,10 @@ bool smf_nsmf_handle_update_data_in_vsmf(
     OpenAPI_ref_to_binary_data_t *n1SmInfoToUe = NULL;
 
     smf_n1_n2_message_transfer_param_t param;
+    ogs_nas_qos_flow_description_t qos_flow_description;
+    int num_qos_flow_descriptions = 0;
+    ogs_nas_qos_rule_t qos_rule;
+    int num_qos_rules = 0;
 
     ogs_assert(stream);
     ogs_assert(message);
@@ -2438,7 +2478,9 @@ bool smf_nsmf_handle_update_data_in_vsmf(
                     return false;
                 }
                 if (src->qos_rules &&
-                    ogs_base64_decoded_size(src->qos_rules) <= 0) {
+                    (++num_qos_rules > OGS_NAS_MAX_NUM_OF_QOS_RULE ||
+                    gsm_parse_qos_rule_ie(
+                        &qos_rule, src->qos_rules) != OGS_OK)) {
                     ogs_error("[%s:%d] Invalid qosRules",
                             smf_ue->supi, sess->psi);
                     smf_sbi_send_vsmf_update_error(stream,
@@ -2449,7 +2491,10 @@ bool smf_nsmf_handle_update_data_in_vsmf(
                     return false;
                 }
                 if (src->qos_flow_description &&
-                    ogs_base64_decoded_size(src->qos_flow_description) <= 0) {
+                    (++num_qos_flow_descriptions >
+                        OGS_NAS_MAX_NUM_OF_QOS_FLOW_DESCRIPTION ||
+                    gsm_parse_qos_flow_description_ie(&qos_flow_description,
+                        src->qos_flow_description) != OGS_OK)) {
                     ogs_error("[%s:%d] Invalid qosFlowDescription",
                             smf_ue->supi, sess->psi);
                     smf_sbi_send_vsmf_update_error(stream,
@@ -2517,7 +2562,9 @@ bool smf_nsmf_handle_update_data_in_vsmf(
                     return false;
                 }
                 if (src->qos_rules &&
-                    ogs_base64_decoded_size(src->qos_rules) <= 0) {
+                    (++num_qos_rules > OGS_NAS_MAX_NUM_OF_QOS_RULE ||
+                    gsm_parse_qos_rule_ie(
+                        &qos_rule, src->qos_rules) != OGS_OK)) {
                     ogs_error("[%s:%d] Invalid qosRules",
                             smf_ue->supi, sess->psi);
                     smf_sbi_send_vsmf_update_error(stream,
@@ -2528,7 +2575,10 @@ bool smf_nsmf_handle_update_data_in_vsmf(
                     return false;
                 }
                 if (src->qos_flow_description &&
-                    ogs_base64_decoded_size(src->qos_flow_description) <= 0) {
+                    (++num_qos_flow_descriptions >
+                        OGS_NAS_MAX_NUM_OF_QOS_FLOW_DESCRIPTION ||
+                    gsm_parse_qos_flow_description_ie(&qos_flow_description,
+                        src->qos_flow_description) != OGS_OK)) {
                     ogs_error("[%s:%d] Invalid qosFlowDescription",
                             smf_ue->supi, sess->psi);
                     smf_sbi_send_vsmf_update_error(stream,
@@ -2759,11 +2809,16 @@ bool smf_nsmf_callback_handle_sdm_data_change_notify(
     OpenAPI_modification_notification_t *ModificationNotification;
     OpenAPI_lnode_t *node;
 
+    ogs_sbi_message_t message;
+    ogs_sbi_header_t header;
+
     char *ueid = NULL;
     char *res_name = NULL;
 
     ogs_assert(stream);
     ogs_assert(recvmsg);
+
+    memset(&header, 0, sizeof(header));
 
     ModificationNotification = recvmsg->ModificationNotification;
     if (!ModificationNotification) {
@@ -2774,12 +2829,25 @@ bool smf_nsmf_callback_handle_sdm_data_change_notify(
 
     OpenAPI_list_for_each(ModificationNotification->notify_items, node) {
         OpenAPI_notify_item_t *item = node->data;
-        char *saveptr = NULL;
 
-        ueid = ogs_sbi_parse_uri(item->resource_id, "/", &saveptr);
-        if (!ueid) {
+        header.uri = item->resource_id;
+        if (ogs_sbi_parse_header(&message, &header) != OGS_OK) {
             status = OGS_SBI_HTTP_STATUS_BAD_REQUEST;
-            ogs_error("[%s] No UeId", item->resource_id);
+            ogs_error("[%s] Cannot parse resourceId", item->resource_id);
+            goto cleanup;
+        }
+
+        if (ogs_sbi_service_name_id_from_string(message.h.service.name) !=
+                OpenAPI_service_name_nudm_sdm) {
+            status = OGS_SBI_HTTP_STATUS_BAD_REQUEST;
+            ogs_error("[%s] Invalid Service Name", item->resource_id);
+            goto cleanup;
+        }
+
+        ueid = message.h.resource.component[0];
+        if (ogs_supi_is_valid(ueid) == false) {
+            status = OGS_SBI_HTTP_STATUS_BAD_REQUEST;
+            ogs_error("[%s] Invalid SUPI", item->resource_id);
             goto cleanup;
         }
 
@@ -2790,7 +2858,7 @@ bool smf_nsmf_callback_handle_sdm_data_change_notify(
             goto cleanup;
         }
 
-        res_name = ogs_sbi_parse_uri(NULL, "/", &saveptr);
+        res_name = message.h.resource.component[1];
         if (!res_name) {
             status = OGS_SBI_HTTP_STATUS_BAD_REQUEST;
             ogs_error("[%s] No Resource Name", item->resource_id);
@@ -2815,19 +2883,13 @@ bool smf_nsmf_callback_handle_sdm_data_change_notify(
             goto cleanup;
         END
 
-        ogs_free(ueid);
-        ogs_free(res_name);
-
-        ueid = NULL;
-        res_name = NULL;
+        ogs_sbi_header_free(&header);
+        memset(&header, 0, sizeof(header));
     }
 
 
 cleanup:
-    if (ueid)
-        ogs_free(ueid);
-    if (res_name)
-        ogs_free(res_name);
+    ogs_sbi_header_free(&header);
 
     memset(&sendmsg, 0, sizeof(sendmsg));
 

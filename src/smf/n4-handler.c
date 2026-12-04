@@ -151,7 +151,7 @@ uint8_t smf_5gc_n4_handle_session_establishment_response(
     uint8_t cause_value = OGS_PFCP_CAUSE_REQUEST_ACCEPTED;
     uint8_t offending_ie_value = 0;
 
-    ogs_pfcp_f_seid_t *up_f_seid = NULL;
+    ogs_pfcp_f_seid_t up_f_seid;
 
     ogs_pfcp_pdr_t *pdr = NULL;
     ogs_pfcp_far_t *far = NULL;
@@ -246,9 +246,11 @@ uint8_t smf_5gc_n4_handle_session_establishment_response(
     }
 
     /* UP F-SEID */
-    up_f_seid = rsp->up_f_seid.data;
-    ogs_assert(up_f_seid);
-    sess->upf_n4_seid = be64toh(up_f_seid->seid);
+    if (ogs_pfcp_parse_f_seid(&up_f_seid, &rsp->up_f_seid) == 0) {
+        ogs_error("Invalid UP F-SEID");
+        return OGS_PFCP_CAUSE_MANDATORY_IE_INCORRECT;
+    }
+    sess->upf_n4_seid = up_f_seid.seid;
 
     return OGS_PFCP_CAUSE_REQUEST_ACCEPTED;
 }
@@ -258,6 +260,9 @@ void smf_5gc_n4_handle_session_modification_response(
         ogs_pfcp_session_modification_response_t *rsp)
 {
     int r, status = 0;
+    uint8_t cause_value = OGS_PFCP_CAUSE_MANDATORY_IE_MISSING;
+    ogs_pfcp_pdr_t *pdr = NULL;
+    ogs_pfcp_far_t *far = NULL;
     uint64_t flags = 0;
     int trigger = 0;
     ogs_sbi_stream_t *stream = NULL;
@@ -273,6 +278,10 @@ void smf_5gc_n4_handle_session_modification_response(
     flags = xact->modify_flags;
     ogs_assert(flags);
     trigger = xact->delete_trigger;
+
+    /* The delayed indirect tunnel REMOVE, if this is it, is done */
+    if (sess && sess->handover.indirect_remove_xact_id == xact->id)
+        sess->handover.indirect_remove_xact_id = OGS_INVALID_POOL_ID;
 
     /* 'stream' could be NULL in smf_qos_flow_binding() */
     if (xact->assoc_stream_id >= OGS_MIN_POOL_ID &&
@@ -299,9 +308,10 @@ void smf_5gc_n4_handle_session_modification_response(
     }
 
     if (rsp->cause.presence) {
-        if (rsp->cause.u8 != OGS_PFCP_CAUSE_REQUEST_ACCEPTED) {
-            ogs_warn("PFCP Cause [%d] : Not Accepted", rsp->cause.u8);
-            status = sbi_status_from_pfcp(rsp->cause.u8);
+        cause_value = rsp->cause.u8;
+        if (cause_value != OGS_PFCP_CAUSE_REQUEST_ACCEPTED) {
+            ogs_warn("PFCP Cause [%d] : Not Accepted", cause_value);
+            status = sbi_status_from_pfcp(cause_value);
         }
     } else {
         ogs_error("No Cause");
@@ -309,87 +319,15 @@ void smf_5gc_n4_handle_session_modification_response(
     }
 
     if (status == OGS_SBI_HTTP_STATUS_OK) {
-        int i;
-
-        uint8_t pfcp_cause_value = OGS_PFCP_CAUSE_REQUEST_ACCEPTED;
-        uint8_t offending_ie_value = 0;
-
-        ogs_pfcp_pdr_t *pdr = NULL;
-        ogs_pfcp_far_t *far = NULL;
-
         ogs_assert(sess);
-        for (i = 0; i < OGS_MAX_NUM_OF_PDR; i++) {
-            pdr = ogs_pfcp_handle_created_pdr(
-                    &sess->pfcp, &rsp->created_pdr[i],
-                    &pfcp_cause_value, &offending_ie_value);
-
-            if (!pdr)
-                break;
-        }
-
-        ogs_list_for_each_entry(&pdr_to_create_list, pdr, to_create_node) {
-            far = pdr->far;
-            ogs_assert(far);
-
-            if (pdr->src_if == OGS_PFCP_INTERFACE_CORE) {
-                ogs_assert(sess->pfcp_node);
-                if (sess->pfcp_node->up_function_features.ftup &&
-                    pdr->f_teid_len) {
-                    if (sess->local_dl_addr)
-                        ogs_freeaddrinfo(sess->local_dl_addr);
-                    if (sess->local_dl_addr6)
-                        ogs_freeaddrinfo(sess->local_dl_addr6);
-
-                    ogs_assert(OGS_OK ==
-                        ogs_pfcp_f_teid_to_sockaddr(
-                            &pdr->f_teid, pdr->f_teid_len,
-                            &sess->local_dl_addr, &sess->local_dl_addr6));
-                    sess->local_dl_teid = pdr->f_teid.teid;
-                }
-            } else if (pdr->src_if == OGS_PFCP_INTERFACE_ACCESS) {
-                if (far->dst_if == OGS_PFCP_INTERFACE_CP_FUNCTION)
-                    ogs_pfcp_far_teid_hash_set(far);
-
-                ogs_assert(sess->pfcp_node);
-                if (sess->pfcp_node->up_function_features.ftup &&
-                    pdr->f_teid_len) {
-
-                    if (far->dst_if == OGS_PFCP_INTERFACE_CORE) {
-                        if (sess->local_ul_addr)
-                            ogs_freeaddrinfo(sess->local_ul_addr);
-                        if (sess->local_ul_addr6)
-                            ogs_freeaddrinfo(sess->local_ul_addr6);
-
-                        ogs_assert(OGS_OK ==
-                            ogs_pfcp_f_teid_to_sockaddr(
-                                &pdr->f_teid, pdr->f_teid_len,
-                                &sess->local_ul_addr, &sess->local_ul_addr6));
-                        sess->local_ul_teid = pdr->f_teid.teid;
-                    } else if (far->dst_if == OGS_PFCP_INTERFACE_ACCESS) {
-                        if (sess->handover.local_dl_addr)
-                            ogs_freeaddrinfo(sess->handover.local_dl_addr);
-                        if (sess->handover.local_dl_addr6)
-                            ogs_freeaddrinfo(sess->handover.local_dl_addr6);
-
-                        ogs_assert(OGS_OK ==
-                            ogs_pfcp_f_teid_to_sockaddr(
-                                &pdr->f_teid, pdr->f_teid_len,
-                                &sess->handover.local_dl_addr,
-                                &sess->handover.local_dl_addr6));
-                        sess->handover.local_dl_teid = pdr->f_teid.teid;
-                    }
-                }
-            } else if (pdr->src_if == OGS_PFCP_INTERFACE_CP_FUNCTION) {
-                ogs_assert(OGS_ERROR != ogs_pfcp_setup_pdr_gtpu_node(pdr));
-            }
-        }
-
-        status = sbi_status_from_pfcp(pfcp_cause_value);
+        cause_value = ogs_pfcp_handle_created_pdrs(
+                &sess->pfcp, rsp->created_pdr);
+        status = sbi_status_from_pfcp(cause_value);
     }
 
     if (status != OGS_SBI_HTTP_STATUS_OK) {
         char *strerror = ogs_msprintf(
-                "PFCP Cause [%d] : Not Accepted", rsp->cause.u8);
+                "PFCP Cause [%d] : Not Accepted", cause_value);
         if (stream)
             smf_sbi_send_sm_context_update_error_log(
                     stream, status, strerror, NULL);
@@ -399,6 +337,63 @@ void smf_5gc_n4_handle_session_modification_response(
     }
 
     ogs_assert(sess);
+
+    ogs_list_for_each_entry(&pdr_to_create_list, pdr, to_create_node) {
+        far = pdr->far;
+        ogs_assert(far);
+
+        if (pdr->src_if == OGS_PFCP_INTERFACE_CORE) {
+            ogs_assert(sess->pfcp_node);
+            if (sess->pfcp_node->up_function_features.ftup &&
+                pdr->f_teid_len) {
+                if (sess->local_dl_addr)
+                    ogs_freeaddrinfo(sess->local_dl_addr);
+                if (sess->local_dl_addr6)
+                    ogs_freeaddrinfo(sess->local_dl_addr6);
+
+                ogs_assert(OGS_OK ==
+                    ogs_pfcp_f_teid_to_sockaddr(
+                        &pdr->f_teid, pdr->f_teid_len,
+                        &sess->local_dl_addr, &sess->local_dl_addr6));
+                sess->local_dl_teid = pdr->f_teid.teid;
+            }
+        } else if (pdr->src_if == OGS_PFCP_INTERFACE_ACCESS) {
+            if (far->dst_if == OGS_PFCP_INTERFACE_CP_FUNCTION)
+                ogs_pfcp_far_teid_hash_set(far);
+
+            ogs_assert(sess->pfcp_node);
+            if (sess->pfcp_node->up_function_features.ftup &&
+                pdr->f_teid_len) {
+
+                if (far->dst_if == OGS_PFCP_INTERFACE_CORE) {
+                    if (sess->local_ul_addr)
+                        ogs_freeaddrinfo(sess->local_ul_addr);
+                    if (sess->local_ul_addr6)
+                        ogs_freeaddrinfo(sess->local_ul_addr6);
+
+                    ogs_assert(OGS_OK ==
+                        ogs_pfcp_f_teid_to_sockaddr(
+                            &pdr->f_teid, pdr->f_teid_len,
+                            &sess->local_ul_addr, &sess->local_ul_addr6));
+                    sess->local_ul_teid = pdr->f_teid.teid;
+                } else if (far->dst_if == OGS_PFCP_INTERFACE_ACCESS) {
+                    if (sess->handover.local_dl_addr)
+                        ogs_freeaddrinfo(sess->handover.local_dl_addr);
+                    if (sess->handover.local_dl_addr6)
+                        ogs_freeaddrinfo(sess->handover.local_dl_addr6);
+
+                    ogs_assert(OGS_OK ==
+                        ogs_pfcp_f_teid_to_sockaddr(
+                            &pdr->f_teid, pdr->f_teid_len,
+                            &sess->handover.local_dl_addr,
+                            &sess->handover.local_dl_addr6));
+                    sess->handover.local_dl_teid = pdr->f_teid.teid;
+                }
+            }
+        } else if (pdr->src_if == OGS_PFCP_INTERFACE_CP_FUNCTION) {
+            ogs_assert(OGS_ERROR != ogs_pfcp_setup_pdr_gtpu_node(pdr));
+        }
+    }
 
     if (sess->local_ul_addr == NULL && sess->local_ul_addr6 == NULL) {
         if (stream)
@@ -620,10 +615,26 @@ void smf_5gc_n4_handle_session_modification_response(
                     sess->nsmf_param.request_indication =
                         OpenAPI_request_indication_UE_REQ_PDU_SES_REL;
 
+                    /*
+                     * The H-SMF release request can overtake its response
+                     * to this update. Store the AMF stream before sending
+                     * so PFCP deletion can complete the original request.
+                     */
+                    if (sess->amf_to_vsmf_release_stream_id >= OGS_MIN_POOL_ID &&
+                        sess->amf_to_vsmf_release_stream_id <= OGS_MAX_POOL_ID)
+                        ogs_error("UE requested release stream ID "
+                                "[%d] has not been used yet",
+                                sess->amf_to_vsmf_release_stream_id);
+                    sess->amf_to_vsmf_release_stream_id =
+                        stream ? ogs_sbi_id_from_stream(stream) :
+                            OGS_INVALID_POOL_ID;
+
                     r = smf_sbi_discover_and_send(
                             OpenAPI_service_name_nsmf_pdusession, NULL,
                             smf_nsmf_pdusession_build_hsmf_update_data,
                             sess, stream, trigger, NULL);
+                    if (r != OGS_OK)
+                        sess->amf_to_vsmf_release_stream_id = OGS_INVALID_POOL_ID;
                     ogs_expect(r == OGS_OK);
                     ogs_assert(r != OGS_ERROR);
                 } else if (trigger ==
@@ -799,6 +810,13 @@ void smf_5gc_n4_handle_session_modification_response(
                 OpenAPI_n2_sm_info_type_PATH_SWITCH_REQ_ACK, n2smbuf);
         } else if (flags & OGS_PFCP_MODIFY_N2_HANDOVER) {
 
+            /*
+             * The indirect tunnel is kept for handover.duration after
+             * completion so that packets already forwarded to it are
+             * not dropped. If the next handover starts before this
+             * delayed REMOVE is answered, it is reused as the first step
+             * of replacing the tunnel (ngap_handle_handover_request_ack).
+             */
             if (smf_sess_have_indirect_data_forwarding(sess) == true) {
                 ogs_assert(OGS_OK ==
                     smf_5gc_pfcp_send_all_pdr_modification_request(
@@ -853,15 +871,36 @@ void smf_5gc_n4_handle_session_modification_response(
      */
     } else if (flags & OGS_PFCP_MODIFY_REMOVE) {
         if (flags & OGS_PFCP_MODIFY_INDIRECT) {
-
+            /*
+             * Indirect tunnel PDR/FARs are only identified by
+             * ACCESS -> ACCESS, so a session holds one tunnel at a time
+             * and replacing it takes two PFCP round trips:
+             *
+             *   1. REMOVE the old tunnel (the request just answered)
+             *   2. CREATE the new tunnel (sent below)
+             *
+             * OGS_PFCP_MODIFY_CREATE in 'flags' marks that step 2 is still
+             * to do; smf_n4_build_pdr_to_modify_list() emitted only the
+             * Remove IEs for step 1. It is set by the caller sending
+             * REMOVE|CREATE, or added to the delayed REMOVE after handover
+             * completion when the next handover reuses it.
+             *
+             * REMOVE without CREATE is the delayed removal after handover
+             * completion or a handover cancel.
+             */
             smf_sess_delete_indirect_data_forwarding(sess);
 
-            /*
-             * OGS_PFCP_MODIFY_CREATE remains.
-             * So now we do some extra work to create an indirect tunnel.
-             */
+            /* Step 2 of the replacement */
             if (flags & OGS_PFCP_MODIFY_CREATE) {
-                smf_sess_create_indirect_data_forwarding(sess);
+                r = smf_sess_create_indirect_data_forwarding(sess);
+                if (r != OGS_OK) {
+                    if (stream)
+                        smf_sbi_send_sm_context_update_error_log(stream,
+                                OGS_SBI_HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                                "Cannot create indirect forwarding tunnel",
+                                NULL);
+                    return;
+                }
 
                 ogs_assert(OGS_OK ==
                     smf_5gc_pfcp_send_all_pdr_modification_request(
@@ -1135,7 +1174,7 @@ uint8_t smf_epc_n4_handle_session_establishment_response(
 
     smf_bearer_t *bearer = NULL;
 
-    ogs_pfcp_f_seid_t *up_f_seid = NULL;
+    ogs_pfcp_f_seid_t up_f_seid;
 
     ogs_assert(sess);
     ogs_assert(xact);
@@ -1193,7 +1232,7 @@ uint8_t smf_epc_n4_handle_session_establishment_response(
                         pdr->f_teid_len) {
                         if (pdr_bearer->pgw_s5u_addr)
                             ogs_freeaddrinfo(pdr_bearer->pgw_s5u_addr);
-                        if (pdr_bearer->pgw_s5u_addr)
+                        if (pdr_bearer->pgw_s5u_addr6)
                             ogs_freeaddrinfo(pdr_bearer->pgw_s5u_addr6);
 
                         ogs_assert(OGS_OK ==
@@ -1223,9 +1262,11 @@ uint8_t smf_epc_n4_handle_session_establishment_response(
     }
 
     /* UP F-SEID */
-    up_f_seid = rsp->up_f_seid.data;
-    ogs_assert(up_f_seid);
-    sess->upf_n4_seid = be64toh(up_f_seid->seid);
+    if (ogs_pfcp_parse_f_seid(&up_f_seid, &rsp->up_f_seid) == 0) {
+        ogs_error("Invalid UP F-SEID");
+        return OGS_PFCP_CAUSE_MANDATORY_IE_INCORRECT;
+    }
+    sess->upf_n4_seid = up_f_seid.seid;
     return OGS_PFCP_CAUSE_REQUEST_ACCEPTED;
 }
 
@@ -1247,6 +1288,59 @@ static void clear_ei_deactivation(
         if (bearer)
             bearer->ei_deactivation = false;
     }
+}
+
+/*
+ * The PFCP Session Modification was rejected. If it was triggered by a
+ * GTP-C request from the peer (Modify Bearer Request, Bearer Resource
+ * Command or Update PDP Context Request), answer that request with an
+ * error so the peer does not wait until its own timer expires.
+ *
+ * A missing Cause or an invalid Created PDR is a fault in the UPF's
+ * response, not in the peer's request, so it is reported as System Failure.
+ */
+static void send_gtp_error_response(
+        smf_sess_t *sess, ogs_gtp_xact_t *gtp_xact, uint8_t pfcp_cause)
+{
+    uint8_t response_type = 0;
+    uint8_t gtp_cause = 0;
+
+    ogs_assert(sess);
+
+    /* SMF-initiated modification : no GTP-C request is waiting */
+    if (!gtp_xact)
+        return;
+
+    switch (gtp_xact->gtp_version) {
+    case 1:
+        switch (gtp_xact->seq[0].type) {
+        case OGS_GTP1_UPDATE_PDP_CONTEXT_REQUEST_TYPE:
+            response_type = OGS_GTP1_UPDATE_PDP_CONTEXT_RESPONSE_TYPE;
+            break;
+        }
+        break;
+    case 2:
+        switch (gtp_xact->seq[0].type) {
+        case OGS_GTP2_MODIFY_BEARER_REQUEST_TYPE:
+            response_type = OGS_GTP2_MODIFY_BEARER_RESPONSE_TYPE;
+            break;
+        case OGS_GTP2_BEARER_RESOURCE_COMMAND_TYPE:
+            response_type = OGS_GTP2_BEARER_RESOURCE_FAILURE_INDICATION_TYPE;
+            break;
+        }
+        break;
+    }
+
+    if (!response_type) {
+        ogs_fatal("Unsupported GTP request [version:%u,type:%u]",
+                gtp_xact->gtp_version, gtp_xact->seq[0].type);
+        ogs_assert_if_reached();
+        return;
+    }
+
+    gtp_cause = gtp_cause_from_pfcp(pfcp_cause, gtp_xact->gtp_version);
+    ogs_gtp_send_error_message(
+            gtp_xact, sess->sgw_s5c_teid, response_type, gtp_cause);
 }
 
 void smf_epc_n4_handle_session_modification_response(
@@ -1307,11 +1401,13 @@ void smf_epc_n4_handle_session_modification_response(
         if (rsp->cause.u8 != OGS_PFCP_CAUSE_REQUEST_ACCEPTED) {
             ogs_error("PFCP Cause [%d] : Not Accepted", rsp->cause.u8);
             clear_ei_deactivation(sess, bearer, flags);
+            send_gtp_error_response(sess, gtp_xact, rsp->cause.u8);
             return;
         }
     } else {
         ogs_error("No Cause");
         clear_ei_deactivation(sess, bearer, flags);
+        send_gtp_error_response(sess, gtp_xact, OGS_PFCP_CAUSE_SYSTEM_FAILURE);
         return;
     }
 
@@ -1344,7 +1440,7 @@ void smf_epc_n4_handle_session_modification_response(
                     pdr->f_teid_len) {
                     if (pdr_bearer->pgw_s5u_addr)
                         ogs_freeaddrinfo(pdr_bearer->pgw_s5u_addr);
-                    if (pdr_bearer->pgw_s5u_addr)
+                    if (pdr_bearer->pgw_s5u_addr6)
                         ogs_freeaddrinfo(pdr_bearer->pgw_s5u_addr6);
 
                     ogs_assert(OGS_OK ==
@@ -1363,11 +1459,16 @@ void smf_epc_n4_handle_session_modification_response(
     if (pfcp_cause_value != OGS_PFCP_CAUSE_REQUEST_ACCEPTED) {
         ogs_error("PFCP Cause [%d] : Not Accepted", pfcp_cause_value);
         clear_ei_deactivation(sess, bearer, flags);
+        send_gtp_error_response(sess, gtp_xact, OGS_PFCP_CAUSE_SYSTEM_FAILURE);
         return;
     }
 
     if (flags & OGS_PFCP_MODIFY_REMOVE) {
-        ogs_assert(bearer);
+        /* A previous REMOVE response may have already removed this bearer. */
+        if (!bearer) {
+            ogs_error("Bearer has already been removed");
+            return;
+        }
         smf_bearer_remove(bearer);
 
     } else if (flags & OGS_PFCP_MODIFY_CREATE) {
@@ -1589,9 +1690,13 @@ uint8_t smf_epc_n4_handle_session_deletion_response(
     return OGS_PFCP_CAUSE_REQUEST_ACCEPTED;
 }
 
-/* Returns OGS_PFCP_CAUSE_REQUEST_ACCEPTED on success,
- * other cause value on failure */
-uint8_t smf_n4_handle_session_report_request(
+/*
+ * Returns true when the report requires the session to be released
+ * (Gy Final-Unit-Indication or no Gy peer).  A malformed or otherwise
+ * rejected report is answered with an error response but never releases
+ * the session, so it returns false.
+ */
+bool smf_n4_handle_session_report_request(
         smf_sess_t *sess, ogs_pfcp_xact_t *pfcp_xact,
         ogs_pfcp_session_report_request_t *pfcp_req)
 {
@@ -1603,8 +1708,8 @@ uint8_t smf_n4_handle_session_report_request(
     ogs_pfcp_far_t *far = NULL;
 
     ogs_pfcp_report_type_t report_type;
-    uint8_t cause_value = 0;
     uint16_t pdr_id = 0;
+    bool release_session = false;
     unsigned int i;
 
     smf_metrics_inst_global_inc(SMF_METR_GLOB_CTR_SM_N4SESSIONREPORT);
@@ -1614,23 +1719,26 @@ uint8_t smf_n4_handle_session_report_request(
 
     ogs_debug("Session Report Request");
 
-    cause_value = OGS_PFCP_CAUSE_REQUEST_ACCEPTED;
-
+    /*
+     * pfcp-sm.c rejects a Session Report Request with no session before it
+     * reaches the FSM, so sess is always set here.  Keep the guard as a
+     * defensive check.
+     */
     if (!sess) {
         ogs_error("No Context");
-        cause_value = OGS_PFCP_CAUSE_SESSION_CONTEXT_NOT_FOUND;
+        ogs_pfcp_send_error_message(pfcp_xact, 0,
+                OGS_PFCP_SESSION_REPORT_RESPONSE_TYPE,
+                OGS_PFCP_CAUSE_SESSION_CONTEXT_NOT_FOUND, 0);
+        return false;
     }
 
     if (pfcp_req->report_type.presence == 0) {
         ogs_error("No Report Type");
-        cause_value = OGS_PFCP_CAUSE_MANDATORY_IE_MISSING;
-    }
-
-    if (cause_value != OGS_PFCP_CAUSE_REQUEST_ACCEPTED) {
         ogs_pfcp_send_error_message(pfcp_xact, 0,
                 OGS_PFCP_SESSION_REPORT_RESPONSE_TYPE,
-                cause_value, 0);
-        return cause_value;
+                OGS_PFCP_CAUSE_MANDATORY_IE_MISSING,
+                OGS_PFCP_REPORT_TYPE_TYPE);
+        return false;
     }
 
     ogs_assert(sess);
@@ -1670,7 +1778,7 @@ uint8_t smf_n4_handle_session_report_request(
                         ogs_pfcp_send_error_message(pfcp_xact, 0,
                                 OGS_PFCP_SESSION_REPORT_RESPONSE_TYPE,
                                 OGS_PFCP_CAUSE_SERVICE_NOT_SUPPORTED, 0);
-                        return OGS_PFCP_CAUSE_SERVICE_NOT_SUPPORTED;
+                        return false;
                     }
 
                     if (qfi) {
@@ -1680,7 +1788,7 @@ uint8_t smf_n4_handle_session_report_request(
                             ogs_pfcp_send_error_message(pfcp_xact, 0,
                                 OGS_PFCP_SESSION_REPORT_RESPONSE_TYPE,
                                 OGS_PFCP_CAUSE_SESSION_CONTEXT_NOT_FOUND, 0);
-                            return OGS_PFCP_CAUSE_SESSION_CONTEXT_NOT_FOUND;
+                            return false;
                         }
                     }
                 } else {
@@ -1689,23 +1797,37 @@ uint8_t smf_n4_handle_session_report_request(
             }
 
             if (pfcp_req->downlink_data_report.pdr_id.presence) {
-                pdr = ogs_pfcp_pdr_find(&sess->pfcp,
-                    pfcp_req->downlink_data_report.pdr_id.u16);
+                pdr_id = pfcp_req->downlink_data_report.pdr_id.u16;
+                pdr = ogs_pfcp_pdr_find(&sess->pfcp, pdr_id);
                 if (!pdr)
                     ogs_error("Cannot find the PDR-ID[%d]", pdr_id);
             } else {
                 ogs_error("No PDR-ID");
+                ogs_pfcp_send_error_message(pfcp_xact, 0,
+                        OGS_PFCP_SESSION_REPORT_RESPONSE_TYPE,
+                        OGS_PFCP_CAUSE_MANDATORY_IE_MISSING,
+                        OGS_PFCP_PDR_ID_TYPE);
+                return false;
             }
         } else {
+            /*
+             * TS 29.244 7.5.8.1: the Downlink Data Report IE is required
+             * when the Report Type indicates DLDR.
+             */
             ogs_error("No Downlink Data Report");
+            ogs_pfcp_send_error_message(pfcp_xact, 0,
+                    OGS_PFCP_SESSION_REPORT_RESPONSE_TYPE,
+                    OGS_PFCP_CAUSE_CONDITIONAL_IE_MISSING,
+                    OGS_PFCP_DOWNLINK_DATA_REPORT_TYPE);
+            return false;
         }
 
         if (!pdr) {
-            ogs_error("No Context");
+            ogs_error("Cannot find the PDR");
             ogs_pfcp_send_error_message(pfcp_xact, 0,
                     OGS_PFCP_SESSION_REPORT_RESPONSE_TYPE,
                     OGS_PFCP_CAUSE_SESSION_CONTEXT_NOT_FOUND, 0);
-            return OGS_PFCP_CAUSE_SESSION_CONTEXT_NOT_FOUND;
+            return false;
         }
 
         switch (sess->up_cnx_state) {
@@ -1791,13 +1913,12 @@ uint8_t smf_n4_handle_session_report_request(
             } else {
                 ogs_debug("[%s:%s] Rx PFCP report after Gy Final Unit Indication",
                           smf_ue->imsi_bcd, sess->session.name);
-                /* This effectively triggers session release: */
-                cause_value = OGS_PFCP_CAUSE_NO_RESOURCES_AVAILABLE;
+                release_session = true;
             }
             break;
         case -1:
             ogs_error("No Gy Diameter Peer");
-            cause_value = OGS_PFCP_CAUSE_NO_RESOURCES_AVAILABLE;
+            release_session = true;
             break;
         /* default: continue below */
         }
@@ -1893,5 +2014,5 @@ uint8_t smf_n4_handle_session_report_request(
                     0, 0));
         }
     }
-    return cause_value;
+    return release_session;
 }

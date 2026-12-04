@@ -60,6 +60,16 @@ static uint8_t esm_cause_from_gtp(uint8_t gtp_cause)
     return OGS_NAS_ESM_CAUSE_NETWORK_FAILURE;
 }
 
+static void gtp_update_bearer_xact_delete(ogs_gtp_xact_t *xact)
+{
+    mme_bearer_t *bearer = NULL;
+
+    bearer = mme_bearer_find_by_id(OGS_POINTER_TO_UINT(xact->peer_data));
+    if (bearer && ogs_list_exists(
+                &bearer->update.xact_list, &xact->to_update_node))
+        ogs_list_remove(&bearer->update.xact_list, &xact->to_update_node);
+}
+
 static void gtp_remote_peer_timeout(ogs_gtp_xact_t *xact, void *data)
 {
     char buf[OGS_ADDRSTRLEN];
@@ -328,6 +338,12 @@ void mme_s11_handle_create_session_response(
         fail_reason = "Conditional IE missing";
         goto fail;
     }
+    if (ogs_gtp2_f_teid_check(&rsp->sender_f_teid_for_control_plane) !=
+            OGS_OK) {
+        fail_cause = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
+        fail_reason = "Invalid S11 TEID";
+        goto fail;
+    }
 
     switch (create_action) {
     case OGS_GTP_CREATE_IN_PATH_SWITCH_REQUEST:
@@ -448,6 +464,13 @@ void mme_s11_handle_create_session_response(
         }
 
         /* Data Plane(UL) : SGW-S1U */
+        if (ogs_gtp2_f_teid_check(
+                &rsp->bearer_contexts_created[i].s1_u_enodeb_f_teid) !=
+                OGS_OK) {
+            fail_cause = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
+            fail_reason = "Invalid SGW-S1U TEID";
+            goto fail;
+        }
         sgw_s1u_teid = rsp->bearer_contexts_created[i].s1_u_enodeb_f_teid.data;
         ogs_assert(sgw_s1u_teid);
         bearer->sgw_s1u_teid = be32toh(sgw_s1u_teid->teid);
@@ -459,6 +482,13 @@ void mme_s11_handle_create_session_response(
         }
 
         /* Data Plane(UL) : PGW-S5U */
+        if (ogs_gtp2_f_teid_check(
+                &rsp->bearer_contexts_created[i].s5_s8_u_sgw_f_teid) !=
+                OGS_OK) {
+            fail_cause = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
+            fail_reason = "Invalid PGW-S5U TEID";
+            goto fail;
+        }
         pgw_s5u_teid = rsp->bearer_contexts_created[i].s5_s8_u_sgw_f_teid.data;
         ogs_assert(pgw_s5u_teid);
         bearer->pgw_s5u_teid = be32toh(pgw_s5u_teid->teid);
@@ -506,6 +536,11 @@ void mme_s11_handle_create_session_response(
 
     /* Control Plane(UL) : PGW-S5C */
     if (rsp->pgw_s5_s8_s2a_s2b_f_teid_for_pmip_based_interface_or_for_gtp_based_control_plane_interface.presence) {
+        if (ogs_gtp2_f_teid_check(&rsp->pgw_s5_s8_s2a_s2b_f_teid_for_pmip_based_interface_or_for_gtp_based_control_plane_interface) != OGS_OK) {
+            fail_cause = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
+            fail_reason = "Invalid S5C TEID";
+            goto fail;
+        }
         pgw_s5c_teid = rsp->pgw_s5_s8_s2a_s2b_f_teid_for_pmip_based_interface_or_for_gtp_based_control_plane_interface.data;
         ogs_assert(pgw_s5c_teid);
         sess->pgw_s5c_teid = be32toh(pgw_s5c_teid->teid);
@@ -627,6 +662,7 @@ void mme_s11_handle_modify_bearer_response(
     uint8_t session_cause = OGS_GTP2_CAUSE_UNDEFINED_VALUE;
     int modify_action = 0;
 
+    ogs_pool_id_t mme_ue_id;
     mme_ue_t *mme_ue = NULL;
     enb_ue_t *enb_ue = NULL;
     sgw_ue_t *sgw_ue = NULL;
@@ -641,7 +677,8 @@ void mme_s11_handle_modify_bearer_response(
     ogs_assert(xact);
     modify_action = xact->modify_action;
 
-    mme_ue = mme_ue_find_by_id(OGS_POINTER_TO_UINT(xact->data));
+    mme_ue_id = OGS_POINTER_TO_UINT(xact->data);
+    mme_ue = mme_ue_find_by_id(mme_ue_id);
     enb_ue = enb_ue_find_by_id(xact->enb_ue_id);
 
     rv = ogs_gtp_xact_commit(xact);
@@ -649,13 +686,6 @@ void mme_s11_handle_modify_bearer_response(
         ogs_error("ogs_gtp_xact_commit() failed");
         return;
     }
-
-    if (!mme_ue) {
-        ogs_error("MME-UE Context has already been removed");
-        return;
-    }
-    sgw_ue = sgw_ue_find_by_id(mme_ue->sgw_ue_id);
-    ogs_assert(sgw_ue);
 
     /************************
      * Getting Cause Value
@@ -669,6 +699,25 @@ void mme_s11_handle_modify_bearer_response(
     /************************
      * Check MME-UE Context
      ************************/
+    if (!mme_ue) {
+        /*
+         * A re-attach can retire the UE and its S11 TEID before the SGW
+         * acknowledges the old S1-U path. An ordinary bearer update has
+         * no S1 procedure to complete after a successful response.
+         */
+        if (!mme_ue_from_teid && modify_action == 0 &&
+            session_cause == OGS_GTP2_CAUSE_REQUEST_ACCEPTED) {
+            ogs_warn("Late Modify Bearer Response for removed MME-UE[%d]",
+                    mme_ue_id);
+            return;
+        }
+
+        ogs_error("MME-UE Context has already been removed");
+        return;
+    }
+    sgw_ue = sgw_ue_find_by_id(mme_ue->sgw_ue_id);
+    ogs_assert(sgw_ue);
+
     cause_value = OGS_GTP2_CAUSE_REQUEST_ACCEPTED;
 
     if (!mme_ue_from_teid) {
@@ -844,10 +893,19 @@ void mme_s11_handle_delete_session_response(
         /* No Action to be taken after sessions are deleted during
          * MME Initiated detach. S1 will be cleared after receipt
          * of the detach accept from UE */
-    } else if (action == OGS_GTP_DELETE_SEND_AUTHENTICATION_REQUEST) {
-        if (mme_sess_count(mme_ue) == 1) /* Last Session */ {
-            mme_s6a_send_air(enb_ue, mme_ue, NULL);
+    } else if (action == OGS_GTP_DELETE_SEND_UPDATE_LOCATION_REQUEST) {
+        bool continue_attach = mme_ue->attach_session_delete_pending &&
+            mme_ue->nas_eps.type == MME_EPS_TYPE_ATTACH_REQUEST &&
+            OGS_FSM_CHECK(&mme_ue->sm, emm_state_initial_context_setup) &&
+            enb_ue && ENB_UE_IS_SERVING(mme_ue, enb_ue);
+
+        MME_SESS_CLEAR(sess);
+        if (!mme_sess_count(mme_ue)) {
+            mme_ue->attach_session_delete_pending = false;
+            if (continue_attach)
+                mme_s6a_send_ulr(enb_ue, mme_ue, 0);
         }
+        return;
 
     } else if (action == OGS_GTP_DELETE_SEND_DETACH_ACCEPT) {
         if (mme_sess_count(mme_ue) == 1) /* Last Session */ {
@@ -1022,10 +1080,16 @@ void mme_s11_handle_create_bearer_request(
     if (req->bearer_contexts.s1_u_enodeb_f_teid.presence == 0) {
         ogs_error("No SGW-S1U TEID");
         cause_value = OGS_GTP2_CAUSE_CONDITIONAL_IE_MISSING;
+    } else if (ogs_gtp2_f_teid_check(
+                &req->bearer_contexts.s1_u_enodeb_f_teid) != OGS_OK) {
+        cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
     }
     if (req->bearer_contexts.s4_u_sgsn_f_teid.presence == 0) {
         ogs_error("No PGW-S5U TEID");
         cause_value = OGS_GTP2_CAUSE_CONDITIONAL_IE_MISSING;
+    } else if (ogs_gtp2_f_teid_check(
+                &req->bearer_contexts.s4_u_sgsn_f_teid) != OGS_OK) {
+        cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
     }
     if (req->bearer_contexts.bearer_level_qos.presence == 0) {
         ogs_error("No QoS");
@@ -1034,6 +1098,11 @@ void mme_s11_handle_create_bearer_request(
     if (req->bearer_contexts.tft.presence == 0) {
         ogs_error("No TFT");
         cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_MISSING;
+    } else if (req->bearer_contexts.tft.len == 0 ||
+            req->bearer_contexts.tft.len > OGS_NAS_MAX_TRAFFIC_FLOW_TEMPLATE) {
+        /* The TFT is sent to the UE in a NAS LV with a one-octet length */
+        ogs_error("Invalid TFT length [%u]", req->bearer_contexts.tft.len);
+        cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
     }
 
     if (cause_value != OGS_GTP2_CAUSE_REQUEST_ACCEPTED) {
@@ -1219,6 +1288,14 @@ void mme_s11_handle_update_bearer_request(
             ogs_error("No EPS Bearer ID");
             cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_MISSING;
         }
+        if (req->bearer_contexts.tft.presence == 1 &&
+            (req->bearer_contexts.tft.len == 0 ||
+             req->bearer_contexts.tft.len >
+                OGS_NAS_MAX_TRAFFIC_FLOW_TEMPLATE)) {
+            /* The TFT is sent to the UE in a NAS LV with a one-octet length */
+            ogs_error("Invalid TFT length [%u]", req->bearer_contexts.tft.len);
+            cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
+        }
 
         if (cause_value == OGS_GTP2_CAUSE_REQUEST_ACCEPTED) {
             bearer = mme_bearer_find_by_ue_ebi(mme_ue,
@@ -1280,6 +1357,7 @@ void mme_s11_handle_update_bearer_request(
 
     xact->peer_cb = gtp_remote_peer_timeout;
     xact->peer_data = OGS_UINT_TO_POINTER(bearer->id);
+    xact->delete_cb = gtp_update_bearer_xact_delete;
 
     ogs_list_add(&bearer->update.xact_list, &xact->to_update_node);
 
@@ -1301,6 +1379,27 @@ void mme_s11_handle_update_bearer_request(
         bearer->qos.mbr.uplink = bearer_qos.ul_mbr;
         bearer->qos.gbr.downlink = bearer_qos.dl_gbr;
         bearer->qos.gbr.uplink = bearer_qos.ul_gbr;
+
+        /*
+         * Normalize a partially populated MBR/GBR set as in
+         * mme_s11_handle_create_bearer_request(), so that it cannot reach
+         * the asserts in s1ap_build_e_rab_modify_request().
+         */
+        if (bearer->qos.mbr.downlink || bearer->qos.mbr.uplink ||
+            bearer->qos.gbr.downlink || bearer->qos.gbr.uplink) {
+            if (bearer->qos.mbr.downlink == 0 ||
+                bearer->qos.mbr.downlink > OGS_MAX_BITRATE_S1AP)
+                bearer->qos.mbr.downlink = OGS_MAX_BITRATE_S1AP;
+            if (bearer->qos.mbr.uplink == 0 ||
+                bearer->qos.mbr.uplink > OGS_MAX_BITRATE_S1AP)
+                bearer->qos.mbr.uplink = OGS_MAX_BITRATE_S1AP;
+            if (bearer->qos.gbr.downlink == 0 ||
+                bearer->qos.gbr.downlink > OGS_MAX_BITRATE_S1AP)
+                bearer->qos.gbr.downlink = OGS_MAX_BITRATE_S1AP;
+            if (bearer->qos.gbr.uplink == 0 ||
+                bearer->qos.gbr.uplink > OGS_MAX_BITRATE_S1AP)
+                bearer->qos.gbr.uplink = OGS_MAX_BITRATE_S1AP;
+        }
 
         xact->update_flags |=  OGS_GTP_MODIFY_QOS_UPDATE;
     }
@@ -1330,9 +1429,7 @@ void mme_s11_handle_update_bearer_request(
                     ogs_local_conf()->time.message.gtp.t3_response_duration);
 
             MME_CLEAR_PAGING_INFO(mme_ue);
-            r = nas_eps_send_modify_bearer_context_request(bearer,
-                    req->bearer_contexts.bearer_level_qos.presence,
-                    req->bearer_contexts.tft.presence);
+            r = nas_eps_send_modify_bearer_context_request(bearer, xact);
             ogs_expect(r == OGS_OK);
             ogs_assert(r != OGS_ERROR);
         }
@@ -1352,7 +1449,7 @@ void mme_s11_handle_update_bearer_request(
 
         ogs_assert(OGS_OK ==
             mme_gtp_send_update_bearer_response(
-                bearer, OGS_GTP2_CAUSE_REQUEST_ACCEPTED));
+                bearer, xact, OGS_GTP2_CAUSE_REQUEST_ACCEPTED));
     }
 }
 
@@ -1948,6 +2045,9 @@ void mme_s11_handle_create_indirect_data_forwarding_tunnel_response(
         }
 
         if (rsp->bearer_contexts[i].s4_u_sgsn_f_teid.presence) {
+            if (ogs_gtp2_f_teid_check(
+                    &rsp->bearer_contexts[i].s4_u_sgsn_f_teid) != OGS_OK)
+                return;
             teid = rsp->bearer_contexts[i].s4_u_sgsn_f_teid.data;
             ogs_assert(teid);
 
@@ -1956,6 +2056,9 @@ void mme_s11_handle_create_indirect_data_forwarding_tunnel_response(
             ogs_assert(rv == OGS_OK);
         }
         if (rsp->bearer_contexts[i].s2b_u_epdg_f_teid_5.presence) {
+            if (ogs_gtp2_f_teid_check(
+                    &rsp->bearer_contexts[i].s2b_u_epdg_f_teid_5) != OGS_OK)
+                return;
             teid = rsp->bearer_contexts[i].s2b_u_epdg_f_teid_5.data;
             ogs_assert(teid);
 

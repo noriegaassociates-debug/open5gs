@@ -168,9 +168,14 @@ ogs_pkbuf_t *mme_s11_build_create_session_request(
         req->pgw_s5_s8_address_for_control_plane_or_pmip.len = len;
     }
 
+    len = ogs_fqdn_build(apn, sizeof(apn),
+            session->name, strlen(session->name));
+    if (len < 0) {
+        ogs_error("APN too long [%s]", session->name);
+        return NULL;
+    }
     req->access_point_name.presence = 1;
-    req->access_point_name.len = ogs_fqdn_build(
-            apn, session->name, strlen(session->name));
+    req->access_point_name.len = len;
     req->access_point_name.data = apn;
 
     req->selection_mode.presence = 1;
@@ -630,7 +635,7 @@ ogs_pkbuf_t *mme_s11_build_create_bearer_response(
         }
         rsp->bearer_contexts.s4_u_sgsn_f_teid.presence = 1;
         rsp->bearer_contexts.s4_u_sgsn_f_teid.data = &sgw_s1u_teid;
-        rsp->bearer_contexts.s4_u_sgsn_f_teid.len = OGS_GTP2_F_TEID_IPV4_LEN;
+        rsp->bearer_contexts.s4_u_sgsn_f_teid.len = len;
 
         /* Bearer Context : Cause */
         rsp->bearer_contexts.cause.presence = 1;

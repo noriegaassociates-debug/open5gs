@@ -21,6 +21,7 @@
 #include "nas-path.h"
 #include "ngap-path.h"
 #include "nnrf-handler.h"
+#include "n5geir-handler.h"
 
 
 static bool amf_nnrf_try_old_amf_discovery_fallback(
@@ -119,7 +120,7 @@ static void amf_nnrf_send_session_failure_to_ran(
 void amf_nnrf_handle_nf_discover(
         ogs_sbi_xact_t *xact, ogs_sbi_message_t *recvmsg)
 {
-    int r;
+    int r, state;
 
     ogs_sbi_nf_instance_t *nf_instance = NULL;
     ogs_sbi_object_t *sbi_object = NULL;
@@ -139,8 +140,7 @@ void amf_nnrf_handle_nf_discover(
 
     ogs_assert(recvmsg);
     ogs_assert(xact);
-    sbi_object = xact->sbi_object;
-    ogs_assert(sbi_object);
+    state = xact->state;
     service_name = xact->service_name;
     ogs_assert(service_name);
     target_nf_type = ogs_sbi_service_name_to_nf_type(service_name);
@@ -179,12 +179,33 @@ void amf_nnrf_handle_nf_discover(
         return;
     }
 
-    if (sbi_object->type == OGS_SBI_OBJ_UE_TYPE) {
+    if (xact->sbi_object_type == OGS_SBI_OBJ_UE_TYPE) {
         amf_ue = amf_ue_find_by_id(sbi_object_id);
-        ogs_assert(amf_ue);
-    } else if (sbi_object->type == OGS_SBI_OBJ_SESS_TYPE) {
+        if (!amf_ue) {
+            /*
+             * The UE can disappear during discovery. Its transaction list
+             * went away with it, so only free the transaction itself.
+             */
+            ogs_error("UE context [%d] has already been removed", sbi_object_id);
+            ogs_sbi_xact_free(xact);
+            return;
+        }
+        sbi_object = &amf_ue->sbi;
+        if (AMF_AUTH_XACT_STATE(service_name, state) &&
+                (amf_ue->confirmation_for_5g_aka.xact_id != xact->id ||
+                 !OGS_FSM_CHECK(&amf_ue->sm, gmm_state_authentication))) {
+            /* Discovery completed after this authentication was superseded. */
+            ogs_sbi_xact_remove(xact);
+            return;
+        }
+    } else if (xact->sbi_object_type == OGS_SBI_OBJ_SESS_TYPE) {
         sess = amf_sess_find_by_id(sbi_object_id);
-        ogs_assert(sess);
+        if (!sess) {
+            ogs_error("Session [%d] has already been removed", sbi_object_id);
+            ogs_sbi_xact_free(xact);
+            return;
+        }
+        sbi_object = &sess->sbi;
         amf_ue = amf_ue_find_by_id(sess->amf_ue_id);
         ogs_assert(amf_ue);
 
@@ -202,7 +223,8 @@ void amf_nnrf_handle_nf_discover(
          */
     } else {
         ogs_fatal("(NF discover) Not implemented [%s:%d]",
-                OpenAPI_service_name_ToString(service_name), sbi_object->type);
+                OpenAPI_service_name_ToString(service_name),
+                xact->sbi_object_type);
         ogs_assert_if_reached();
     }
 
@@ -211,12 +233,21 @@ void amf_nnrf_handle_nf_discover(
     nf_instance = ogs_sbi_nf_instance_find_by_discovery_param(
                     target_nf_type, requester_nf_type, discovery_option);
     if (!nf_instance) {
+        if (AMF_AUTH_XACT_STATE(service_name, state)) {
+            amf_nnrf_handle_failed_amf_discovery(xact);
+            return;
+        }
         ogs_sbi_xact_remove(xact);
 
         switch(sbi_object->type) {
         case OGS_SBI_OBJ_UE_TYPE:
             ogs_warn("[%s] (NF discover) No [%s]", amf_ue->suci,
                     OpenAPI_service_name_ToString(service_name));
+
+            if (service_name == OpenAPI_service_name_n5g_eir_eic) {
+                amf_n5geir_eic_handle_discovery_failure(amf_ue);
+                break;
+            }
 
             if (amf_nnrf_try_old_amf_discovery_fallback(
                     amf_ue, requester_nf_type, guami_presence))
@@ -235,6 +266,12 @@ void amf_nnrf_handle_nf_discover(
             ogs_assert(r != OGS_ERROR);
             break;
         case OGS_SBI_OBJ_SESS_TYPE:
+            if (state == AMF_RELEASE_SM_CONTEXT_AUTHENTICATED_REGISTRATION) {
+                amf_sbi_fail_registration_session_release(amf_ue,
+                        ran_ue_find_by_id(ran_ue_id),
+                        OGS_SBI_HTTP_STATUS_GATEWAY_TIMEOUT);
+                break;
+            }
             ogs_warn("[%d:%d] (NF discover) No [%s]", sess->psi, sess->pti,
                         OpenAPI_service_name_ToString(service_name));
 
@@ -264,20 +301,21 @@ void amf_nnrf_handle_failed_amf_discovery(
     OpenAPI_nf_type_e requester_nf_type = OpenAPI_nf_type_NULL;
     bool guami_presence = false;
     OpenAPI_service_name_e service_name = OpenAPI_service_name_NULL;
-    ogs_sbi_object_t *sbi_object = NULL;
     ogs_pool_id_t sbi_object_id = OGS_INVALID_POOL_ID;
     ogs_pool_id_t ran_ue_id = OGS_INVALID_POOL_ID;
+    ogs_pool_id_t xact_id;
+    int state = 0;
 
     amf_ue_t *amf_ue = NULL;
     amf_sess_t *sess = NULL;
 
     ogs_assert(sbi_xact);
-    sbi_object = sbi_xact->sbi_object;
-    ogs_assert(sbi_object);
     service_name = sbi_xact->service_name;
     ogs_assert(service_name);
     requester_nf_type = sbi_xact->requester_nf_type;
     ogs_assert(requester_nf_type);
+    state = sbi_xact->state;
+    xact_id = sbi_xact->id;
 
     sbi_object_id = sbi_xact->sbi_object_id;
     ogs_assert(sbi_object_id >= OGS_MIN_POOL_ID &&
@@ -298,23 +336,44 @@ void amf_nnrf_handle_failed_amf_discovery(
             ran_ue_id = ctx->ran_ue_id;
     }
 
-    ogs_assert(sbi_object->type > OGS_SBI_OBJ_BASE &&
-                sbi_object->type < OGS_SBI_OBJ_TOP);
-
-    ogs_sbi_xact_remove(sbi_xact);
-
-    switch(sbi_object->type) {
+    switch(sbi_xact->sbi_object_type) {
     case OGS_SBI_OBJ_UE_TYPE:
         amf_ue = amf_ue_find_by_id(sbi_object_id);
         if (!amf_ue) {
-            ogs_error("UE(amf_ue) Context has already been removed");
+            ogs_error("UE context [%d] has already been removed", sbi_object_id);
+            ogs_sbi_xact_free(sbi_xact);
             break;
         }
+        ogs_sbi_xact_remove(sbi_xact);
 
         ogs_error("[%s:%s] Cannot receive SBI message "
                 "[type:%d,value:%d]", amf_ue->supi, amf_ue->suci,
                 amf_ue->nas.message_type,
                 amf_ue->nas.registration.value);
+
+        if (AMF_AUTH_XACT_STATE(service_name, state)) {
+            if (amf_ue->confirmation_for_5g_aka.xact_id != xact_id)
+                break;
+            amf_ue->confirmation_for_5g_aka.xact_id = OGS_INVALID_POOL_ID;
+            if (!OGS_FSM_CHECK(&amf_ue->sm, gmm_state_authentication))
+                break;
+            CLEAR_5G_AKA_PENDING(amf_ue);
+            if (AMF_AUTH_FAILURE_REPORT(state)) {
+                amf_event_t e = { 0 };
+
+                e.h.id = AMF_EVENT_5GMM_AUTH_FAILURE_REPORT_TIMEOUT;
+                e.h.sbi.state = state;
+                e.amf_ue_id = amf_ue->id;
+                ogs_fsm_dispatch(&amf_ue->sm, &e);
+                break;
+            }
+            /* Vector and normal confirmation timeouts use the SBI 504 path. */
+        }
+
+        if (service_name == OpenAPI_service_name_n5g_eir_eic) {
+            amf_n5geir_eic_handle_discovery_failure(amf_ue);
+            break;
+        }
 
         if (amf_nnrf_try_old_amf_discovery_fallback(
                 amf_ue, requester_nf_type, guami_presence))
@@ -336,9 +395,11 @@ void amf_nnrf_handle_failed_amf_discovery(
     case OGS_SBI_OBJ_SESS_TYPE:
         sess = amf_sess_find_by_id(sbi_object_id);
         if (!sess) {
-            ogs_error("Session has already been removed");
+            ogs_error("Session [%d] has already been removed", sbi_object_id);
+            ogs_sbi_xact_free(sbi_xact);
             break;
         }
+        ogs_sbi_xact_remove(sbi_xact);
 
         amf_ue = amf_ue_find_by_id(sess->amf_ue_id);
         if (!amf_ue) {
@@ -349,12 +410,35 @@ void amf_nnrf_handle_failed_amf_discovery(
         ogs_error("[%s:%s:%d:%d] Cannot receive SBI message",
                 amf_ue->supi, amf_ue->suci, sess->psi, sess->pti);
 
+        if (state == AMF_RELEASE_SM_CONTEXT_AUTHENTICATED_REGISTRATION) {
+            amf_sbi_fail_registration_session_release(amf_ue,
+                    ran_ue_find_by_id(ran_ue_id),
+                    OGS_SBI_HTTP_STATUS_GATEWAY_TIMEOUT);
+            break;
+        }
+
+        if (state == AMF_UPDATE_SM_CONTEXT_STALE_USER_PLANE) {
+            /*
+             * [Issue #4741]
+             *
+             * The UE is not waiting on this one. ran_ue_id names the NG
+             * context it is using now, and telling that connection about a
+             * failed cleanup of an NG context that is already gone would
+             * disturb a session that is working. The cleanup is
+             * best-effort and is not retried.
+             */
+            ogs_error("[%s:%d] Stale user plane deactivation timed out",
+                    amf_ue->supi, sess->psi);
+            break;
+        }
+
         amf_nnrf_send_session_failure_to_ran(amf_ue, sess, ran_ue_id);
         break;
 
     default:
         ogs_fatal("Not implemented [%s:%d]",
-                OpenAPI_service_name_ToString(service_name), sbi_object->type);
+                OpenAPI_service_name_ToString(service_name),
+                sbi_xact->sbi_object_type);
         ogs_assert_if_reached();
     }
 }

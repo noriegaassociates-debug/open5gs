@@ -150,6 +150,7 @@ static int release_ues_of_plmn(const ogs_plmn_id_t *deleted_plmn_id)
             ran_ue_t *ran_ue = NULL;
             amf_nsmf_pdusession_sm_context_param_t param;
             int state = AMF_RELEASE_SM_CONTEXT_NO_STATE;
+            int rv;
 
             ogs_warn("[OAM] Releasing UE [SUPI=%s] - attached to deleted PLMN %s",
                      amf_ue->supi, deleted_plmn_str);
@@ -165,11 +166,14 @@ static int release_ues_of_plmn(const ogs_plmn_id_t *deleted_plmn_id)
             param.ue_timezone = true;
 
             /* Release all PDU sessions via SBI (this will properly notify SMF/UPF) */
-            amf_sbi_send_release_all_sessions(ran_ue, amf_ue, state, &param);
+            rv = amf_sbi_send_release_all_sessions(ran_ue, amf_ue, state, &param);
+            if (rv != OGS_OK)
+                ogs_error("[UE:%d] Cannot release all SM contexts for "
+                        "deleted PLMN [%s] [%d]", amf_ue->id, deleted_plmn_str, rv);
 
             /* Release RAN context */
             if (ran_ue) {
-                int rv = ngap_send_ran_ue_context_release_command(ran_ue,
+                rv = ngap_send_ran_ue_context_release_command(ran_ue,
                         NGAP_Cause_PR_nas, NGAP_CauseNas_deregister,
                         NGAP_UE_CTX_REL_NG_REMOVE_AND_UNLINK, 0);
                 ogs_expect(rv == OGS_OK);
@@ -279,9 +283,7 @@ bool namf_oam_handle_plmns_get(ogs_sbi_stream_t *stream,  ogs_sbi_message_t *mes
 
     int i, j, k;
     int status = OGS_SBI_HTTP_STATUS_OK;
-    amf_gnb_t *gnb = NULL;
     amf_ue_t *amf_ue = NULL;
-    int total_gnbs = 0;
     int total_ues = 0;
     bool already_added[OGS_MAX_NUM_OF_PLMN];
 
@@ -345,12 +347,6 @@ bool namf_oam_handle_plmns_get(ogs_sbi_stream_t *stream,  ogs_sbi_message_t *mes
         cJSON_AddItemToArray(plmns_array, plmn_obj);
     }
 
-    /* Count total connected gNBs */
-    ogs_list_for_each(&amf_self()->gnb_list, gnb) {
-        if (gnb->state.ng_setup_success)
-            total_gnbs++;
-    }
-
     /* Count total registered UEs */
     ogs_list_for_each(&amf_self()->amf_ue_list, amf_ue) {
         if (AMF_UE_HAVE_SUCI(amf_ue))
@@ -359,7 +355,8 @@ bool namf_oam_handle_plmns_get(ogs_sbi_stream_t *stream,  ogs_sbi_message_t *mes
 
     /* Add statistics to response */
     cJSON_AddNumberToObject(root, "total_plmns", count_unique_plmns());
-    cJSON_AddNumberToObject(root, "connected_gnbs", total_gnbs);
+    cJSON_AddNumberToObject(root, "connected_gnbs",
+            amf_self()->num_of_setup_gnb);
     cJSON_AddNumberToObject(root, "registered_ues", total_ues);
 
     /* Convert to string */

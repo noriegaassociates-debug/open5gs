@@ -151,6 +151,34 @@ int ogs_diam_message_experimental_rescode_set(
     return 0;
 }
 
+int ogs_diam_message_result_code_set(struct msg *msg, uint32_t result_code)
+{
+    struct dict_enumval_request request;
+    struct dict_object *entry = NULL;
+    struct dict_enumval_data data;
+
+    /*
+     * Result-Code and 3GPP Experimental-Result-Code can have the same
+     * numeric value (e.g. 5004). The caller must distinguish between
+     * them and use ogs_diam_message_experimental_rescode_set() for
+     * 3GPP results.
+     *
+     * Look up the Result-Code name in the freeDiameter dictionary.
+     * fd_msg_rescode_set() updates the E bit according to the result
+     * code and adds the Origin-Host and Origin-Realm AVPs.
+     */
+    memset(&request, 0, sizeof(request));
+    CHECK_FCT( fd_dict_search(fd_g_config->cnf_dict, DICT_TYPE,
+                TYPE_OF_AVP, ogs_diam_result_code, &request.type_obj, ENOENT) );
+
+    request.search.enum_value.u32 = result_code;
+    CHECK_FCT( fd_dict_search(fd_g_config->cnf_dict, DICT_ENUMVAL,
+                ENUMVAL_BY_STRUCT, &request, &entry, ENOENT) );
+    CHECK_FCT( fd_dict_getval(entry, &data) );
+
+    return fd_msg_rescode_set(msg, data.enum_name, NULL, NULL, 1);
+}
+
 int ogs_diam_message_vendor_specific_appid_set(struct msg *msg, uint32_t app_id)
 {
     struct avp *avp;

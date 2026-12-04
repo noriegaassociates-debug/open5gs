@@ -581,42 +581,15 @@ void smf_qos_flow_binding(smf_sess_t *sess)
                 memcpy(&qos_flow->qos, &pcc_rule->qos, sizeof(ogs_qos_t));
 
                 qos_flow_created = true;
+            }
 
-            } else {
-                ogs_assert(strcmp(qos_flow->pcc_rule.id, pcc_rule->id) == 0);
-
-                /*
-                 * Check if any MBR/GBR value is non-zero. This indicates that
-                 * the flow might require GBR/MBR-specific handling.
-                 */
-                if (pcc_rule->qos.mbr.downlink || pcc_rule->qos.mbr.uplink ||
-                    pcc_rule->qos.gbr.downlink || pcc_rule->qos.gbr.uplink) {
-
-                    /*
-                     * If new packet filters are being added, or if any MBR/GBR
-                     * field differs from what is currently set, then we must
-                     * update the QoS parameters.
-                     */
-                    if ((ogs_list_count(&qos_flow->pf_to_add_list) > 0) ||
-                        (qos_flow->qos.mbr.downlink != pcc_rule->qos.mbr.downlink) ||
-                        (qos_flow->qos.mbr.uplink != pcc_rule->qos.mbr.uplink) ||
-                        (qos_flow->qos.gbr.downlink != pcc_rule->qos.gbr.downlink) ||
-                        (qos_flow->qos.gbr.uplink != pcc_rule->qos.gbr.uplink)) {
-
-                        /*
-                         * Update the QoS parameters so that the GBR QoS Flow
-                         * Information IE is properly encoded in the upcoming
-                         * signaling (NGAP/PFCP) messages.
-                         */
-                        memcpy(&qos_flow->qos, &pcc_rule->qos, sizeof(ogs_qos_t));
-
-                        /*
-                         * Setting 'qos_presence' to true triggers encoding of
-                         * the QoS IE in the subsequent Bearer Request message.
-                         */
-                        qos_presence = true;
-                    }
-                }
+            /* A PCC rule may switch to a different QoS decision. */
+            if (!qos_flow->pcc_rule.qos_id ||
+                strcmp(qos_flow->pcc_rule.qos_id, pcc_rule->qos_id) != 0) {
+                if (qos_flow->pcc_rule.qos_id)
+                    ogs_free(qos_flow->pcc_rule.qos_id);
+                qos_flow->pcc_rule.qos_id = ogs_strdup(pcc_rule->qos_id);
+                ogs_assert(qos_flow->pcc_rule.qos_id);
             }
 
         /*
@@ -696,6 +669,78 @@ void smf_qos_flow_binding(smf_sess_t *sess)
                  * 'pf_to_add_list' now has the added flow.
                  */
                 ogs_list_add(&qos_flow->pf_to_add_list, &pf->to_add_node);
+            }
+
+            /*
+             * Issue #4526
+             *
+             * 'pf_to_add_list' is rebuilt above, so an existing QoS flow
+             * has to be compared after the rebuild. Before it, the list
+             * still holds the packet filters of the previous binding.
+             */
+            if (qos_flow_created == false) {
+                ogs_assert(strcmp(qos_flow->pcc_rule.id, pcc_rule->id) == 0);
+
+                if (qos_flow->qos.index != pcc_rule->qos.index) {
+                    qos_flow->qos.index = pcc_rule->qos.index;
+                    qos_presence = true;
+                }
+
+                /*
+                 * ARP can change on its own (e.g. AF resPrio/preemptCap/
+                 * preemptVuln over N5), regardless of MBR/GBR.
+                 */
+                if (qos_flow->qos.arp.priority_level !=
+                        pcc_rule->qos.arp.priority_level ||
+                    qos_flow->qos.arp.pre_emption_capability !=
+                        pcc_rule->qos.arp.pre_emption_capability ||
+                    qos_flow->qos.arp.pre_emption_vulnerability !=
+                        pcc_rule->qos.arp.pre_emption_vulnerability) {
+                    ogs_info("QoS Flow[QFI:%d] ARP[%d:%d:%d] -> [%d:%d:%d]",
+                            qos_flow->qfi,
+                            qos_flow->qos.arp.priority_level,
+                            qos_flow->qos.arp.pre_emption_capability,
+                            qos_flow->qos.arp.pre_emption_vulnerability,
+                            pcc_rule->qos.arp.priority_level,
+                            pcc_rule->qos.arp.pre_emption_capability,
+                            pcc_rule->qos.arp.pre_emption_vulnerability);
+                    memcpy(&qos_flow->qos.arp, &pcc_rule->qos.arp,
+                            sizeof(qos_flow->qos.arp));
+                    qos_presence = true;
+                }
+
+                /*
+                 * Check if any MBR/GBR value is non-zero. This indicates that
+                 * the flow might require GBR/MBR-specific handling.
+                 */
+                if (pcc_rule->qos.mbr.downlink || pcc_rule->qos.mbr.uplink ||
+                    pcc_rule->qos.gbr.downlink || pcc_rule->qos.gbr.uplink) {
+
+                    /*
+                     * If new packet filters are being added, or if any MBR/GBR
+                     * field differs from what is currently set, then we must
+                     * update the QoS parameters.
+                     */
+                    if ((ogs_list_count(&qos_flow->pf_to_add_list) > 0) ||
+                        (qos_flow->qos.mbr.downlink != pcc_rule->qos.mbr.downlink) ||
+                        (qos_flow->qos.mbr.uplink != pcc_rule->qos.mbr.uplink) ||
+                        (qos_flow->qos.gbr.downlink != pcc_rule->qos.gbr.downlink) ||
+                        (qos_flow->qos.gbr.uplink != pcc_rule->qos.gbr.uplink)) {
+
+                        /*
+                         * Update the QoS parameters so that the GBR QoS Flow
+                         * Information IE is properly encoded in the upcoming
+                         * signaling (NGAP/PFCP) messages.
+                         */
+                        memcpy(&qos_flow->qos, &pcc_rule->qos, sizeof(ogs_qos_t));
+
+                        /*
+                         * Setting 'qos_presence' to true triggers encoding of
+                         * the QoS IE in the subsequent Bearer Request message.
+                         */
+                        qos_presence = true;
+                    }
+                }
             }
 
             if (qos_flow_created == false &&

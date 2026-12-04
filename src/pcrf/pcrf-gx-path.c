@@ -65,6 +65,37 @@ static void pcrf_gx_raa_cb(void *data, struct msg **msg);
 static int encode_pcc_rule_definition(
         struct avp *avp, ogs_pcc_rule_t *pcc_rule, int flow_presence);
 
+/*
+ * QCI candidates for an Rx Media-Type, most preferred first, following
+ * the example derivation in TS 29.213 Table 6.3.1. The PCC rule is taken
+ * from the first candidate the subscriber has a rule for. CONTROL keeps
+ * QCI 5, the default bearer used for IMS signalling.
+ * Returns the number of candidates, or 0 for a media type not mapped.
+ */
+#define MAX_NUM_OF_QOS_CANDIDATE 2
+static int qos_candidates_from_media_type(
+        uint32_t media_type, uint8_t *qos_index)
+{
+    switch (media_type) {
+    case OGS_DIAM_RX_MEDIA_TYPE_AUDIO:
+        qos_index[0] = OGS_QOS_INDEX_1;
+        return 1;
+    case OGS_DIAM_RX_MEDIA_TYPE_VIDEO:
+        qos_index[0] = OGS_QOS_INDEX_2;
+        return 1;
+    case OGS_DIAM_RX_MEDIA_TYPE_CONTROL:
+        qos_index[0] = OGS_QOS_INDEX_5;
+        return 1;
+    case OGS_DIAM_RX_MEDIA_TYPE_APPLICATION:
+        /* QCI 1 or 2; 2 when the SSD is unknown (NOTE 6) */
+        qos_index[0] = OGS_QOS_INDEX_2;
+        qos_index[1] = OGS_QOS_INDEX_1;
+        return 2;
+    default:
+        return 0;
+    }
+}
+
 static __inline__ struct sess_state *new_state(os0_t sid)
 {
     struct sess_state *new = NULL;
@@ -474,7 +505,17 @@ static int pcrf_gx_ccr_cb(struct msg **msg, struct avp *avp,
         ogs_paa_t *paa = NULL;
 
         ret = fd_msg_avp_hdr(avp, &hdr);
-        if (ret == 0 && hdr) {
+        if (ret == 0 && hdr && hdr->avp_value) {
+            if (!hdr->avp_value->os.data ||
+                    hdr->avp_value->os.len <
+                        (OGS_IPV6_DEFAULT_PREFIX_LEN >> 3) + 2) {
+                ogs_error("Invalid Framed-IPv6-Prefix length [%zu]",
+                        hdr->avp_value->os.len);
+                result_code = OGS_DIAM_INVALID_AVP_VALUE;
+                error_occurred = 1;
+                goto out;
+            }
+
             paa = (ogs_paa_t *)hdr->avp_value->os.data;
             if (paa && paa->len == OGS_IPV6_DEFAULT_PREFIX_LEN) {
                 if (sess_data->ipv6) {
@@ -633,6 +674,80 @@ static int pcrf_gx_ccr_cb(struct msg **msg, struct avp *avp,
         result_code = OGS_DIAM_UNKNOWN_SESSION_ID;
         error_occurred = 1;
         goto out;
+    }
+
+    /*
+     * Framed-Route / Framed-IPv6-Route (Open5GS extension)
+     *
+     * In EPC the PCRF is the only NF that can hand the subscriber's
+     * framed routes to the PGW-C, so they are sent here in the CCA.
+     * TS 29.212 does not define these AVPs for Gx. The value is the
+     * RFC 2865/3162 "<prefix> <gateway> <metric>" string, built from the
+     * CIDR stored in the database. Sent with the CCA-Initial only: the
+     * PGW-C stores them when the session is created (src/smf/gx-handler.c)
+     * and does not apply changes afterwards.
+     * See the comment on ogs_session_t in lib/proto/types.h.
+     */
+    if (cc_request_type == OGS_DIAM_GX_CC_REQUEST_TYPE_INITIAL_REQUEST) {
+        for (i = 0; i < OGS_MAX_NUM_OF_FRAMED_ROUTES_IN_PDI; i++) {
+            char *value = NULL;
+
+            if (!gx_message.session_data.session.ipv4_framed_routes ||
+                !gx_message.session_data.session.ipv4_framed_routes[i])
+                break;
+            value = ogs_framed_route_build(
+                    gx_message.session_data.session.ipv4_framed_routes[i]);
+
+            ret = fd_msg_avp_new(ogs_diam_gx_framed_route, 0, &avp);
+            if (ret != 0) {
+                ogs_error("Failed to create Framed-Route AVP");
+                ogs_free(value);
+                error_occurred = 1;
+                goto out;
+            }
+            val.os.data = (uint8_t *)value;
+            val.os.len = strlen(value);
+            ret = fd_msg_avp_setvalue(avp, &val);
+            if (ret != 0 ||
+                fd_msg_avp_add(ans, MSG_BRW_LAST_CHILD, avp) != 0) {
+                ogs_error("Failed to add Framed-Route AVP");
+                ogs_free(value);
+                error_occurred = 1;
+                goto out;
+            }
+            ogs_info("Gx CCA add Framed-Route: %s", value);
+            ogs_free(value);
+        }
+
+        for (i = 0; i < OGS_MAX_NUM_OF_FRAMED_ROUTES_IN_PDI; i++) {
+            char *value = NULL;
+
+            if (!gx_message.session_data.session.ipv6_framed_routes ||
+                !gx_message.session_data.session.ipv6_framed_routes[i])
+                break;
+            value = ogs_framed_route_build(
+                    gx_message.session_data.session.ipv6_framed_routes[i]);
+
+            ret = fd_msg_avp_new(ogs_diam_gx_framed_ipv6_route, 0, &avp);
+            if (ret != 0) {
+                ogs_error("Failed to create Framed-IPv6-Route AVP");
+                ogs_free(value);
+                error_occurred = 1;
+                goto out;
+            }
+            val.os.data = (uint8_t *)value;
+            val.os.len = strlen(value);
+            ret = fd_msg_avp_setvalue(avp, &val);
+            if (ret != 0 ||
+                fd_msg_avp_add(ans, MSG_BRW_LAST_CHILD, avp) != 0) {
+                ogs_error("Failed to add Framed-IPv6-Route AVP");
+                ogs_free(value);
+                error_occurred = 1;
+                goto out;
+            }
+            ogs_info("Gx CCA add Framed-IPv6-Route: %s", value);
+            ogs_free(value);
+        }
     }
 
     if (cc_request_type == OGS_DIAM_GX_CC_REQUEST_TYPE_INITIAL_REQUEST ||
@@ -992,19 +1107,7 @@ out:
     /* Error handling */
     if (ans) {
         /* Set the Result-Code */
-        if (result_code == OGS_DIAM_AVP_UNSUPPORTED) {
-            ret = fd_msg_rescode_set(ans,
-                        (char *)"DIAMETER_AVP_UNSUPPORTED", NULL, NULL, 1);
-        } else if (result_code == OGS_DIAM_UNKNOWN_SESSION_ID) {
-            ret = fd_msg_rescode_set(ans,
-                        (char *)"DIAMETER_UNKNOWN_SESSION_ID", NULL, NULL, 1);
-        } else if (result_code == OGS_DIAM_MISSING_AVP) {
-            ret = fd_msg_rescode_set(ans,
-                        (char *)"DIAMETER_MISSING_AVP", NULL, NULL, 1);
-        } else {
-            ret = ogs_diam_message_experimental_rescode_set(ans, result_code);
-        }
-
+        ret = ogs_diam_message_result_code_set(ans, result_code);
         if (ret != 0) {
             ogs_error("Failed to set error result code");
         }
@@ -1070,8 +1173,9 @@ int pcrf_gx_send_rar(
     /* Initialize Message */
     memset(&gx_message, 0, sizeof(ogs_diam_gx_message_t));
 
-    /* Set default error result code */
-    rx_message->result_code = OGS_DIAM_UNKNOWN_SESSION_ID;
+    /* Rx carries base and 3GPP errors in different AVPs. */
+    rx_message->result_code = 0;
+    rx_message->experimental_result_code = 0;
 
     /* Create the request */
     ret = fd_msg_new(ogs_diam_gx_cmd_rar, MSGFL_ALLOC_ETEID, &req);
@@ -1091,7 +1195,8 @@ int pcrf_gx_send_rar(
         ogs_error("No session data");
         ret = fd_msg_free(req);
         ogs_assert(ret == 0);
-        rx_message->result_code = OGS_DIAM_UNKNOWN_PEER;
+        rx_message->experimental_result_code =
+            OGS_DIAM_RX_DIAMETER_IP_CAN_SESSION_NOT_AVAILABLE;
         return OGS_ERROR;
     }
 
@@ -1128,7 +1233,7 @@ int pcrf_gx_send_rar(
         if (rv != OGS_OK) {
             ogs_error("Cannot get data for IMSI(%s)+APN(%s)'",
                     sess_data->imsi_bcd, sess_data->apn);
-            rx_message->result_code =
+            rx_message->experimental_result_code =
                 OGS_DIAM_RX_DIAMETER_IP_CAN_SESSION_NOT_AVAILABLE;
             goto out;
         }
@@ -1139,33 +1244,38 @@ int pcrf_gx_send_rar(
             ogs_pcc_rule_t *pcc_rule = NULL;
             ogs_pcc_rule_t *db_pcc_rule = NULL;
             uint8_t qos_index = 0;
+            uint8_t qos_candidate[MAX_NUM_OF_QOS_CANDIDATE];
+            int num_of_qos_candidate = 0, k;
             ogs_media_component_t *media_component =
                 &rx_message->ims_data.media_component[i];
 
-            switch(media_component->media_type) {
-            case OGS_DIAM_RX_MEDIA_TYPE_AUDIO:
-                qos_index = OGS_QOS_INDEX_1;
-                break;
-            case OGS_DIAM_RX_MEDIA_TYPE_VIDEO:
-                qos_index = OGS_QOS_INDEX_2;
-                break;
-            case OGS_DIAM_RX_MEDIA_TYPE_CONTROL:
-                qos_index = OGS_QOS_INDEX_5;
-                break;
-            default:
+            if (ogs_media_is_signalling_path_status(media_component)) {
+                ogs_info("[%s:%s] AF subscribed to Signalling Path Status",
+                        sess_data->imsi_bcd, sess_data->apn);
+                continue;
+            }
+
+            num_of_qos_candidate = qos_candidates_from_media_type(
+                    media_component->media_type, qos_candidate);
+            if (num_of_qos_candidate == 0) {
                 ogs_error("Not implemented : [Media-Type:%d]",
                         media_component->media_type);
                 rx_message->result_code = OGS_DIAM_INVALID_AVP_VALUE;
                 goto out;
             }
 
-            for (j = 0; j < gx_message.session_data.num_of_pcc_rule; j++) {
-                if (gx_message.session_data.pcc_rule[j].qos.index ==
-                        qos_index) {
-                    db_pcc_rule = &gx_message.session_data.pcc_rule[j];
-                    break;
+            for (k = 0; k < num_of_qos_candidate && !db_pcc_rule; k++) {
+                for (j = 0;
+                        j < gx_message.session_data.num_of_pcc_rule; j++) {
+                    if (gx_message.session_data.pcc_rule[j].qos.index ==
+                            qos_candidate[k]) {
+                        db_pcc_rule = &gx_message.session_data.pcc_rule[j];
+                        break;
+                    }
                 }
             }
+            qos_index = db_pcc_rule ?
+                db_pcc_rule->qos.index : qos_candidate[0];
 
             if (!db_pcc_rule && (media_component->media_type
                     == OGS_DIAM_RX_MEDIA_TYPE_CONTROL)) {
@@ -1182,7 +1292,7 @@ int pcrf_gx_send_rar(
                         "Bearer(QCI:%d,ARP:%d) cannot support IMS signalling.",
                         gx_message.session_data.session.qos.index,
                         gx_message.session_data.session.qos.arp.priority_level);
-                    rx_message->result_code =
+                    rx_message->experimental_result_code =
                         OGS_DIAM_RX_DIAMETER_REQUESTED_SERVICE_NOT_AUTHORIZED;
                     goto out;
                 } else {
@@ -1191,10 +1301,12 @@ int pcrf_gx_send_rar(
             }
 
             if (!db_pcc_rule) {
-                ogs_error("CHECK WEBUI : No PCC Rule in DB [QoS Index:%d]",
-                        qos_index);
+                for (k = 0; k < num_of_qos_candidate; k++)
+                    ogs_error("CHECK WEBUI : No PCC Rule in DB "
+                            "[Media-Type:%d, QoS Index:%d]",
+                            media_component->media_type, qos_candidate[k]);
                 ogs_error("Please add PCC Rule using WEBUI");
-                rx_message->result_code =
+                rx_message->experimental_result_code =
                     OGS_DIAM_RX_DIAMETER_REQUESTED_SERVICE_NOT_AUTHORIZED;
                 goto out;
             }
@@ -1225,7 +1337,7 @@ int pcrf_gx_send_rar(
                 rv = ogs_pcc_rule_install_flow_from_media(
                         pcc_rule, media_component);
                 if (rv != OGS_OK) {
-                    rx_message->result_code =
+                    rx_message->experimental_result_code =
                         OGS_DIAM_RX_DIAMETER_FILTER_RESTRICTIONS;
                     ogs_error("install_flow() failed");
                     goto out;
@@ -1239,7 +1351,7 @@ int pcrf_gx_send_rar(
                 count = ogs_pcc_rule_num_of_flow_equal_to_media(
                         pcc_rule, media_component);
                 if (count == -1) {
-                    rx_message->result_code =
+                    rx_message->experimental_result_code =
                         OGS_DIAM_RX_DIAMETER_FILTER_RESTRICTIONS;
                     ogs_error("matched_flow() failed");
                     goto out;
@@ -1251,7 +1363,7 @@ int pcrf_gx_send_rar(
                     rv = ogs_pcc_rule_install_flow_from_media(
                             pcc_rule, media_component);
                     if (rv != OGS_OK) {
-                        rx_message->result_code =
+                        rx_message->experimental_result_code =
                             OGS_DIAM_RX_DIAMETER_FILTER_RESTRICTIONS;
                         ogs_error("install_flow() failed");
                         goto out;
@@ -1262,7 +1374,7 @@ int pcrf_gx_send_rar(
             /* Update QoS */
             rv = ogs_pcc_rule_update_qos_from_media(pcc_rule, media_component);
             if (rv != OGS_OK) {
-                rx_message->result_code =
+                rx_message->experimental_result_code =
                     OGS_DIAM_RX_DIAMETER_REQUESTED_SERVICE_NOT_AUTHORIZED;
                 ogs_error("update_qos() failed");
                 goto out;
@@ -1407,12 +1519,19 @@ out:
     ret = fd_sess_state_store(pcrf_gx_reg, session, &sess_data);
     ogs_assert(sess_data == NULL);
 
+    /* Free unsent Diameter request */
+    ret = fd_msg_free(req);
+    ogs_assert(ret == 0);
+
+    OGS_SESSION_DATA_FREE(&gx_message.session_data);
+
+    if (rx_message->result_code == ER_DIAMETER_SUCCESS)
+        return OGS_OK;
+
     OGS_DIAM_STATS_MTX(
         OGS_DIAM_STATS_INC(nb_sent);
         PCRF_DIAM_PRIV_STATS_INC(gx.tx_rar_error);
     )
-
-    OGS_SESSION_DATA_FREE(&gx_message.session_data);
 
     return OGS_ERROR;
 }

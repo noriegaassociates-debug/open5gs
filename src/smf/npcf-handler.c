@@ -25,6 +25,55 @@
 
 #include "npcf-handler.h"
 
+/*
+ * Check PCC identifiers before replacing the current policy. NULL values
+ * represent removals and must have unique keys too. Keep the check bounded
+ * by the number of PCC rules the SMF can store.
+ */
+static bool validate_pcc_rule_ids(
+        OpenAPI_sm_policy_decision_t *SmPolicyDecision)
+{
+    OpenAPI_lnode_t *node = NULL;
+    const char *ids[OGS_MAX_NUM_OF_PCC_RULE];
+    int i, num_of_ids = 0;
+
+    ogs_assert(SmPolicyDecision);
+
+    OpenAPI_list_for_each(SmPolicyDecision->pcc_rules, node) {
+        OpenAPI_map_t *PccRuleMap = node->data;
+        OpenAPI_pcc_rule_t *PccRule = NULL;
+
+        if (num_of_ids >= OGS_MAX_NUM_OF_PCC_RULE) {
+            ogs_error("Too many PccRules [%d:%d]",
+                    num_of_ids + 1, OGS_MAX_NUM_OF_PCC_RULE);
+            return false;
+        }
+
+        if (!PccRuleMap || !PccRuleMap->key || !PccRuleMap->key[0]) {
+            ogs_error("No PccRule->id");
+            return false;
+        }
+
+        PccRule = PccRuleMap->value;
+        if (PccRule &&
+            (!PccRule->pcc_rule_id ||
+             strcmp(PccRuleMap->key, PccRule->pcc_rule_id) != 0)) {
+            ogs_error("Inconsistent PCC Rule Id [%s]", PccRuleMap->key);
+            return false;
+        }
+
+        for (i = 0; i < num_of_ids; i++) {
+            if (strcmp(ids[i], PccRuleMap->key) == 0) {
+                ogs_error("Duplicate PCC Rule Id [%s]", PccRuleMap->key);
+                return false;
+            }
+        }
+        ids[num_of_ids++] = PccRuleMap->key;
+    }
+
+    return true;
+}
+
 static void update_authorized_pcc_rule_and_qos(
         smf_sess_t *sess, OpenAPI_sm_policy_decision_t *SmPolicyDecision)
 {
@@ -99,6 +148,8 @@ static void update_authorized_pcc_rule_and_qos(
 
         OpenAPI_list_for_each(SmPolicyDecision->pcc_rules, node) {
             ogs_pcc_rule_t *pcc_rule = NULL;
+            smf_bearer_t *qos_flow = NULL;
+            bool same_qos_decision = false;
 
             if (sess->policy.num_of_pcc_rule >= OGS_MAX_NUM_OF_PCC_RULE) {
                 ogs_error("Too many PccRules [%d:%d]",
@@ -189,9 +240,56 @@ static void update_authorized_pcc_rule_and_qos(
                 continue;
             }
 
+            /*
+             * TS 29.512 4.2.6.2.10 requires binding to the default
+             * flow. Do not install a dedicated flow for this rule.
+             */
+            if (QosData->def_qos_flow_indication) {
+                ogs_error("Default QoS Flow binding not supported [QosId:%s]",
+                        QosId);
+                continue;
+            }
+
+            /*
+             * TS 29.512 4.2.6.2.1 and Table 5.6.2.8-1:
+             * A partial update may omit unchanged 5QI and ARP. Only
+             * reuse them for the same QoS decision. The PCC rule alone
+             * does not identify it, as refQosData may have changed.
+             */
+            qos_flow = smf_qos_flow_find_by_pcc_rule_id(
+                    sess, PccRule->pcc_rule_id);
+            if (qos_flow && qos_flow->pcc_rule.qos_id &&
+                strcmp(qos_flow->pcc_rule.qos_id, QosId) == 0)
+                same_qos_decision = true;
+
+            if (!QosData->arp && !same_qos_decision) {
+                ogs_error("No ARP [QosId:%s]", QosId);
+                continue;
+            }
+            /* TS 38.413 9.3.1.19, Priority Level ARP */
+            if (QosData->arp &&
+                (QosData->arp->priority_level < 1 ||
+                 QosData->arp->priority_level > 15)) {
+                ogs_error("Invalid ARP priority level [%d] [QosId:%s]",
+                        QosData->arp->priority_level, QosId);
+                continue;
+            }
+
+            if (!QosData->is__5qi && !same_qos_decision) {
+                ogs_error("No 5QI [QosId:%s]", QosId);
+                continue;
+            }
+            if (QosData->is__5qi &&
+                (QosData->_5qi < 0 || QosData->_5qi > UINT8_MAX)) {
+                ogs_error("Invalid 5QI [%d] [QosId:%s]", QosData->_5qi, QosId);
+                continue;
+            }
+
             pcc_rule->type = OGS_PCC_RULE_TYPE_INSTALL;
             pcc_rule->id = ogs_strdup(PccRule->pcc_rule_id);
             ogs_assert(pcc_rule->id);
+            pcc_rule->qos_id = ogs_strdup(QosId);
+            ogs_assert(pcc_rule->qos_id);
             pcc_rule->precedence = PccRule->precedence;
 
             if (PccRule->flow_infos) {
@@ -244,9 +342,12 @@ static void update_authorized_pcc_rule_and_qos(
                 }
             }
 
-            pcc_rule->qos.index = QosData->_5qi;
-            pcc_rule->qos.arp.priority_level = QosData->priority_level;
+            if (QosData->is__5qi)
+                pcc_rule->qos.index = QosData->_5qi;
+            else
+                pcc_rule->qos.index = qos_flow->qos.index;
 
+            /* QoS priorityLevel is not the ARP priority level. */
             if (QosData->arp) {
                 pcc_rule->qos.arp.priority_level = QosData->arp->priority_level;
                 if (QosData->arp->preempt_cap ==
@@ -280,6 +381,9 @@ static void update_authorized_pcc_rule_and_qos(
                     pcc_rule->qos.arp.pre_emption_vulnerability =
                         OGS_5GC_PRE_EMPTION_DISABLED;
                 }
+            } else {
+                memcpy(&pcc_rule->qos.arp, &qos_flow->qos.arp,
+                        sizeof(pcc_rule->qos.arp));
             }
 
             if (QosData->maxbr_ul)
@@ -364,6 +468,12 @@ bool smf_npcf_smpolicycontrol_handle_create(
     SmPolicyDecision = recvmsg->SmPolicyDecision;
     if (!SmPolicyDecision) {
         ogs_error("[%s:%d] No SmPolicyDecision", smf_ue->supi, sess->psi);
+        return false;
+    }
+
+    if (!validate_pcc_rule_ids(SmPolicyDecision)) {
+        ogs_error("[%s:%d] Invalid PCC rule identifiers",
+                smf_ue->supi, sess->psi);
         return false;
     }
 
@@ -594,6 +704,16 @@ bool smf_npcf_smpolicycontrol_handle_create(
                 &ul_pdr->ue_ip_addr, &ul_pdr->ue_ip_addr_len));
     }
 
+    /*
+     * Framed routes in the PDI (TS 29.244 Framed-Route / Framed-IPv6-Route)
+     *
+     * DL PDR: lets the UPF find this session for packets destined to the
+     * routed subnet. UL PDR: lets the UPF accept packets sourced from it.
+     * Only the default QoS flow's PDRs carry them. Requires FRRT in the
+     * UPF's UP Function Features. The PDR holds the RFC 2865/3162 wire
+     * string built from the CIDR in sess->session. The EPC path does the
+     * same in src/smf/gx-handler.c.
+     */
     if (sess->session.ipv4_framed_routes &&
         sess->pfcp_node->up_function_features.frrt) {
         int i = 0;
@@ -607,7 +727,7 @@ bool smf_npcf_smpolicycontrol_handle_create(
                                sizeof(dl_pdr->ipv4_framed_routes[0]));
                 ogs_assert(dl_pdr->ipv4_framed_routes);
             }
-            dl_pdr->ipv4_framed_routes[i] = ogs_strdup(route);
+            dl_pdr->ipv4_framed_routes[i] = ogs_framed_route_build(route);
 
             if (!ul_pdr->ipv4_framed_routes) {
                 ul_pdr->ipv4_framed_routes =
@@ -615,7 +735,7 @@ bool smf_npcf_smpolicycontrol_handle_create(
                                sizeof(ul_pdr->ipv4_framed_routes[0]));
                 ogs_assert(ul_pdr->ipv4_framed_routes);
             }
-            ul_pdr->ipv4_framed_routes[i] = ogs_strdup(route);
+            ul_pdr->ipv4_framed_routes[i] = ogs_framed_route_build(route);
         }
     }
 
@@ -632,7 +752,7 @@ bool smf_npcf_smpolicycontrol_handle_create(
                                sizeof(dl_pdr->ipv6_framed_routes[0]));
                 ogs_assert(dl_pdr->ipv6_framed_routes);
             }
-            dl_pdr->ipv6_framed_routes[i] = ogs_strdup(route);
+            dl_pdr->ipv6_framed_routes[i] = ogs_framed_route_build(route);
 
             if (!ul_pdr->ipv6_framed_routes) {
                 ul_pdr->ipv6_framed_routes =
@@ -640,7 +760,7 @@ bool smf_npcf_smpolicycontrol_handle_create(
                                sizeof(ul_pdr->ipv6_framed_routes[0]));
                 ogs_assert(ul_pdr->ipv6_framed_routes);
             }
-            ul_pdr->ipv6_framed_routes[i] = ogs_strdup(route);
+            ul_pdr->ipv6_framed_routes[i] = ogs_framed_route_build(route);
         }
     }
 
@@ -651,11 +771,15 @@ bool smf_npcf_smpolicycontrol_handle_create(
 
     /* Set UPF N3 DL Outer-Header-Creation */
     if (sess->remote_dl_ip.ipv4 || sess->remote_dl_ip.ipv6) {
-        ogs_assert(OGS_OK ==
-            ogs_pfcp_ip_to_outer_header_creation(
+        rv = ogs_pfcp_ip_to_outer_header_creation(
                 &sess->remote_dl_ip,
                 &dl_far->outer_header_creation,
-                &dl_far->outer_header_creation_len));
+                &dl_far->outer_header_creation_len);
+        if (rv != OGS_OK) {
+            ogs_error("[%s:%d] Invalid downlink tunnel address",
+                    smf_ue->supi, sess->psi);
+            return false;
+        }
         dl_far->outer_header_creation.teid = sess->remote_dl_teid;
         dl_far->apply_action = OGS_PFCP_APPLY_ACTION_FORW;
     }
@@ -666,11 +790,14 @@ bool smf_npcf_smpolicycontrol_handle_create(
         (char *)"permit out 58 from ff02::2/128 to assigned";
     up2cp_pdr->num_of_flow++;
 
-    ogs_assert(OGS_OK ==
-        ogs_pfcp_ip_to_outer_header_creation(
+    rv = ogs_pfcp_ip_to_outer_header_creation(
             &ogs_gtp_self()->gtpu_ip,
             &up2cp_far->outer_header_creation,
-            &up2cp_far->outer_header_creation_len));
+            &up2cp_far->outer_header_creation_len);
+    if (rv != OGS_OK) {
+        ogs_error("[%s:%d] No local GTP-U address", smf_ue->supi, sess->psi);
+        return false;
+    }
     up2cp_far->outer_header_creation.teid = sess->index;
 
     /* Set UPF-N3 TEID & ADDR to the Default UL PDR */
@@ -780,6 +907,12 @@ bool smf_npcf_smpolicycontrol_handle_update_notify(
     SmPolicyDecision = SmPolicyNotification->sm_policy_decision;
     if (!SmPolicyDecision) {
         strerror = ogs_msprintf("[%s:%d] No SmPolicyDecision",
+                smf_ue->supi, sess->psi);
+        goto cleanup;
+    }
+
+    if (!validate_pcc_rule_ids(SmPolicyDecision)) {
+        strerror = ogs_msprintf("[%s:%d] Invalid PCC rule identifiers",
                 smf_ue->supi, sess->psi);
         goto cleanup;
     }

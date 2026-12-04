@@ -30,7 +30,7 @@ uint32_t smf_gx_handle_cca_initial_request(
         smf_sess_t *sess, ogs_diam_gx_message_t *gx_message,
         ogs_gtp_xact_t *gtp_xact)
 {
-    int i;
+    int rv, i;
 
     smf_bearer_t *bearer = NULL;
 
@@ -60,6 +60,62 @@ uint32_t smf_gx_handle_cca_initial_request(
     for (i = 0; i < gx_message->session_data.num_of_pcc_rule; i++)
         OGS_STORE_PCC_RULE(&sess->policy.pcc_rule[i],
                 &gx_message->session_data.pcc_rule[i]);
+
+    /*
+     * Framed routes from the PCRF (Gx CCA, Open5GS extension)
+     *
+     * This is the EPC counterpart of smf_nudm_sdm_handle_get() in
+     * src/smf/nudm-handler.c, where the 5GC SMF gets the same data from
+     * the UDM. Both end up in sess->session.*_framed_routes as prefixes
+     * so the PDR code below and smf_sess_remove() are shared. See the
+     * comment on ogs_session_t in lib/proto/types.h.
+     *
+     * Any previous value is released first so a repeated CCA-Initial
+     * cannot leak.
+     */
+    if (sess->session.ipv4_framed_routes) {
+        for (i = 0; i < OGS_MAX_NUM_OF_FRAMED_ROUTES_IN_PDI &&
+                sess->session.ipv4_framed_routes[i]; i++)
+            ogs_free(sess->session.ipv4_framed_routes[i]);
+        ogs_free(sess->session.ipv4_framed_routes);
+        sess->session.ipv4_framed_routes = NULL;
+    }
+    if (gx_message->session_data.session.ipv4_framed_routes) {
+        sess->session.ipv4_framed_routes = ogs_calloc(
+                OGS_MAX_NUM_OF_FRAMED_ROUTES_IN_PDI,
+                sizeof(sess->session.ipv4_framed_routes[0]));
+        ogs_assert(sess->session.ipv4_framed_routes);
+        for (i = 0; i < OGS_MAX_NUM_OF_FRAMED_ROUTES_IN_PDI &&
+                gx_message->session_data.session.ipv4_framed_routes[i]; i++) {
+            sess->session.ipv4_framed_routes[i] = ogs_strdup(
+                    gx_message->session_data.session.ipv4_framed_routes[i]);
+            ogs_assert(sess->session.ipv4_framed_routes[i]);
+            ogs_info("SMF session IPv4 framed route: %s",
+                    sess->session.ipv4_framed_routes[i]);
+        }
+    }
+
+    if (sess->session.ipv6_framed_routes) {
+        for (i = 0; i < OGS_MAX_NUM_OF_FRAMED_ROUTES_IN_PDI &&
+                sess->session.ipv6_framed_routes[i]; i++)
+            ogs_free(sess->session.ipv6_framed_routes[i]);
+        ogs_free(sess->session.ipv6_framed_routes);
+        sess->session.ipv6_framed_routes = NULL;
+    }
+    if (gx_message->session_data.session.ipv6_framed_routes) {
+        sess->session.ipv6_framed_routes = ogs_calloc(
+                OGS_MAX_NUM_OF_FRAMED_ROUTES_IN_PDI,
+                sizeof(sess->session.ipv6_framed_routes[0]));
+        ogs_assert(sess->session.ipv6_framed_routes);
+        for (i = 0; i < OGS_MAX_NUM_OF_FRAMED_ROUTES_IN_PDI &&
+                gx_message->session_data.session.ipv6_framed_routes[i]; i++) {
+            sess->session.ipv6_framed_routes[i] = ogs_strdup(
+                    gx_message->session_data.session.ipv6_framed_routes[i]);
+            ogs_assert(sess->session.ipv6_framed_routes[i]);
+            ogs_info("SMF session IPv6 framed route: %s",
+                    sess->session.ipv6_framed_routes[i]);
+        }
+    }
 
     /* APN-AMBR
      * if PCRF changes APN-AMBR, this should be included. */
@@ -131,15 +187,26 @@ uint32_t smf_gx_handle_cca_initial_request(
     up2cp_far = sess->up2cp_far;
     ogs_assert(up2cp_far);
 
-    dl_far->apply_action = OGS_PFCP_APPLY_ACTION_FORW;
-
-    /* Set Outer Header Creation to the Default DL FAR */
-    ogs_assert(OGS_OK ==
-        ogs_pfcp_ip_to_outer_header_creation(
-            &bearer->sgw_s5u_ip,
+    /* Both tunnels must be ready before enabling downlink forwarding. */
+    rv = ogs_pfcp_ip_to_outer_header_creation(&bearer->sgw_s5u_ip,
             &dl_far->outer_header_creation,
-            &dl_far->outer_header_creation_len));
+            &dl_far->outer_header_creation_len);
+    if (rv != OGS_OK) {
+        ogs_error("Cannot set the downlink outer header [EBI:%d]", bearer->ebi);
+        return ER_DIAMETER_UNABLE_TO_COMPLY;
+    }
     dl_far->outer_header_creation.teid = bearer->sgw_s5u_teid;
+
+    rv = ogs_pfcp_ip_to_outer_header_creation(&ogs_gtp_self()->gtpu_ip,
+            &up2cp_far->outer_header_creation,
+            &up2cp_far->outer_header_creation_len);
+    if (rv != OGS_OK) {
+        ogs_error("Cannot set the UP-to-CP outer header");
+        return ER_DIAMETER_UNABLE_TO_COMPLY;
+    }
+    up2cp_far->outer_header_creation.teid = sess->index;
+
+    dl_far->apply_action = OGS_PFCP_APPLY_ACTION_FORW;
 
     /* Setup PDR */
     dl_pdr = bearer->dl_pdr;
@@ -161,18 +228,73 @@ uint32_t smf_gx_handle_cca_initial_request(
         ogs_pfcp_paa_to_ue_ip_addr(&sess->paa,
             &ul_pdr->ue_ip_addr, &ul_pdr->ue_ip_addr_len));
 
-    /* Set UE-to-CP Flow-Description and Outer-Header-Creation */
+    /*
+     * Framed routes in the PDI (TS 29.244 Framed-Route / Framed-IPv6-Route)
+     *
+     * Same as the 5GC path in src/smf/npcf-handler.c: the routes go into
+     * both the DL PDR (so the UPF can find this session for packets
+     * destined to the routed subnet) and the UL PDR (so the UPF accepts
+     * packets whose source is in the subnet). Only the default bearer's
+     * PDRs carry them; dedicated bearers created later do not.
+     *
+     * The PDR holds the RFC 2865/3162 wire string, which lib/pfcp/build.c
+     * copies into the IE as is. The UPF must have advertised FRRT in its
+     * UP Function Features, otherwise the IEs are skipped and traffic
+     * to/from the subnet will not flow.
+     */
+    if ((sess->session.ipv4_framed_routes ||
+         sess->session.ipv6_framed_routes) &&
+        !sess->pfcp_node->up_function_features.frrt) {
+        ogs_warn("UPF does not advertise PFCP Framed Routing support");
+    }
+
+    if (sess->session.ipv4_framed_routes &&
+        sess->pfcp_node->up_function_features.frrt) {
+        dl_pdr->ipv4_framed_routes = ogs_calloc(
+                OGS_MAX_NUM_OF_FRAMED_ROUTES_IN_PDI,
+                sizeof(dl_pdr->ipv4_framed_routes[0]));
+        ul_pdr->ipv4_framed_routes = ogs_calloc(
+                OGS_MAX_NUM_OF_FRAMED_ROUTES_IN_PDI,
+                sizeof(ul_pdr->ipv4_framed_routes[0]));
+        ogs_assert(dl_pdr->ipv4_framed_routes);
+        ogs_assert(ul_pdr->ipv4_framed_routes);
+        for (i = 0; i < OGS_MAX_NUM_OF_FRAMED_ROUTES_IN_PDI &&
+                sess->session.ipv4_framed_routes[i]; i++) {
+            dl_pdr->ipv4_framed_routes[i] = ogs_framed_route_build(
+                    sess->session.ipv4_framed_routes[i]);
+            ul_pdr->ipv4_framed_routes[i] = ogs_framed_route_build(
+                    sess->session.ipv4_framed_routes[i]);
+            ogs_info("PFCP DL/UL PDR IPv4 framed route: %s",
+                    dl_pdr->ipv4_framed_routes[i]);
+        }
+    }
+
+    if (sess->session.ipv6_framed_routes &&
+        sess->pfcp_node->up_function_features.frrt) {
+        dl_pdr->ipv6_framed_routes = ogs_calloc(
+                OGS_MAX_NUM_OF_FRAMED_ROUTES_IN_PDI,
+                sizeof(dl_pdr->ipv6_framed_routes[0]));
+        ul_pdr->ipv6_framed_routes = ogs_calloc(
+                OGS_MAX_NUM_OF_FRAMED_ROUTES_IN_PDI,
+                sizeof(ul_pdr->ipv6_framed_routes[0]));
+        ogs_assert(dl_pdr->ipv6_framed_routes);
+        ogs_assert(ul_pdr->ipv6_framed_routes);
+        for (i = 0; i < OGS_MAX_NUM_OF_FRAMED_ROUTES_IN_PDI &&
+                sess->session.ipv6_framed_routes[i]; i++) {
+            dl_pdr->ipv6_framed_routes[i] = ogs_framed_route_build(
+                    sess->session.ipv6_framed_routes[i]);
+            ul_pdr->ipv6_framed_routes[i] = ogs_framed_route_build(
+                    sess->session.ipv6_framed_routes[i]);
+            ogs_info("PFCP DL/UL PDR IPv6 framed route: %s",
+                    dl_pdr->ipv6_framed_routes[i]);
+        }
+    }
+
+    /* Set UE-to-CP Flow-Description */
     up2cp_pdr->flow[up2cp_pdr->num_of_flow].fd = 1;
     up2cp_pdr->flow[up2cp_pdr->num_of_flow].description =
         (char *)"permit out 58 from ff02::2/128 to assigned";
     up2cp_pdr->num_of_flow++;
-
-    ogs_assert(OGS_OK ==
-        ogs_pfcp_ip_to_outer_header_creation(
-            &ogs_gtp_self()->gtpu_ip,
-            &up2cp_far->outer_header_creation,
-            &up2cp_far->outer_header_creation_len));
-    up2cp_far->outer_header_creation.teid = sess->index;
 
     /* Set F-TEID */
     ogs_assert(sess->pfcp_node);
