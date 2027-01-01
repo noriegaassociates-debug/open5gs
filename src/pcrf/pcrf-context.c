@@ -26,30 +26,6 @@ static ogs_diam_config_t g_diam_conf;
 
 int __pcrf_log_domain;
 
-/*
- * IP address to Gx Session-Id mapping
- *
- * ogs_hash_t stores the key and the value pointers as given, so an entry
- * that borrowed them from a Diameter session state would outlive its
- * owner. Each entry therefore keeps its own key and Session-Id, and
- * lookups return a copy that the caller frees.
- */
-#define MAX_IP_KEY_LEN      (OGS_IPV6_DEFAULT_PREFIX_LEN >> 3)
-
-typedef struct ip_sid_s {
-    uint8_t     key[MAX_IP_KEY_LEN];
-    int         klen;
-    uint8_t     *sid;
-} ip_sid_t;
-
-static void ip_sid_free(ip_sid_t *entry)
-{
-    ogs_assert(entry);
-    if (entry->sid)
-        ogs_free(entry->sid);
-    ogs_free(entry);
-}
-
 static int context_initialized = 0;
 
 pcrf_context_t *pcrf_self(void)
@@ -72,6 +48,8 @@ void pcrf_context_init(void)
     ogs_log_install_domain(&__ogs_dbi_domain, "dbi", ogs_core()->log.level);
     ogs_log_install_domain(&__pcrf_log_domain, "pcrf", ogs_core()->log.level);
 
+    ogs_dbi_policy_init();
+
     ogs_thread_mutex_init(&self.db_lock);
 
     ogs_thread_mutex_init(&self.hash_lock);
@@ -86,13 +64,14 @@ void pcrf_context_final(void)
     ogs_hash_index_t *hi = NULL;
 
     ogs_assert(context_initialized == 1);
+
+    ogs_dbi_policy_final();
+
     ogs_assert(self.ip_hash);
 
-    for (hi = ogs_hash_first(self.ip_hash); hi; hi = ogs_hash_next(hi)) {
-        ip_sid_t *entry = ogs_hash_this_val(hi);
-        ogs_hash_set(self.ip_hash, entry->key, entry->klen, NULL);
-        ip_sid_free(entry);
-    }
+    /* Values are ours; ogs_hash_destroy() releases the keys. */
+    for (hi = ogs_hash_first(self.ip_hash); hi; hi = ogs_hash_next(hi))
+        ogs_free(ogs_hash_this_val(hi));
     ogs_hash_destroy(self.ip_hash);
     ogs_thread_mutex_destroy(&self.hash_lock);
 
@@ -117,103 +96,9 @@ static int pcrf_context_validation(void)
         self.diam_config->cnf_diamrlm == NULL ||
         self.diam_config->cnf_addr == NULL)) {
         ogs_error("No pcrf.freeDiameter in '%s'",
-                ogs_app()->file);
+                ogs_config()->file);
         return OGS_ERROR;
     }
-
-    return OGS_OK;
-}
-
-static int policy_conf_prepare(void)
-{
-    return OGS_OK;
-}
-
-static int policy_conf_validation(void)
-{
-    int rv;
-
-    rv = ogs_app_check_policy_conf();
-    if (rv != OGS_OK) {
-        ogs_error("ogs_app_check_policy_conf() failed");
-        return OGS_ERROR;
-    }
-
-    return OGS_OK;
-}
-
-static int parse_policy_conf(ogs_yaml_iter_t *parent)
-{
-    int rv;
-    ogs_yaml_iter_t policy_array, policy_iter;
-
-    ogs_assert(parent);
-
-    rv = policy_conf_prepare();
-    if (rv != OGS_OK) return rv;
-
-    ogs_yaml_iter_recurse(parent, &policy_array);
-    do {
-        ogs_app_policy_conf_t *policy_conf = NULL;
-        ogs_app_slice_conf_t *slice_conf = NULL;
-        ogs_supi_range_t supi_range;
-        ogs_s_nssai_t s_nssai;
-
-        memset(&supi_range, 0, sizeof(ogs_supi_range_t));
-
-        OGS_YAML_ARRAY_NEXT(&policy_array, &policy_iter);
-        while (ogs_yaml_iter_next(&policy_iter)) {
-            const char *policy_key = ogs_yaml_iter_key(&policy_iter);
-            ogs_assert(policy_key);
-            if (!strcmp(policy_key, "supi_range")) {
-                rv = ogs_app_parse_supi_range_conf(&policy_iter, &supi_range);
-                if (rv != OGS_OK) {
-                    ogs_error("ogs_app_parse_supi_range_conf() failed");
-                    return rv;
-                }
-            }
-        }
-
-        if (supi_range.num) {
-            policy_conf = ogs_app_policy_conf_add(
-                    supi_range.num ? &supi_range : NULL, NULL);
-            if (!policy_conf) {
-                ogs_error("ogs_app_policy_conf_add() failed "
-                        "[supi_range.num:%d]", supi_range.num);
-                return OGS_ERROR;
-            }
-
-            s_nssai.sst = 1;
-            s_nssai.sd.v = OGS_S_NSSAI_NO_SD_VALUE;
-
-            slice_conf = ogs_app_slice_conf_add(policy_conf, &s_nssai);
-            if (!slice_conf) {
-                ogs_error("ogs_app_slice_conf_add() failed");
-                return OGS_ERROR;
-            }
-            slice_conf->data.default_indicator = true;
-        } else {
-            ogs_error("No SUPI Range");
-            return OGS_ERROR;
-        }
-
-        OGS_YAML_ARRAY_RECURSE(&policy_array, &policy_iter);
-        while (ogs_yaml_iter_next(&policy_iter)) {
-            const char *policy_key = ogs_yaml_iter_key(&policy_iter);
-            ogs_assert(policy_key);
-            if (!strcmp(policy_key, OGS_SESSION_STRING)) {
-                rv = ogs_app_parse_session_conf(&policy_iter, slice_conf);
-                if (rv != OGS_OK) {
-                    ogs_error("parse_session_conf() failed");
-                    return rv;
-                }
-            }
-        }
-
-    } while (ogs_yaml_iter_type(&policy_array) == YAML_SEQUENCE_NODE);
-
-    rv = policy_conf_validation();
-    if (rv != OGS_OK) return rv;
 
     return OGS_OK;
 }
@@ -224,7 +109,7 @@ int pcrf_context_parse_config(void)
     yaml_document_t *document = NULL;
     ogs_yaml_iter_t root_iter;
 
-    document = ogs_app()->document;
+    document = ogs_config()->document;
     ogs_assert(document);
 
     rv = pcrf_context_prepare();
@@ -233,44 +118,85 @@ int pcrf_context_parse_config(void)
     ogs_yaml_iter_init(&root_iter, document);
     while (ogs_yaml_iter_next(&root_iter)) {
         const char *root_key = ogs_yaml_iter_key(&root_iter);
-        ogs_assert(root_key);
+        if (!root_key) {
+            ogs_error("Invalid top-level configuration key");
+            return OGS_ERROR;
+        }
         if (!strcmp(root_key, "pcrf")) {
             ogs_yaml_iter_t pcrf_iter;
             ogs_yaml_iter_recurse(&root_iter, &pcrf_iter);
             while (ogs_yaml_iter_next(&pcrf_iter)) {
                 const char *pcrf_key = ogs_yaml_iter_key(&pcrf_iter);
-                ogs_assert(pcrf_key);
+                if (!pcrf_key) {
+                    ogs_error("Invalid key in pcrf");
+                    return OGS_ERROR;
+                }
                 if (!strcmp(pcrf_key, "freeDiameter")) {
-                    yaml_node_t *node =
-                        yaml_document_get_node(document, pcrf_iter.pair->value);
-                    ogs_assert(node);
-                    if (node->type == YAML_SCALAR_NODE) {
-                        self.diam_conf_path = ogs_yaml_iter_value(&pcrf_iter);
-                    } else if (node->type == YAML_MAPPING_NODE) {
-                        ogs_yaml_iter_t fd_iter;
-                        ogs_yaml_iter_recurse(&pcrf_iter, &fd_iter);
+                    ogs_yaml_iter_t fd_iter;
+                    ogs_yaml_iter_recurse(&pcrf_iter, &fd_iter);
+                    if (ogs_yaml_iter_type(&fd_iter) == YAML_SCALAR_NODE) {
+                        self.diam_conf_path = ogs_yaml_iter_value(&fd_iter);
+                    } else {
+                        if (ogs_yaml_iter_require_type(&fd_iter,
+                                    pcrf_key, YAML_MAPPING_NODE) != OGS_OK) {
+                            ogs_error("Cannot read pcrf.freeDiameter");
+                            return OGS_ERROR;
+                        }
 
                         while (ogs_yaml_iter_next(&fd_iter)) {
                             const char *fd_key = ogs_yaml_iter_key(&fd_iter);
-                            ogs_assert(fd_key);
+                            if (!fd_key) {
+                                ogs_error("Invalid key in pcrf.freeDiameter");
+                                return OGS_ERROR;
+                            }
                             if (!strcmp(fd_key, "identity")) {
-                                self.diam_config->cnf_diamid =
-                                    ogs_yaml_iter_value(&fd_iter);
+                                const char *v = ogs_yaml_iter_value(&fd_iter);
+                                if (!v) {
+                                    ogs_error("Cannot read "
+                                            "pcrf.freeDiameter.identity");
+                                    return OGS_ERROR;
+                                }
+                                self.diam_config->cnf_diamid = v;
                             } else if (!strcmp(fd_key, "realm")) {
-                                self.diam_config->cnf_diamrlm =
-                                    ogs_yaml_iter_value(&fd_iter);
+                                const char *v = ogs_yaml_iter_value(&fd_iter);
+                                if (!v) {
+                                    ogs_error("Cannot read "
+                                            "pcrf.freeDiameter.realm");
+                                    return OGS_ERROR;
+                                }
+                                self.diam_config->cnf_diamrlm = v;
                             } else if (!strcmp(fd_key, "port")) {
                                 const char *v = ogs_yaml_iter_value(&fd_iter);
-                                if (v) self.diam_config->cnf_port = atoi(v);
+                                if (!v) {
+                                    ogs_error("Cannot read "
+                                            "pcrf.freeDiameter.port");
+                                    return OGS_ERROR;
+                                }
+                                self.diam_config->cnf_port = atoi(v);
                             } else if (!strcmp(fd_key, "sec_port")) {
                                 const char *v = ogs_yaml_iter_value(&fd_iter);
-                                if (v) self.diam_config->cnf_port_tls = atoi(v);
+                                if (!v) {
+                                    ogs_error("Cannot read "
+                                            "pcrf.freeDiameter.sec_port");
+                                    return OGS_ERROR;
+                                }
+                                self.diam_config->cnf_port_tls = atoi(v);
                             } else if (!strcmp(fd_key, "listen_on")) {
-                                self.diam_config->cnf_addr =
-                                    ogs_yaml_iter_value(&fd_iter);
+                                const char *v = ogs_yaml_iter_value(&fd_iter);
+                                if (!v) {
+                                    ogs_error("Cannot read "
+                                            "pcrf.freeDiameter.listen_on");
+                                    return OGS_ERROR;
+                                }
+                                self.diam_config->cnf_addr = v;
                             } else if (!strcmp(fd_key, "no_fwd")) {
-                                self.diam_config->cnf_flags.no_fwd =
-                                    ogs_yaml_iter_bool(&fd_iter);
+                                int enabled = ogs_yaml_iter_bool(&fd_iter);
+                                if (enabled == OGS_ERROR) {
+                                    ogs_error("Cannot read "
+                                            "pcrf.freeDiameter.no_fwd");
+                                    return OGS_ERROR;
+                                }
+                                self.diam_config->cnf_flags.no_fwd = enabled;
                             } else if (!strcmp(fd_key, "load_extension")) {
                                 ogs_yaml_iter_t ext_array, ext_iter;
                                 ogs_yaml_iter_recurse(&fd_iter, &ext_array);
@@ -297,14 +223,30 @@ int pcrf_context_parse_config(void)
                                     while (ogs_yaml_iter_next(&ext_iter)) {
                                         const char *ext_key =
                                             ogs_yaml_iter_key(&ext_iter);
-                                        ogs_assert(ext_key);
+                                        if (!ext_key) {
+                                            ogs_error("Invalid key in "
+                                                    "pcrf.freeDiameter.load_extension");
+                                            return OGS_ERROR;
+                                        }
                                         if (!strcmp(ext_key, "module"))
                                         {
                                             module = ogs_yaml_iter_value(
                                                     &ext_iter);
+                                            if (!module) {
+                                                ogs_error("Cannot read "
+                                                        "pcrf.freeDiameter.load_extension."
+                                                        "module");
+                                                return OGS_ERROR;
+                                            }
                                         } else if (!strcmp(ext_key, "conf")) {
                                             conf = ogs_yaml_iter_value(
                                                     &ext_iter);
+                                            if (!conf) {
+                                                ogs_error("Cannot read "
+                                                        "pcrf.freeDiameter.load_extension."
+                                                        "conf");
+                                                return OGS_ERROR;
+                                            }
                                         } else
                                             ogs_warn("unknown key `%s`",
                                                     ext_key);
@@ -349,22 +291,46 @@ int pcrf_context_parse_config(void)
                                     while (ogs_yaml_iter_next(&conn_iter)) {
                                         const char *conn_key =
                                             ogs_yaml_iter_key(&conn_iter);
-                                        ogs_assert(conn_key);
+                                        if (!conn_key) {
+                                            ogs_error("Invalid key in "
+                                                    "pcrf.freeDiameter.connect");
+                                            return OGS_ERROR;
+                                        }
                                         if (!strcmp(conn_key, "identity")) {
                                             identity = ogs_yaml_iter_value(
                                                     &conn_iter);
+                                            if (!identity) {
+                                                ogs_error("Cannot read "
+                                                        "pcrf.freeDiameter.connect.identity");
+                                                return OGS_ERROR;
+                                            }
                                         } else if (!strcmp(conn_key,
                                                     "address")) {
                                             addr = ogs_yaml_iter_value(
                                                     &conn_iter);
+                                            if (!addr) {
+                                                ogs_error("Cannot read "
+                                                        "pcrf.freeDiameter.connect.address");
+                                                return OGS_ERROR;
+                                            }
                                         } else if (!strcmp(conn_key, "port")) {
                                             const char *v =
                                                 ogs_yaml_iter_value(&conn_iter);
-                                            if (v) port = atoi(v);
+                                            if (!v) {
+                                                ogs_error("Cannot read "
+                                                        "pcrf.freeDiameter.connect.port");
+                                                return OGS_ERROR;
+                                            }
+                                            port = atoi(v);
                                         } else if (!strcmp(conn_key, "tc_timer")) {
                                             const char *v =
                                                 ogs_yaml_iter_value(&conn_iter);
-                                            if (v) tc_timer = atoi(v);
+                                            if (!v) {
+                                                ogs_error("Cannot read "
+                                                        "pcrf.freeDiameter.connect.tc_timer");
+                                                return OGS_ERROR;
+                                            }
+                                            tc_timer = atoi(v);
                                         } else
                                             ogs_warn("unknown key `%s`",
                                                     conn_key);
@@ -389,26 +355,42 @@ int pcrf_context_parse_config(void)
                                         YAML_SEQUENCE_NODE);
                             } else if (!strcmp(fd_key, "tc_timer")) {
                                 const char *v = ogs_yaml_iter_value(&fd_iter);
-                                if (v) self.diam_config->cnf_timer_tc = atoi(v);
+                                if (!v) {
+                                    ogs_error("Cannot read "
+                                            "pcrf.freeDiameter.tc_timer");
+                                    return OGS_ERROR;
+                                }
+                                self.diam_config->cnf_timer_tc = atoi(v);
                             } else
                                 ogs_warn("unknown key `%s`", fd_key);
                         }
                     }
                 } else if (!strcmp(pcrf_key, "diameter_stats_interval")) {
                     const char *v = ogs_yaml_iter_value(&pcrf_iter);
-                    if (v) self.diam_config->stats.interval_sec = atoi(v);
+                    if (!v) {
+                        ogs_error("Cannot read pcrf.diameter_stats_interval");
+                        return OGS_ERROR;
+                    }
+                    self.diam_config->stats.interval_sec = atoi(v);
                 } else if (!strcmp(pcrf_key, "metrics")) {
                     /* handle config in metrics library */
                 } else if (!strcmp(pcrf_key, OGS_POLICY_STRING)) {
-                    rv = parse_policy_conf(&pcrf_iter);
+                    rv = ogs_dbi_parse_pcrf_policy_conf(&pcrf_iter);
                     if (rv != OGS_OK) {
-                        ogs_error("parse_policy_conf() failed");
+                        ogs_error("ogs_dbi_parse_pcrf_policy_conf() failed");
                         return rv;
                     }
                 } else
                     ogs_warn("unknown key `%s`", pcrf_key);
             }
         }
+    }
+
+    /* After pcrf.yaml, so that anything set in both is an error */
+    rv = ogs_dbi_parse_policy_file(ogs_config()->policy_file);
+    if (rv != OGS_OK) {
+        ogs_error("ogs_dbi_parse_policy_file() failed");
+        return rv;
     }
 
     rv = pcrf_context_validation();
@@ -423,9 +405,6 @@ int pcrf_db_qos_data(
     int rv, i;
     char *supi = NULL;
 
-    ogs_app_policy_conf_t *policy_conf = NULL;
-    ogs_app_slice_conf_t *slice_conf = NULL;
-
     ogs_assert(imsi_bcd);
     ogs_assert(apn);
     ogs_assert(session_data);
@@ -437,19 +416,35 @@ int pcrf_db_qos_data(
     supi = ogs_msprintf("%s-%s", OGS_ID_SUPI_TYPE_IMSI, imsi_bcd);
     ogs_assert(supi);
 
-    policy_conf = ogs_app_policy_conf_find(supi, NULL);
-    if (policy_conf)
-        slice_conf = ogs_list_first(&policy_conf->slice_list);
+    /* EPC has neither a PLMN here nor an S-NSSAI */
+    rv = ogs_dbi_session_data(supi, NULL, NULL, apn, session_data);
+    if (rv != OGS_OK)
+        ogs_warn("ogs_dbi_session_data() failed for IMSI(%s)+APN(%s)",
+                imsi_bcd, apn);
 
-    if (slice_conf) {
-        rv = ogs_app_config_session_data(supi, NULL, NULL, apn, session_data);
-        if (rv != OGS_OK)
-            ogs_error("ogs_app_config_session_data() failed for APN(%s)", apn);
-    } else {
-        rv = ogs_dbi_session_data(supi, NULL, apn, session_data);
-        if (rv != OGS_OK)
-            ogs_error("ogs_dbi_session_data() failed for IMSI(%s)+APN(%s)",
-                    imsi_bcd, apn);
+    /*
+     * Framed routes are only available from subscriber_file and MongoDB. A
+     * policy is matched by supi_range and cannot hold per-subscriber routes,
+     * so there are none in that case. See OGS_STORE_SESSION_DATA in
+     * lib/proto/types.h.
+     */
+    if (rv == OGS_OK) {
+        for (i = 0; i < OGS_MAX_NUM_OF_FRAMED_ROUTES_IN_PDI; i++) {
+            if (!session_data->session.ipv4_framed_routes ||
+                !session_data->session.ipv4_framed_routes[i])
+                break;
+            ogs_info("IPv4 framed route IMSI[%s] APN[%s]: %s",
+                    imsi_bcd, apn,
+                    session_data->session.ipv4_framed_routes[i]);
+        }
+        for (i = 0; i < OGS_MAX_NUM_OF_FRAMED_ROUTES_IN_PDI; i++) {
+            if (!session_data->session.ipv6_framed_routes ||
+                !session_data->session.ipv6_framed_routes[i])
+                break;
+            ogs_info("IPv6 framed route IMSI[%s] APN[%s]: %s",
+                    imsi_bcd, apn,
+                    session_data->session.ipv6_framed_routes[i]);
+        }
     }
 
     /* For EPC, we need to inialize Flow-Status in Pcc-Rule */
@@ -464,56 +459,56 @@ int pcrf_db_qos_data(
     return rv;
 }
 
+/*
+ * IP address to Gx Session-Id mapping
+ *
+ * ogs_hash_t copies the IP key. The value is our own copy of the
+ * Session-Id, freed when it is replaced or removed, so it does not depend
+ * on the Diameter session state. Lookups return a copy that the caller
+ * frees.
+ */
 static void sess_set(const void *key, int klen, const uint8_t *sid)
 {
-    ip_sid_t *entry = NULL;
+    char *old_sid = NULL, *new_sid = NULL;
 
     ogs_assert(key);
-    ogs_assert(klen > 0 && klen <= MAX_IP_KEY_LEN);
     ogs_assert(self.ip_hash);
+
+    if (sid) {
+        new_sid = ogs_strdup((char *)sid);
+        ogs_assert(new_sid);
+    }
 
     ogs_thread_mutex_lock(&self.hash_lock);
 
-    entry = ogs_hash_get(self.ip_hash, key, klen);
-    if (entry) {
-        ogs_hash_set(self.ip_hash, entry->key, entry->klen, NULL);
-        ip_sid_free(entry);
-    }
-
-    if (sid) {
-        entry = ogs_calloc(1, sizeof(*entry));
-        ogs_assert(entry);
-
-        memcpy(entry->key, key, klen);
-        entry->klen = klen;
-        entry->sid = (uint8_t *)ogs_strdup((char *)sid);
-        ogs_assert(entry->sid);
-
-        ogs_hash_set(self.ip_hash, entry->key, entry->klen, entry);
-    }
+    /* A NULL new_sid removes the entry. */
+    old_sid = ogs_hash_get(self.ip_hash, key, klen);
+    ogs_hash_set(self.ip_hash, key, klen, new_sid);
 
     ogs_thread_mutex_unlock(&self.hash_lock);
+
+    if (old_sid)
+        ogs_free(old_sid);
 }
 
 static uint8_t *sess_find(const void *key, int klen)
 {
-    ip_sid_t *entry = NULL;
-    uint8_t *sid = NULL;
+    char *sid = NULL;
 
     ogs_assert(key);
     ogs_assert(self.ip_hash);
 
     ogs_thread_mutex_lock(&self.hash_lock);
 
-    entry = ogs_hash_get(self.ip_hash, key, klen);
-    if (entry) {
-        sid = (uint8_t *)ogs_strdup((char *)entry->sid);
+    sid = ogs_hash_get(self.ip_hash, key, klen);
+    if (sid) {
+        sid = ogs_strdup(sid);
         ogs_assert(sid);
     }
 
     ogs_thread_mutex_unlock(&self.hash_lock);
 
-    return sid;
+    return (uint8_t *)sid;
 }
 
 void pcrf_sess_set_ipv4(const void *key, uint8_t *sid)

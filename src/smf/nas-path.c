@@ -20,7 +20,8 @@
 #include "nas-path.h"
 
 void nas_5gs_send_to_gsm(
-        smf_sess_t *sess, ogs_sbi_stream_t *stream, ogs_pkbuf_t *pkbuf)
+        smf_sess_t *sess, ogs_sbi_stream_t *stream,
+        ogs_pkbuf_t *pkbuf, bool create_sm_context)
 {
     int rv;
     smf_event_t *e = NULL;
@@ -33,6 +34,7 @@ void nas_5gs_send_to_gsm(
 
     e->sess_id = sess->id;
     e->pkbuf = pkbuf;
+    e->nas.create_sm_context = create_sm_context;
 
     if (stream) {
         ogs_pool_id_t stream_id = ogs_sbi_id_from_stream(stream);
@@ -41,7 +43,7 @@ void nas_5gs_send_to_gsm(
         e->h.sbi.data = OGS_UINT_TO_POINTER(stream_id);;
     }
 
-    rv = ogs_queue_push(ogs_app()->queue, e);
+    rv = ogs_queue_push(ogs_runtime()->queue, e);
     if (rv != OGS_OK) {
         ogs_error("ogs_queue_push() failed:%d", (int)rv);
         ogs_pkbuf_free(e->pkbuf);

@@ -24,9 +24,10 @@
 
 #include "ogs-s1ap.h"
 #include "ogs-diameter-s6a.h"
+#include "ogs-diameter-s13.h"
 #include "ogs-gtp.h"
 #include "ogs-nas-eps.h"
-#include "ogs-app.h"
+#include "ogs-runtime.h"
 #include "ogs-sctp.h"
 #include "metrics.h"
 
@@ -75,6 +76,24 @@ typedef struct served_gummei_s {
     uint8_t         mme_code[CODE_PER_MME];
 } served_gummei_t;
 
+/* Control EIR (S13) functionality */
+typedef struct mme_eir_s {
+    bool enabled;
+    const char  *host;
+    const char  *realm;
+
+    /* Whitelisted and greylisted equipment is always allowed, blacklisted
+     * always rejected (no knob, as in the AMF). Only "unknown to the EIR"
+     * (DIAMETER_ERROR_EQUIPMENT_UNKNOWN) is operator policy. */
+    ogs_eir_action_e unknown_action;
+
+    uint32_t    timeout;             /* s, ECR answer deadline. On expiry
+                                       * failure_action applies. 0 = none */
+    ogs_eir_action_e failure_action;  /* No verdict: EIR unreachable, error
+                                       * answer, or no answer within timeout */
+    ogs_eir_action_e missing_pei_action; /* no usable IMEISV to check */
+} mme_eir_t;
+
 typedef struct mme_context_s {
     const char          *diam_conf_path;  /* MME Diameter conf path */
     ogs_diam_config_t   *diam_config;     /* MME Diameter config */
@@ -94,23 +113,8 @@ typedef struct mme_context_s {
     ogs_sockaddr_t  *pgw_addr;      /* First IPv4 Address Selected */
     ogs_sockaddr_t  *pgw_addr6;     /* First IPv6 Address Selected */
 
-    /* DNS-based SGW/PGW selection (3GPP TS 29.303) */
-#define MME_DNS_MAX_SERVER 4
-    struct {
-        bool enabled;               /* `mme.dns` section present */
-        int num_of_server;
-        struct {
-            const char *address;
-            uint16_t port;          /* default 53 */
-        } server[MME_DNS_MAX_SERVER];
-        int timeout;                /* seconds per query round, default 2 */
-        int retries;                /* default 2 */
-        int protocol;               /* mme_dns_proto_e: auto | s5 | s8 */
-        int cache_ttl;              /* NAPTR/SRV cache TTL (s), default 60 */
-        int guard_timeout;          /* overall guard (ms), default 3000 */
-    } dns;
-
     ogs_list_t      enb_list;       /* ENB S1AP Client List */
+    unsigned int    num_of_setup_enb; /* Associations admitted by S1 Setup */
 
     ogs_list_t      vlr_list;       /* VLR SGsAP Client List */
     ogs_list_t      csmap_list;     /* TAI-LAI Map List */
@@ -169,7 +173,8 @@ typedef struct mme_context_s {
     ogs_list_t      mme_ue_list;
 
     ogs_hash_t *enb_addr_hash;  /* hash table for ENB Address */
-    ogs_hash_t *enb_id_hash;    /* hash table for ENB-ID */
+    /* hash table for the Global eNB ID (PLMN, eNB-ID type and value) */
+    ogs_hash_t *enb_id_hash;
     ogs_hash_t *imsi_ue_hash;   /* hash table (IMSI : MME_UE) */
     ogs_hash_t *guti_ue_hash;   /* hash table (GUTI : MME_UE) */
 
@@ -185,6 +190,7 @@ typedef struct mme_context_s {
     struct {
         const char *dnn;            /* Emergency APN */
     } emergency;
+    mme_eir_t eir;     /* Control EIR functionality */
 } mme_context_t;
 
 typedef struct mme_sgsn_route_s {
@@ -206,10 +212,6 @@ typedef struct mme_sgw_s {
     int             num_of_tac;
     uint32_t        e_cell_id[OGS_MAX_NUM_OF_CELL_ID];
     int             num_of_e_cell_id;
-
-    /* Node discovered via DNS (TS 29.303), not from the configuration
-     * file. Such nodes are kept for the lifetime of the process. */
-    bool            dns_origin;
 
     ogs_list_t      sgw_ue_list;
 } mme_sgw_t;
@@ -272,8 +274,10 @@ typedef struct mme_enb_s {
 
     ogs_fsm_t       sm;         /* A state machine */
 
+    bool            setup_complete;
     bool            enb_id_presence;
     uint32_t        enb_id;     /* eNB_ID received from eNB */
+    S1AP_ENB_ID_PR  enb_id_type; /* eNB-ID CHOICE received at S1 Setup */
     /* Optional human-readable eNB name from the S1SetupRequest eNBname
      * IE (S1AP id_eNBname).  Empty string when the eNB doesn't include
      * the IE.  Capped at 64 octets; the spec PrintableString upper
@@ -282,17 +286,11 @@ typedef struct mme_enb_s {
     ogs_plmn_id_t   plmn_id;    /* eNB PLMN-ID received from eNB */
     ogs_sctp_sock_t sctp;       /* SCTP socket */
 
-    struct {
-        bool s1_setup_success;  /* eNB S1AP Setup complete successfuly */
-    } state;
-
     int             max_num_of_ostreams;/* SCTP Max num of outbound streams */
     uint16_t        ostream_id;         /* enb_ostream_id generator */
 
     int             num_of_supported_ta_list;
     ogs_eps_tai_t   supported_ta_list[OGS_MAX_NUM_OF_SUPPORTED_TA];
-
-    ogs_pkbuf_t     *s1_reset_ack; /* Reset message */
 
     ogs_list_t      enb_ue_list;
 
@@ -307,6 +305,16 @@ typedef struct mme_emerg_s {
 
 } mme_emerg_t;
 
+#define INVALID_EPS_BEARER_ID       0
+#define MIN_EPS_BEARER_ID           5
+#define MAX_EPS_BEARER_ID           15
+
+typedef struct mme_e_rab_modify_s {
+    /* Count radio requests until the eNB answers, even if GTP expires first. */
+    unsigned int    pending;
+    ogs_pool_id_t   xact_id; /* Identifiable only for a non-overlapping request */
+} mme_e_rab_modify_t;
+
 struct enb_ue_s {
     ogs_lnode_t     lnode;
     ogs_pool_id_t   id;
@@ -318,6 +326,9 @@ struct enb_ue_s {
     uint32_t        mme_ue_s1ap_id; /* MME-UE-S1AP-ID received from MME */
 
     uint16_t        enb_ostream_id; /* SCTP output stream id for eNB */
+
+    /* E-RAB Modify responses identify the S1 UE connection and E-RAB ID. */
+    mme_e_rab_modify_t e_rab_modify[MAX_EPS_BEARER_ID + 1];
 
     /* Handover Info */
     S1AP_HandoverType_t handover_type;
@@ -336,12 +347,6 @@ struct enb_ue_s {
     /* S1 Holding timer for removing this context */
     ogs_timer_t     *t_s1_holding;
 
-    /* UEContextReleaseRequest or InitialContextSetupFailure */
-    struct {
-        S1AP_Cause_PR group;
-        long cause;
-    } relcause;
-
     /* Store by UE Context Release Command
      * Retrieve by UE Context Release Complete */
 #define S1AP_UE_CTX_REL_INVALID_ACTION                      0
@@ -352,6 +357,8 @@ struct enb_ue_s {
 #define S1AP_UE_CTX_REL_S1_HANDOVER_CANCEL                  5
 #define S1AP_UE_CTX_REL_S1_HANDOVER_FAILURE                 6
 #define S1AP_UE_CTX_REL_S1_PAGING                           7
+    /* Held for a newer S1 connection. No command has been sent yet. */
+#define S1AP_UE_CTX_REL_S1_HOLDING                          8
     uint8_t         ue_ctx_rel_action;
 
 /*
@@ -369,8 +376,6 @@ struct enb_ue_s {
 #define ENB_UE_IS_SERVING(__mME, __eNB) \
     ((__eNB)->id == (__mME)->enb_ue_id && \
      (__eNB)->ue_ctx_rel_action == S1AP_UE_CTX_REL_INVALID_ACTION)
-
-    bool            part_of_s1_reset_requested;
 
     /* Related Context */
     ogs_pool_id_t   enb_id;
@@ -399,6 +404,10 @@ struct sgw_ue_s {
 };
 
 typedef struct mme_ue_memento_s {
+    /* NAS key identifiers changed by an unauthenticated Attach. */
+    uint8_t ue_ksi, ue_tsc;
+    uint8_t mme_ksi, mme_tsc;
+
     /* UE network capability info: supported network features. */
     ogs_nas_ue_network_capability_t ue_network_capability;
     /* MS network capability info: supported network features. */
@@ -476,6 +485,9 @@ struct mme_ue_s {
 #define MME_EPS_TYPE_DETACH_REQUEST_TO_UE           6
         uint8_t     type;
 
+        /* mme identifies the stored EPS NAS security context. ue records
+         * the received identifier; short Service Request infers its TSC
+         * from the current context because the message carries only KSI. */
         struct {
         ED3(uint8_t tsc:1;,
             uint8_t ksi:3;,
@@ -525,6 +537,14 @@ struct mme_ue_s {
     char            imeisv_bcd[OGS_MAX_IMEISV_BCD_LEN+1];
     ogs_nas_mobile_identity_imeisv_t nas_mobile_identity_imeisv;
 
+    /*
+     * EIR (S13): ME identity check of the current attach. The id is
+     * carried by the ECR and must match on the answer, so that a late
+     * ECA of a cancelled or replaced procedure is ignored.
+     */
+    bool        eir_check_pending;
+    uint32_t    eir_check_id;
+
     uint8_t         msisdn[OGS_MAX_MSISDN_LEN];
     int             msisdn_len;
     char            msisdn_bcd[OGS_MAX_MSISDN_BCD_LEN+1];
@@ -543,6 +563,9 @@ struct mme_ue_s {
         ogs_timer_t     *t_gn_holding;
         ogs_pool_id_t   gtp_xact_id; /* 2g->4g SGSN Context Req/Resp/Ack gtp1c xact */
     } gn;
+
+    /* Received TAU identity, separate from the pending GUTI allocation. */
+    ogs_nas_eps_guti_t old_guti;
 
     struct {
 #define MME_NEXT_GUTI_IS_AVAILABLE(__mME) ((__mME)->next.m_tmsi)
@@ -581,7 +604,7 @@ struct mme_ue_s {
     ((__mME) && \
     ((__mME)->security_context_available == 1) && \
      ((__mME)->mac_failed == 0) && \
-     ((__mME)->nas_eps.ue.ksi != OGS_NAS_KSI_NO_KEY_IS_AVAILABLE))
+     ((__mME)->nas_eps.mme.ksi != OGS_NAS_KSI_NO_KEY_IS_AVAILABLE))
 #define CLEAR_SECURITY_CONTEXT(__mME) \
     do { \
         ogs_assert((__mME)); \
@@ -590,12 +613,33 @@ struct mme_ue_s {
     } while(0)
     int             security_context_available;
     int             mac_failed;
+    /* The secure exchange of NAS messages is established on the connection */
+    bool            integrity_verified;
 
     /* Authentication synch failure counter */
     uint8_t auth_synch_fail_count;
 
     /* flag: 1 = allow restoration of context, 0 = disallow */
     bool            can_restore_context;
+
+    /* Authenticated Attach waiting for the old PDN sessions to be deleted. */
+    bool            attach_session_delete_pending;
+
+    /*
+     * UE-initiated Detach waiting for its Delete Session Responses.
+     * EMM enters DE_REGISTERED before the SGW replies, and leaving
+     * initial context setup clears attach_session_delete_pending,
+     * so Detach needs its own flag. Cleared by the last response
+     * or a timeout.
+     */
+    bool            detach_session_delete_pending;
+
+    /*
+     * UE-initiated Detach whose Detach Accept waits for
+     * SGsAP-IMSI-DETACH-ACK (TS 29.118 5.5.2.2). Session deletion does
+     * not wait for it. See mme_send_detach_accept_on_sgs_ack().
+     */
+    bool            sgs_detach_ack_pending;
 
     /*
      * ue_context_will_remove:
@@ -698,10 +742,6 @@ struct mme_ue_s {
     /* ESM Info */
     ogs_list_t      sess_list;
 
-#define INVALID_EPS_BEARER_ID       0
-#define MIN_EPS_BEARER_ID           5
-#define MAX_EPS_BEARER_ID           15
-
 #define CLEAR_EPS_BEARER_ID(__mME) \
     do { \
         ogs_assert((__mME)); \
@@ -726,69 +766,85 @@ struct mme_ue_s {
       (enb_ue_find_by_id((__mME)->enb_ue_id) == NULL)))
     ogs_pool_id_t   enb_ue_id;
 
-#define HOLDING_S1_CONTEXT(__mME) \
+/*
+ * Put the S1 context __sERVING is using on hold, and record the hold in
+ * __hOLDER.
+ *
+ * __hOLDER and __sERVING are the same MME-UE context in the ordinary
+ * case, which HOLDING_S1_CONTEXT() below spells out. They differ only in
+ * mme_ue_release_old_context(), where the S1 context and the sessions
+ * still belong to the old MME-UE while the hold has to be recorded in the
+ * new one, because the old context is removed as soon as its sessions
+ * have been moved across.
+ *
+ * Each half of this names the UE after the context it is about: the S1
+ * context released on the way in is __hOLDER's, the one put on hold is
+ * __sERVING's. They are the same imsi_bcd unless the two differ.
+ */
+#define HOLDING_S1_CONTEXT_FOR(__hOLDER, __sERVING) \
     do { \
         enb_ue_t *enb_ue_holding = NULL; \
         \
-        enb_ue_holding = enb_ue_find_by_id((__mME)->enb_ue_holding_id); \
+        /* Whatever __hOLDER is already holding, named after __hOLDER */ \
+        enb_ue_holding = enb_ue_find_by_id((__hOLDER)->enb_ue_holding_id); \
         if (enb_ue_holding) { \
-            int r; \
             ogs_warn("[%s] Holding S1 context already exists", \
-                    (__mME)->imsi_bcd); \
+                    (__hOLDER)->imsi_bcd); \
             ogs_warn("[%s]    ENB_UE_S1AP_ID[%d] MME_UE_S1AP_ID[%d]", \
-                    (__mME)->imsi_bcd, \
+                    (__hOLDER)->imsi_bcd, \
                     enb_ue_holding->enb_ue_s1ap_id, \
                     enb_ue_holding->mme_ue_s1ap_id); \
-            r = s1ap_send_ue_context_release_command( \
-                    enb_ue_holding, \
-                    S1AP_Cause_PR_nas, S1AP_CauseNas_normal_release, \
-                    S1AP_UE_CTX_REL_S1_CONTEXT_REMOVE, 0); \
-            ogs_expect(r == OGS_OK); \
-        } else if ((__mME)->enb_ue_holding_id != OGS_INVALID_POOL_ID) { \
+            mme_enter_idle_and_send_release_command(enb_ue_holding, \
+                    S1AP_Cause_PR_nas, S1AP_CauseNas_normal_release); \
+        } else if ((__hOLDER)->enb_ue_holding_id != OGS_INVALID_POOL_ID) { \
             ogs_warn("[%s] Holding S1 context has already been removed", \
-                    (__mME)->imsi_bcd); \
+                    (__hOLDER)->imsi_bcd); \
         } \
-        (__mME)->enb_ue_holding_id = OGS_INVALID_POOL_ID; \
+        (__hOLDER)->enb_ue_holding_id = OGS_INVALID_POOL_ID; \
         \
-        enb_ue_holding = enb_ue_find_by_id((__mME)->enb_ue_id); \
+        /* The context being held is __sERVING's, and is named after it */ \
+        enb_ue_holding = enb_ue_find_by_id((__sERVING)->enb_ue_id); \
         if (enb_ue_holding) { \
             enb_ue_holding->mme_ue_id = OGS_INVALID_POOL_ID; \
             \
-            ogs_warn("[%s] Holding S1 Context", (__mME)->imsi_bcd); \
+            ogs_warn("[%s] Holding S1 Context", (__sERVING)->imsi_bcd); \
             ogs_warn("[%s]    ENB_UE_S1AP_ID[%d] MME_UE_S1AP_ID[%d]", \
-                    (__mME)->imsi_bcd, \
+                    (__sERVING)->imsi_bcd, \
                     enb_ue_holding->enb_ue_s1ap_id, \
                     enb_ue_holding->mme_ue_s1ap_id); \
             \
-            enb_ue_holding->ue_ctx_rel_action = \
-                S1AP_UE_CTX_REL_S1_CONTEXT_REMOVE; \
+            /* If a command has been sent, do not send another one */ \
+            if (enb_ue_holding->ue_ctx_rel_action == \
+                    S1AP_UE_CTX_REL_INVALID_ACTION) \
+                enb_ue_holding->ue_ctx_rel_action = \
+                    S1AP_UE_CTX_REL_S1_HOLDING; \
+            else \
+                enb_ue_holding->ue_ctx_rel_action = \
+                    S1AP_UE_CTX_REL_S1_CONTEXT_REMOVE; \
             ogs_timer_start(enb_ue_holding->t_s1_holding, \
                     mme_timer_cfg(MME_TIMER_S1_HOLDING)->duration); \
             \
-            (__mME)->enb_ue_holding_id = (__mME)->enb_ue_id; \
+            (__hOLDER)->enb_ue_holding_id = (__sERVING)->enb_ue_id; \
         } else \
             ogs_error("[%s] S1 Context has already been removed", \
-                    (__mME)->imsi_bcd); \
+                    (__sERVING)->imsi_bcd); \
     } while(0)
+#define HOLDING_S1_CONTEXT(__mME) \
+    HOLDING_S1_CONTEXT_FOR((__mME), (__mME))
 #define CLEAR_S1_CONTEXT(__mME) \
     do { \
         enb_ue_t *enb_ue_holding = NULL; \
         \
         enb_ue_holding = enb_ue_find_by_id((__mME)->enb_ue_holding_id); \
         if (enb_ue_holding) { \
-            int r; \
             ogs_warn("[%s] Clear S1 Context", (__mME)->imsi_bcd); \
             ogs_warn("[%s]    ENB_UE_S1AP_ID[%d] MME_UE_S1AP_ID[%d]", \
                     (__mME)->imsi_bcd, \
                     enb_ue_holding->enb_ue_s1ap_id, \
                     enb_ue_holding->mme_ue_s1ap_id); \
             \
-            r = s1ap_send_ue_context_release_command( \
-                    enb_ue_holding, \
-                    S1AP_Cause_PR_nas, S1AP_CauseNas_normal_release, \
-                    S1AP_UE_CTX_REL_S1_CONTEXT_REMOVE, 0); \
-            ogs_expect(r == OGS_OK); \
-            ogs_assert(r != OGS_ERROR); \
+            mme_enter_idle_and_send_release_command(enb_ue_holding, \
+                    S1AP_Cause_PR_nas, S1AP_CauseNas_normal_release); \
         } \
         (__mME)->enb_ue_holding_id = OGS_INVALID_POOL_ID; \
     } while(0)
@@ -980,6 +1036,19 @@ struct mme_ue_s {
     (mme_ue_have_active_eps_bearers(__mME))
 #define MME_SESSION_RELEASE_PENDING(__mME) \
     (mme_ue_have_session_release_pending(__mME))
+
+/*
+ * TS 29.118 5.5.2.2: for IMSI only detach or combined EPS/IMSI detach
+ * not due to switch off, Detach Accept waits for SGsAP-IMSI-DETACH-ACK.
+ * For EPS detach, it does not wait (5.4.2.2).
+ */
+#define MME_DETACH_ACCEPT_WAITS_FOR_SGS_ACK(__mME) \
+    ((__mME)->nas_eps.detach.switch_off == 0 && \
+     ((__mME)->nas_eps.detach.value == \
+        OGS_NAS_DETACH_TYPE_FROM_UE_IMSI_DETACH || \
+      (__mME)->nas_eps.detach.value == \
+        OGS_NAS_DETACH_TYPE_FROM_UE_COMBINED_EPS_IMSI_DETACH))
+
 typedef struct mme_sess_s {
     ogs_lnode_t     lnode;
     ogs_pool_id_t   id;
@@ -998,6 +1067,7 @@ typedef struct mme_sess_s {
     /* Related Context */
     ogs_pool_id_t   mme_ue_id;
 
+    /* Owned PDN configuration, independent of the UE subscription list. */
     ogs_session_t   *session;
 
     /* PDN Address Allocation (PAA) */
@@ -1020,9 +1090,6 @@ typedef struct mme_sess_s {
 
     /* Save Extended Protocol Configuration Options from PGW */
     ogs_tlv_octet_t pgw_epco;
-
-    /* DNS-based gateway selection state (mme-dns.c pool id) */
-    ogs_pool_id_t   dns_id;
 } mme_sess_t;
 
 #define MME_HAVE_ENB_S1U_PATH(__bEARER) \
@@ -1083,6 +1150,9 @@ typedef struct mme_bearer_s {
 
     uint32_t        target_s1u_teid;    /* Target S1U TEID from HO-Req-Ack */
     ogs_ip_t        target_s1u_ip;      /* Target S1U ADDR from HO-Req-Ack */
+
+    /* E-RABSetupRequest sent, its response not yet */
+    bool            e_rab_setup_request_pending;
 
     uint32_t        enb_dl_teid;
     ogs_ip_t        enb_dl_ip;
@@ -1197,11 +1267,14 @@ void mme_ue_set_hss_identity(mme_ue_t *mme_ue,
 void mme_ue_clear_hss_identity(mme_ue_t *mme_ue);
 
 mme_enb_t *mme_enb_add(ogs_sock_t *sock, ogs_sockaddr_t *addr);
+void mme_enb_mark_setup_complete(mme_enb_t *enb);
 int mme_enb_remove(mme_enb_t *enb);
 int mme_enb_remove_all(void);
 mme_enb_t *mme_enb_find_by_addr(const ogs_sockaddr_t *addr);
-mme_enb_t *mme_enb_find_by_enb_id(uint32_t enb_id);
-int mme_enb_set_enb_id(mme_enb_t *enb, uint32_t enb_id);
+mme_enb_t *mme_enb_find_by_enb_id(const ogs_plmn_id_t *plmn_id,
+        S1AP_ENB_ID_PR enb_id_type, uint32_t enb_id);
+void mme_enb_set_enb_id(mme_enb_t *enb, const ogs_plmn_id_t *plmn_id,
+        S1AP_ENB_ID_PR enb_id_type, uint32_t enb_id);
 int mme_enb_sock_type(ogs_sock_t *sock);
 mme_enb_t *mme_enb_find_by_id(ogs_pool_id_t id);
 
@@ -1227,6 +1300,8 @@ typedef enum {
 sgw_relocation_e sgw_ue_check_if_relocated(mme_ue_t *mme_ue);
 
 void mme_ue_new_guti(mme_ue_t *mme_ue);
+void mme_ue_publish_next_guti(mme_ue_t *mme_ue);
+void mme_ue_unpublish_next_guti(mme_ue_t *mme_ue);
 void mme_ue_confirm_guti(mme_ue_t *mme_ue);
 
 #define INVALID_P_TMSI 0
@@ -1234,6 +1309,9 @@ void mme_ue_set_p_tmsi(
         mme_ue_t *mme_ue,
         ogs_nas_mobile_identity_tmsi_t *nas_mobile_identity_tmsi);
 void mme_ue_confirm_p_tmsi(mme_ue_t *mme_ue);
+
+bool mme_ue_needs_location_update(mme_ue_t *mme_ue);
+bool mme_ue_vlr_is_unreachable(mme_ue_t *mme_ue);
 
 mme_ue_t *mme_ue_add(enb_ue_t *enb_ue);
 void mme_ue_remove(mme_ue_t *mme_ue);
@@ -1249,18 +1327,39 @@ mme_ue_t *mme_ue_find_by_guti(const ogs_nas_eps_guti_t *nas_guti);
 mme_ue_t *mme_ue_find_by_s11_local_teid(uint32_t teid);
 mme_ue_t *mme_ue_find_by_gn_local_teid(uint32_t teid);
 
-mme_ue_t *mme_ue_find_by_message(const ogs_nas_eps_message_t *message);
-
-/* Which procedure supplied the IMSI - logged at the OLD UE context
- * migration, so we can tell which callers actually reach it. */
 typedef enum {
-    MME_UE_IMSI_FROM_ATTACH_REQUEST = 0,
-    MME_UE_IMSI_FROM_IDENTITY_RESPONSE,
-    MME_UE_IMSI_FROM_SGSN_CONTEXT_RESPONSE,
-} mme_ue_imsi_source_e;
+    MME_UE_MATCH_NONE,
+    MME_UE_MATCH_GUTI,          /* Includes an M-TMSI match. */
+    MME_UE_MATCH_PENDING_GUTI,
+    MME_UE_MATCH_IMSI,
+} mme_ue_match_e;
 
-int mme_ue_set_imsi(mme_ue_t *mme_ue, char *imsi_bcd,
-        mme_ue_imsi_source_e source);
+/* If supplied, match tells which identity matched the UE. */
+mme_ue_t *mme_ue_find_by_message(
+        const ogs_nas_eps_message_t *message, mme_ue_match_e *match);
+
+/*
+ * A UE names its IMSI before it is authenticated, so the MME takes it in two
+ * steps. The AMF does the same, see amf_ue_set_suci() :
+ *
+ *   MME                                  AMF
+ *   Attach Request, Identity Response    Registration Request, Identity Resp.
+ *     mme_ue_set_imsi()                    amf_ue_set_suci()
+ *   AKA                                  AKA
+ *                                          amf_ue_set_supi()
+ *   Security Mode Complete               Security Mode Complete
+ *     mme_ue_confirm_imsi()                amf_ue_confirm_supi()
+ *
+ * If the context comes from the old SGSN, the IMSI is already authenticated.
+ * SGSN Context Response calls both.
+ */
+
+/* Set the IMSI. An old UE context with the same IMSI is still in use.
+ * Return OGS_ERROR if imsi_bcd is not 1 to 15 decimal digits. Neither UE
+ * context is changed then. */
+int mme_ue_set_imsi(mme_ue_t *mme_ue, char *imsi_bcd);
+/* Replace the old UE context with the same IMSI. */
+void mme_ue_confirm_imsi(mme_ue_t *mme_ue);
 
 bool mme_ue_have_indirect_tunnel(mme_ue_t *mme_ue);
 void mme_ue_clear_indirect_tunnel(mme_ue_t *mme_ue);
@@ -1333,6 +1432,7 @@ void sgw_ue_source_deassociate_target(sgw_ue_t *sgw_ue);
 mme_sess_t *mme_sess_add(mme_ue_t *mme_ue, uint8_t pti);
 void mme_sess_remove(mme_sess_t *sess);
 void mme_sess_remove_all(mme_ue_t *mme_ue);
+void mme_sess_set_session(mme_sess_t *sess, const ogs_session_t *session);
 mme_sess_t *mme_sess_find_by_pti(const mme_ue_t *mme_ue, uint8_t pti);
 mme_sess_t *mme_sess_find_by_ebi(const mme_ue_t *mme_ue, uint8_t ebi);
 mme_sess_t *mme_sess_find_by_apn(const mme_ue_t *mme_ue, const char *apn);
@@ -1346,6 +1446,7 @@ mme_bearer_t *mme_bearer_add(mme_sess_t *sess);
 void mme_bearer_remove(mme_bearer_t *bearer);
 void mme_bearer_remove_all(mme_sess_t *sess);
 mme_bearer_t *mme_bearer_find_by_sess_ebi(const mme_sess_t *sess, uint8_t ebi);
+ogs_gtp_xact_t *mme_bearer_first_update_xact(mme_bearer_t *bearer);
 mme_bearer_t *mme_bearer_find_by_ue_ebi(const mme_ue_t *mme_ue, uint8_t ebi);
 mme_bearer_t *mme_bearer_find_or_add_by_message(
         mme_ue_t *mme_ue, ogs_nas_eps_message_t *message, int create_action);

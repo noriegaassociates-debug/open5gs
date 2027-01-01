@@ -55,12 +55,14 @@ int nas_eps_send_activate_dedicated_bearer_context_request(
         mme_bearer_t *bearer);
 void nas_eps_send_activate_all_dedicated_bearers(mme_bearer_t *default_bearer);
 int nas_eps_send_modify_bearer_context_request(
-        mme_bearer_t *bearer, int qos_presence, int tft_presence);
+        mme_bearer_t *bearer, ogs_gtp_xact_t *xact);
 int nas_eps_send_deactivate_bearer_context_request(
         mme_bearer_t *bearer, ogs_nas_esm_cause_t esm_cause);
 int nas_eps_send_bearer_resource_allocation_reject(
         mme_ue_t *mme_ue, uint8_t pti, ogs_nas_esm_cause_t esm_cause);
 int nas_eps_send_bearer_resource_modification_reject(
+        mme_ue_t *mme_ue, uint8_t pti, ogs_nas_esm_cause_t esm_cause);
+int nas_eps_send_pdn_disconnect_reject(
         mme_ue_t *mme_ue, uint8_t pti, ogs_nas_esm_cause_t esm_cause);
 
 int nas_eps_send_tau_accept(

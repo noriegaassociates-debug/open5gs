@@ -21,6 +21,7 @@ test5gc_slice_sources = files('''
     different-dnn-test.c
     paging-test.c
     identity-test.c
+    holding-test.c
 '''.split())
 
 test5gc_slice_exe = executable('slice',
@@ -28,7 +29,7 @@ test5gc_slice_exe = executable('slice',
     c_args : testunit_core_cc_flags,
     dependencies : libtest5gc_dep)
 
-test('slice',
-    test5gc_slice_exe,
-    is_parallel : false,
-    suite: '5gc')
+integration_tests += [
+    ['slice', test5gc_slice_exe, [],
+        ['slice', '5gc'], test_5gc_runtime],
+]

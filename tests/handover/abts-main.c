@@ -42,14 +42,14 @@ static void terminate(void)
     app_terminate();
 
     test_app_final();
-    ogs_app_terminate();
+    ogs_runtime_terminate();
 }
 
 static void initialize(const char *const argv[])
 {
     int rv;
 
-    rv = ogs_app_initialize(NULL, NULL, argv);
+    rv = ogs_runtime_initialize(NULL, NULL, argv);
     ogs_assert(rv == OGS_OK);
     test_app_init();
 
@@ -63,7 +63,7 @@ int main(int argc, const char *const argv[])
     abts_suite *suite = NULL;
 
     atexit(terminate);
-    test_app_run(argc, argv, "sample.yaml", initialize);
+    test_app_run(argc, argv, "registration.yaml", initialize);
 
     for (i = 0; alltests[i].func; i++)
         suite = alltests[i].func(suite);

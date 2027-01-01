@@ -94,12 +94,15 @@ uint8_t mme_s6a_handle_aia(
 
     CLEAR_MME_UE_TIMER(mme_ue->t3460);
 
-    if (mme_ue->nas_eps.mme.ksi < (OGS_NAS_KSI_NO_KEY_IS_AVAILABLE - 1))
-        mme_ue->nas_eps.mme.ksi++;
-    else
-        mme_ue->nas_eps.mme.ksi = 0;
-
-    mme_ue->nas_eps.ue.ksi = mme_ue->nas_eps.mme.ksi;
+    /* Allocate a native eKSI different from the stored and received values.
+     * Keep the initial request's identifier across authentication retries. */
+    mme_ue->nas_eps.mme.tsc = 0;
+    do {
+        if (mme_ue->nas_eps.mme.ksi < (OGS_NAS_KSI_NO_KEY_IS_AVAILABLE - 1))
+            mme_ue->nas_eps.mme.ksi++;
+        else
+            mme_ue->nas_eps.mme.ksi = 0;
+    } while (mme_ue->nas_eps.mme.ksi == mme_ue->nas_eps.ue.ksi);
 
     return OGS_NAS_EMM_CAUSE_REQUEST_ACCEPTED;
 }
@@ -123,7 +126,12 @@ uint8_t mme_s6a_handle_ula(
     ogs_assert(subscription_data);
 
     if (s6a_message->result_code != ER_DIAMETER_SUCCESS) {
-        ogs_error("Update Location failed [%d]", s6a_message->result_code);
+        if (s6a_message->exp_err &&
+                *s6a_message->exp_err == OGS_DIAM_S6A_ERROR_USER_UNKNOWN)
+            ogs_warn("Update Location failed [%d]", s6a_message->result_code);
+        else
+            ogs_error("Update Location failed [%d]", s6a_message->result_code);
+
         return emm_cause_from_diameter(s6a_message->err, s6a_message->exp_err);
     }
 
@@ -167,22 +175,18 @@ uint8_t mme_s6a_handle_ula(
 
         /* Update CSMAP from Tracking area update request */
         mme_ue->csmap = mme_csmap_find_by_tai(&mme_ue->tai);
-        if (mme_ue->csmap &&
-            mme_ue->network_access_mode ==
-                OGS_NETWORK_ACCESS_MODE_PACKET_AND_CIRCUIT &&
-            (mme_ue->nas_eps.update.value ==
-             OGS_NAS_EPS_UPDATE_TYPE_COMBINED_TA_LA_UPDATING ||
-             mme_ue->nas_eps.update.value ==
-             OGS_NAS_EPS_UPDATE_TYPE_COMBINED_TA_LA_UPDATING_WITH_IMSI_ATTACH)) {
+        if (mme_ue_needs_location_update(mme_ue)) {
 
-            ogs_assert(OGS_OK == sgsap_send_location_update_request(mme_ue));
+            ogs_expect(OGS_OK == sgsap_send_location_update_request(mme_ue));
 
         } else {
             ogs_info("[%s] TAU accept(Diameter ULA)", mme_ue->imsi_bcd);
             r = nas_eps_send_tau_accept(mme_ue,
                     mme_ue->tracking_area_update_accept_proc);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
+            /* The HSS update succeeded even if the local send failed. */
+            if (r != OGS_OK)
+                ogs_error("[%s] Cannot send TAU Accept after S6a ULA",
+                        mme_ue->imsi_bcd);
         }
     } else {
         ogs_error("Invalid Type[%d]", mme_ue->nas_eps.type);
@@ -333,7 +337,7 @@ void mme_s6a_handle_clr(mme_ue_t *mme_ue, ogs_diam_s6a_message_t *s6a_message)
             ogs_expect(r == OGS_OK);
             ogs_assert(r != OGS_ERROR);
             if (MME_CURRENT_P_TMSI_IS_AVAILABLE(mme_ue)) {
-                ogs_assert(OGS_OK == sgsap_send_detach_indication(mme_ue));
+                ogs_expect(OGS_OK == sgsap_send_detach_indication(mme_ue));
             } else {
                 enb_ue_t *enb_ue = enb_ue_find_by_id(mme_ue->enb_ue_id);
                 if (enb_ue)
@@ -365,7 +369,7 @@ void mme_s6a_handle_clr(mme_ue_t *mme_ue, ogs_diam_s6a_message_t *s6a_message)
          * So, we don't have to check whether UE is IDLE or not.
          */
         if (MME_CURRENT_P_TMSI_IS_AVAILABLE(mme_ue)) {
-            ogs_assert(OGS_OK == sgsap_send_detach_indication(mme_ue));
+            ogs_expect(OGS_OK == sgsap_send_detach_indication(mme_ue));
         } else {
             enb_ue_t *enb_ue = enb_ue_find_by_id(mme_ue->enb_ue_id);
             if (enb_ue)
@@ -409,8 +413,10 @@ static uint8_t mme_ue_session_from_slice_data(mme_ue_t *mme_ue,
         } else {
             ogs_error("Invalid PDN_TYPE[%d]",
                 slice_data->session[i].session_type);
-            if (mme_ue->session[i].name)
+            if (mme_ue->session[i].name) {
                 ogs_free(mme_ue->session[i].name);
+                mme_ue->session[i].name = NULL;
+            }
             break;
         }
         memcpy(&mme_ue->session[i].ue_ip, &slice_data->session[i].ue_ip,

@@ -23,6 +23,7 @@ abts_suite *test_same_dnn(abts_suite *suite);
 abts_suite *test_different_dnn(abts_suite *suite);
 abts_suite *test_paging(abts_suite *suite);
 abts_suite *test_identity(abts_suite *suite);
+abts_suite *test_holding(abts_suite *suite);
 
 const struct testlist {
     abts_suite *(*func)(abts_suite *suite);
@@ -31,6 +32,7 @@ const struct testlist {
     {test_different_dnn},
     {test_paging},
     {test_identity},
+    {test_holding},
     {NULL},
 };
 
@@ -42,14 +44,14 @@ static void terminate(void)
     app_terminate();
 
     test_5gc_final();
-    ogs_app_terminate();
+    ogs_runtime_terminate();
 }
 
 static void initialize(const char *const argv[])
 {
     int rv;
 
-    rv = ogs_app_initialize(NULL, NULL, argv);
+    rv = ogs_runtime_initialize(NULL, NULL, argv);
     ogs_assert(rv == OGS_OK);
     test_5gc_init();
 

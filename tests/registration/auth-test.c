@@ -22,11 +22,13 @@
 static void test1_func(abts_case *tc, void *data)
 {
     int rv;
+    uint8_t active_ksi;
     ogs_socknode_t *ngap;
     ogs_socknode_t *gtpu;
     ogs_pkbuf_t *gmmbuf;
     ogs_pkbuf_t *gsmbuf;
     ogs_pkbuf_t *nasbuf;
+    ogs_pkbuf_t *repeated;
     ogs_pkbuf_t *sendbuf;
     ogs_pkbuf_t *recvbuf;
     ogs_ngap_message_t message;
@@ -93,6 +95,10 @@ static void test1_func(abts_case *tc, void *data)
     gmmbuf = testgmm_build_registration_request(test_ue, NULL, false, false);
     ABTS_PTR_NOTNULL(tc, gmmbuf);
 
+    /* Keep a copy, as the message builder below frees gmmbuf */
+    repeated = ogs_pkbuf_copy(gmmbuf);
+    ABTS_PTR_NOTNULL(tc, repeated);
+
     test_ue->registration_request_param.gmm_capability = 1;
     test_ue->registration_request_param.s1_ue_network_capability = 1;
     test_ue->registration_request_param.requested_nssai = 1;
@@ -125,6 +131,17 @@ static void test1_func(abts_case *tc, void *data)
     ABTS_PTR_NOTNULL(tc, recvbuf);
     testngap_recv(test_ue, recvbuf);
 
+    /*
+     * [Issue #5373]
+     * Repeat the same Registration request before answering the challenge.
+     * The AMF must ignore it and keep the first challenge, also when
+     * authentication started from the Identity response.
+     */
+    sendbuf = testngap_build_uplink_nas_transport(test_ue, repeated);
+    ABTS_PTR_NOTNULL(tc, sendbuf);
+    rv = testgnb_ngap_send(ngap, sendbuf);
+    ABTS_INT_EQUAL(tc, OGS_OK, rv);
+
     /* Send Authentication response */
     gmmbuf = testgmm_build_authentication_response(test_ue);
     ABTS_PTR_NOTNULL(tc, gmmbuf);
@@ -137,6 +154,11 @@ static void test1_func(abts_case *tc, void *data)
     recvbuf = testgnb_ngap_read(ngap);
     ABTS_PTR_NOTNULL(tc, recvbuf);
     testngap_recv(test_ue, recvbuf);
+    ABTS_INT_EQUAL(tc, OGS_NAS_5GS_SECURITY_MODE_COMMAND,
+            test_ue->gmm_message_type);
+
+    /* Preserve this active KSI across the failed authentication attempts. */
+    active_ksi = test_ue->nas.ksi;
 
     /* Send Security mode complete */
     gmmbuf = testgmm_build_security_mode_complete(test_ue, nasbuf);
@@ -247,14 +269,6 @@ static void test1_func(abts_case *tc, void *data)
     gmmbuf = testgmm_build_registration_request(test_ue, NULL, false, false);
     ABTS_PTR_NOTNULL(tc, gmmbuf);
 
-    test_ue->registration_request_param.gmm_capability = 1;
-    test_ue->registration_request_param.s1_ue_network_capability = 1;
-    test_ue->registration_request_param.requested_nssai = 1;
-    test_ue->registration_request_param.last_visited_registered_tai = 1;
-    test_ue->registration_request_param.ue_usage_setting = 1;
-    nasbuf = testgmm_build_registration_request(test_ue, NULL, false, false);
-    ABTS_PTR_NOTNULL(tc, nasbuf);
-
     sendbuf = testngap_build_initial_ue_message(test_ue, gmmbuf,
                 NGAP_RRCEstablishmentCause_mo_Signalling, false, true);
     ABTS_PTR_NOTNULL(tc, sendbuf);
@@ -265,6 +279,7 @@ static void test1_func(abts_case *tc, void *data)
     recvbuf = testgnb_ngap_read(ngap);
     ABTS_PTR_NOTNULL(tc, recvbuf);
     testngap_recv(test_ue, recvbuf);
+    ABTS_INT_EQUAL(tc, active_ksi, test_ue->nas.ksi);
 
     /* Send Authentication failure - SYNCH failure */
     gmmbuf = testgmm_build_authentication_failure(
@@ -279,6 +294,7 @@ static void test1_func(abts_case *tc, void *data)
     recvbuf = testgnb_ngap_read(ngap);
     ABTS_PTR_NOTNULL(tc, recvbuf);
     testngap_recv(test_ue, recvbuf);
+    ABTS_INT_EQUAL(tc, active_ksi, test_ue->nas.ksi);
 
     /* Send Authentication failure - MAC failure */
     gmmbuf = testgmm_build_authentication_failure(
@@ -293,6 +309,7 @@ static void test1_func(abts_case *tc, void *data)
     recvbuf = testgnb_ngap_read(ngap);
     ABTS_PTR_NOTNULL(tc, recvbuf);
     testngap_recv(test_ue, recvbuf);
+    ABTS_INT_EQUAL(tc, active_ksi, test_ue->nas.ksi);
 
     /* Send De-registration request */
     gmmbuf = testgmm_build_de_registration_request(test_ue, 1, true, true);
@@ -369,21 +386,16 @@ static void test1_func(abts_case *tc, void *data)
             NGAP_ProcedureCode_id_UEContextRelease,
             test_ue->ngap_procedure_code);
 
-    /* Send UEContextReleaseRequest */
+    /*
+     * Send UEContextReleaseRequest as if it crossed the command.
+     * The AMF does not send a second UEContextReleaseCommand.
+     */
     sendbuf = testngap_build_ue_context_release_request(test_ue,
             NGAP_Cause_PR_radioNetwork, NGAP_CauseRadioNetwork_user_inactivity,
             true);
     ABTS_PTR_NOTNULL(tc, sendbuf);
     rv = testgnb_ngap_send(ngap, sendbuf);
     ABTS_INT_EQUAL(tc, OGS_OK, rv);
-
-    /* Receive UEContextReleaseCommand */
-    recvbuf = testgnb_ngap_read(ngap);
-    ABTS_PTR_NOTNULL(tc, recvbuf);
-    testngap_recv(test_ue, recvbuf);
-    ABTS_INT_EQUAL(tc,
-            NGAP_ProcedureCode_id_UEContextRelease,
-            test_ue->ngap_procedure_code);
 
     /* Send UEContextReleaseComplete */
     sendbuf = testngap_build_ue_context_release_complete(test_ue);

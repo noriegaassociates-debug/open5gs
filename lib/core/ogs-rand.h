@@ -28,6 +28,12 @@
 extern "C" {
 #endif
 
+/*
+ * Draws exactly buflen octets from the system random source, asking
+ * again for whatever a short read left behind. If the source fails
+ * or makes no progress, the process terminates so that a caller never
+ * sees a partially filled buffer.
+ */
 void ogs_random(void *buf, size_t buflen);
 uint32_t ogs_random32(void);
 

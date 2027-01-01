@@ -76,6 +76,7 @@ static int hss_ogs_diam_cx_uar_cb(struct msg **msg, struct avp *avp,
 {
     int rv, ret;
     uint32_t result_code = 0;
+    uint32_t experimental_result_code = 0;
     struct msg *ans = NULL, *qry = NULL;
     struct avp_hdr *hdr = NULL;
     union avp_value val;
@@ -111,7 +112,7 @@ static int hss_ogs_diam_cx_uar_cb(struct msg **msg, struct avp *avp,
     ans = *msg;
 
     /* Get User-Name AVP (Mandatory) */
-    ret = fd_msg_search_avp(qry, ogs_diam_user_name, &avp);
+    ret = ogs_diam_msg_search_avp(qry, ogs_diam_user_name, &avp);
     if (ret != 0) {
         ogs_error("Failed to search User-Name AVP");
         result_code = OGS_DIAM_MISSING_AVP;
@@ -152,14 +153,14 @@ static int hss_ogs_diam_cx_uar_cb(struct msg **msg, struct avp *avp,
 
     if (hss_cx_user_name_to_bcd(user_name,
                 imsi_or_msisdn_bcd, sizeof(imsi_or_msisdn_bcd)) == false) {
-        ogs_error("Invalid User-Name BCD");
+        ogs_warn("Invalid User-Name BCD");
         result_code = OGS_DIAM_INVALID_AVP_VALUE;
         error_occurred = 1;
         goto out;
     }
 
     /* Get Public-Identity AVP (Mandatory) */
-    ret = fd_msg_search_avp(qry, ogs_diam_cx_public_identity, &avp);
+    ret = ogs_diam_msg_search_avp(qry, ogs_diam_cx_public_identity, &avp);
     if (ret != 0) {
         ogs_error("Failed to search Public-Identity AVP");
         result_code = OGS_DIAM_MISSING_AVP;
@@ -199,7 +200,8 @@ static int hss_ogs_diam_cx_uar_cb(struct msg **msg, struct avp *avp,
     }
 
     /* Get Visited-Network-Identifier AVP (Mandatory) */
-    ret = fd_msg_search_avp(qry, ogs_diam_visited_network_identifier, &avp);
+    ret = ogs_diam_msg_search_avp(qry,
+            ogs_diam_visited_network_identifier, &avp);
     if (ret != 0) {
         ogs_error("Failed to search Visited-Network-Identifier AVP");
         result_code = OGS_DIAM_MISSING_AVP;
@@ -236,7 +238,7 @@ static int hss_ogs_diam_cx_uar_cb(struct msg **msg, struct avp *avp,
     if (rv != OGS_OK) {
         ogs_error("Cannot get MSISDN-Data for IMSI or MSISDN: %s",
                     imsi_or_msisdn_bcd);
-        result_code = OGS_DIAM_CX_ERROR_USER_UNKNOWN;
+        experimental_result_code = OGS_DIAM_CX_ERROR_USER_UNKNOWN;
         error_occurred = 1;
         goto out;
     }
@@ -261,12 +263,13 @@ static int hss_ogs_diam_cx_uar_cb(struct msg **msg, struct avp *avp,
         /* Get Server-Name by IMPU(Public-Identity) */
         server_name = hss_cx_get_server_name(public_identity);
         if (!server_name)
-            result_code = OGS_DIAM_CX_FIRST_REGISTRATION;
+            experimental_result_code = OGS_DIAM_CX_FIRST_REGISTRATION;
         else
-            result_code = OGS_DIAM_CX_SUBSEQUENT_REGISTRATION;
+            experimental_result_code = OGS_DIAM_CX_SUBSEQUENT_REGISTRATION;
 
         /* Set the Experimental-Result, Origin-Host and Origin-Realm AVPs */
-        ret = ogs_diam_message_experimental_rescode_set(ans, result_code);
+        ret = ogs_diam_message_experimental_rescode_set(
+                ans, experimental_result_code);
         if (ret != 0) {
             ogs_error("Failed to set experimental result code");
             error_occurred = 1;
@@ -339,6 +342,7 @@ static int hss_ogs_diam_cx_uar_cb(struct msg **msg, struct avp *avp,
         if (user_name) ogs_free(user_name);
         if (public_identity) ogs_free(public_identity);
         if (visited_network_identifier) ogs_free(visited_network_identifier);
+        if (server_name) ogs_free(server_name);
 
         return 0;
     }
@@ -350,10 +354,8 @@ out:
         ret = ogs_diam_message_vendor_specific_appid_set(
                 ans, OGS_DIAM_CX_APPLICATION_ID);
 
-        /* Set the Experimental-Result, Origin-Host and Origin-Realm AVPs */
-        if (result_code != 0) {
-            ret = ogs_diam_message_experimental_rescode_set(ans, result_code);
-        }
+        /* Set the result, Origin-Host and Origin-Realm AVPs */
+        hss_fd_set_result(ans, result_code, experimental_result_code);
 
         /* Set the Auth-Session-State AVP */
         ret = fd_msg_avp_new(ogs_diam_auth_session_state, 0, &avp);
@@ -381,6 +383,7 @@ out:
     if (user_name) ogs_free(user_name);
     if (public_identity) ogs_free(public_identity);
     if (visited_network_identifier) ogs_free(visited_network_identifier);
+    if (server_name) ogs_free(server_name);
 
     return 0;
 }
@@ -391,6 +394,7 @@ static int hss_ogs_diam_cx_mar_cb(struct msg **msg, struct avp *avp,
 {
     int rv, ret;
     uint32_t result_code = 0;
+    uint32_t experimental_result_code = 0;
     struct msg *ans = NULL, *qry = NULL;
     struct avp *sip_auth_data_item_avp = NULL;
     struct avp *authentication_scheme_avp = NULL;
@@ -443,7 +447,7 @@ static int hss_ogs_diam_cx_mar_cb(struct msg **msg, struct avp *avp,
     ans = *msg;
 
     /* Get User-Name AVP (Mandatory) */
-    ret = fd_msg_search_avp(qry, ogs_diam_user_name, &avp);
+    ret = ogs_diam_msg_search_avp(qry, ogs_diam_user_name, &avp);
     if (ret != 0) {
         ogs_error("Failed to search User-Name AVP");
         result_code = OGS_DIAM_MISSING_AVP;
@@ -483,7 +487,7 @@ static int hss_ogs_diam_cx_mar_cb(struct msg **msg, struct avp *avp,
     }
 
     /* Get Public-Identity AVP (Mandatory) */
-    ret = fd_msg_search_avp(qry, ogs_diam_cx_public_identity, &avp);
+    ret = ogs_diam_msg_search_avp(qry, ogs_diam_cx_public_identity, &avp);
     if (ret != 0) {
         ogs_error("Failed to search Public-Identity AVP");
         result_code = OGS_DIAM_MISSING_AVP;
@@ -523,7 +527,7 @@ static int hss_ogs_diam_cx_mar_cb(struct msg **msg, struct avp *avp,
     }
 
     /* Get Server-Name AVP (Mandatory) */
-    ret = fd_msg_search_avp(qry, ogs_diam_cx_server_name, &avp);
+    ret = ogs_diam_msg_search_avp(qry, ogs_diam_cx_server_name, &avp);
     if (ret != 0) {
         ogs_error("Failed to search Server-Name AVP");
         result_code = OGS_DIAM_MISSING_AVP;
@@ -560,7 +564,7 @@ static int hss_ogs_diam_cx_mar_cb(struct msg **msg, struct avp *avp,
     if (!matched) {
         ogs_error("User-Name[%s] Public-Identity[%s] is not associated",
                     user_name, public_identity);
-        result_code = OGS_DIAM_CX_ERROR_IDENTITIES_DONT_MATCH;
+        experimental_result_code = OGS_DIAM_CX_ERROR_IDENTITIES_DONT_MATCH;
         error_occurred = 1;
         goto out;
     }
@@ -570,20 +574,20 @@ static int hss_ogs_diam_cx_mar_cb(struct msg **msg, struct avp *avp,
     if (!imsi_bcd) {
         ogs_error("Cannot find IMSI for User-Name[%s] Public-Identity[%s]",
                     user_name, public_identity);
-        result_code = OGS_DIAM_CX_ERROR_IDENTITY_NOT_REGISTERED;
+        experimental_result_code = OGS_DIAM_CX_ERROR_IDENTITY_NOT_REGISTERED;
         error_occurred = 1;
         goto out;
     }
     if (ogs_imsi_bcd_is_valid(imsi_bcd) == false) {
         ogs_error("Invalid IMSI for User-Name[%s] Public-Identity[%s]",
                     user_name, public_identity);
-        result_code = OGS_DIAM_CX_ERROR_IDENTITY_NOT_REGISTERED;
+        experimental_result_code = OGS_DIAM_CX_ERROR_IDENTITY_NOT_REGISTERED;
         error_occurred = 1;
         goto out;
     }
 
     /* Get the SIP-Auth-Data-Item AVP (Mandatory) */
-    ret = fd_msg_search_avp(
+    ret = ogs_diam_msg_search_avp(
             qry, ogs_diam_cx_sip_auth_data_item, &sip_auth_data_item_avp);
     if (ret != 0) {
         ogs_error("Failed to search SIP-Auth-Data-Item AVP");
@@ -608,7 +612,7 @@ static int hss_ogs_diam_cx_mar_cb(struct msg **msg, struct avp *avp,
     }
 
     /* Get the Authentication-Scheme AVP */
-    ret = fd_msg_search_avp(sip_auth_data_item_avp,
+    ret = ogs_diam_msg_search_avp(sip_auth_data_item_avp,
             ogs_diam_cx_sip_authentication_scheme, &authentication_scheme_avp);
     if (ret == 0 && authentication_scheme_avp) {
         ret = fd_msg_avp_hdr(authentication_scheme_avp, &hdr);
@@ -632,7 +636,7 @@ static int hss_ogs_diam_cx_mar_cb(struct msg **msg, struct avp *avp,
             OGS_DIAM_CX_AUTH_SCHEME_UNKNOWN) != 0) {
         ogs_error("Authentication-Scheme[%s] is not supported",
                     authentication_scheme);
-        result_code = OGS_DIAM_CX_ERROR_AUTH_SCHEME_NOT_SUPPORTED;
+        experimental_result_code = OGS_DIAM_CX_ERROR_AUTH_SCHEME_NOT_SUPPORTED;
         error_occurred = 1;
         goto out;
     }
@@ -641,7 +645,7 @@ static int hss_ogs_diam_cx_mar_cb(struct msg **msg, struct avp *avp,
     rv = hss_db_auth_info(imsi_bcd, &auth_info);
     if (rv != OGS_OK) {
         ogs_error("Cannot get IMS-Data for IMSI: %s", imsi_bcd);
-        result_code = OGS_DIAM_CX_ERROR_USER_UNKNOWN;
+        experimental_result_code = OGS_DIAM_CX_ERROR_USER_UNKNOWN;
         error_occurred = 1;
         goto out;
     }
@@ -660,7 +664,7 @@ static int hss_ogs_diam_cx_mar_cb(struct msg **msg, struct avp *avp,
         milenage_opc(auth_info.k, auth_info.op, opc);
 
     /* Get the SIP-Authorization AVP */
-    ret = fd_msg_search_avp(sip_auth_data_item_avp,
+    ret = ogs_diam_msg_search_avp(sip_auth_data_item_avp,
             ogs_diam_cx_sip_authorization, &sip_authorization_avp);
     if (ret == 0 && sip_authorization_avp) {
         ret = fd_msg_avp_hdr(sip_authorization_avp, &hdr);
@@ -697,7 +701,8 @@ static int hss_ogs_diam_cx_mar_cb(struct msg **msg, struct avp *avp,
                 ogs_log_print(OGS_LOG_ERROR, "SQN: ");
                 ogs_log_hexdump(OGS_LOG_ERROR, sqn, OGS_SQN_LEN);
 
-                result_code = OGS_DIAM_CX_ERROR_AUTH_SCHEME_NOT_SUPPORTED;
+                experimental_result_code =
+                        OGS_DIAM_CX_ERROR_AUTH_SCHEME_NOT_SUPPORTED;
                 error_occurred = 1;
                 goto out;
             }
@@ -707,7 +712,7 @@ static int hss_ogs_diam_cx_mar_cb(struct msg **msg, struct avp *avp,
     rv = hss_db_update_sqn(imsi_bcd, auth_info.rand, auth_info.sqn);
     if (rv != OGS_OK) {
         ogs_error("Cannot update rand and sqn for IMSI: %s", imsi_bcd);
-        result_code = OGS_DIAM_CX_ERROR_IN_ASSIGNMENT_TYPE;
+        experimental_result_code = OGS_DIAM_CX_ERROR_IN_ASSIGNMENT_TYPE;
         error_occurred = 1;
         goto out;
     }
@@ -715,7 +720,7 @@ static int hss_ogs_diam_cx_mar_cb(struct msg **msg, struct avp *avp,
     rv = hss_db_increment_sqn(imsi_bcd);
     if (rv != OGS_OK) {
         ogs_error("Cannot increment sqn for IMSI: %s", imsi_bcd);
-        result_code = OGS_DIAM_CX_ERROR_IN_ASSIGNMENT_TYPE;
+        experimental_result_code = OGS_DIAM_CX_ERROR_IN_ASSIGNMENT_TYPE;
         error_occurred = 1;
         goto out;
     }
@@ -1032,10 +1037,8 @@ out:
         ret = ogs_diam_message_vendor_specific_appid_set(
                 ans, OGS_DIAM_CX_APPLICATION_ID);
 
-        /* Set the Experimental-Result, Origin-Host and Origin-Realm AVPs */
-        if (result_code != 0) {
-            ret = ogs_diam_message_experimental_rescode_set(ans, result_code);
-        }
+        /* Set the result, Origin-Host and Origin-Realm AVPs */
+        hss_fd_set_result(ans, result_code, experimental_result_code);
 
         /* Set the Auth-Session-State AVP */
         ret = fd_msg_avp_new(ogs_diam_auth_session_state, 0, &avp);
@@ -1074,6 +1077,7 @@ static int hss_ogs_diam_cx_sar_cb(struct msg **msg, struct avp *avp,
 {
     int rv, ret;
     uint32_t result_code = 0;
+    uint32_t experimental_result_code = 0;
     struct msg *ans = NULL, *qry = NULL;
     bool matched = false;
     struct avp *user_name_avp = NULL;
@@ -1113,7 +1117,7 @@ static int hss_ogs_diam_cx_sar_cb(struct msg **msg, struct avp *avp,
     ans = *msg;
 
     /* Get Public-Identity AVP (Mandatory) */
-    ret = fd_msg_search_avp(qry, ogs_diam_cx_public_identity, &avp);
+    ret = ogs_diam_msg_search_avp(qry, ogs_diam_cx_public_identity, &avp);
     if (ret != 0) {
         ogs_error("Failed to search Public-Identity AVP");
         result_code = OGS_DIAM_MISSING_AVP;
@@ -1153,7 +1157,7 @@ static int hss_ogs_diam_cx_sar_cb(struct msg **msg, struct avp *avp,
     }
 
     /* Get Server-Name AVP (Mandatory) */
-    ret = fd_msg_search_avp(qry, ogs_diam_cx_server_name, &avp);
+    ret = ogs_diam_msg_search_avp(qry, ogs_diam_cx_server_name, &avp);
     if (ret != 0) {
         ogs_error("Failed to search Server-Name AVP");
         result_code = OGS_DIAM_MISSING_AVP;
@@ -1186,7 +1190,7 @@ static int hss_ogs_diam_cx_sar_cb(struct msg **msg, struct avp *avp,
     }
 
     /* Get User-Name AVP (Optional) */
-    ret = fd_msg_search_avp(qry, ogs_diam_user_name, &user_name_avp);
+    ret = ogs_diam_msg_search_avp(qry, ogs_diam_user_name, &user_name_avp);
     if (ret == 0 && user_name_avp) {
         ret = fd_msg_avp_hdr(user_name_avp, &hdr);
         if (ret != 0 || !hdr) {
@@ -1217,7 +1221,7 @@ static int hss_ogs_diam_cx_sar_cb(struct msg **msg, struct avp *avp,
         if (!matched) {
             ogs_error("User-Name[%s] Public-Identity[%s] is not associated",
                         user_name, public_identity);
-            result_code = OGS_DIAM_CX_ERROR_IDENTITIES_DONT_MATCH;
+            experimental_result_code = OGS_DIAM_CX_ERROR_IDENTITIES_DONT_MATCH;
             error_occurred = 1;
             goto out;
         }
@@ -1226,7 +1230,7 @@ static int hss_ogs_diam_cx_sar_cb(struct msg **msg, struct avp *avp,
         if (!temp_user_name) {
             ogs_error("Cannot find User-Name for Public-Identity[%s]",
                         public_identity);
-            result_code = OGS_DIAM_CX_ERROR_USER_UNKNOWN;
+            experimental_result_code = OGS_DIAM_CX_ERROR_USER_UNKNOWN;
             error_occurred = 1;
             goto out;
         }
@@ -1245,14 +1249,14 @@ static int hss_ogs_diam_cx_sar_cb(struct msg **msg, struct avp *avp,
     if (!imsi_bcd) {
         ogs_error("Cannot find IMSI for User-Name[%s] Public-Identity[%s]",
                     user_name, public_identity);
-        result_code = OGS_DIAM_CX_ERROR_IDENTITY_NOT_REGISTERED;
+        experimental_result_code = OGS_DIAM_CX_ERROR_IDENTITY_NOT_REGISTERED;
         error_occurred = 1;
         goto out;
     }
     if (ogs_imsi_bcd_is_valid(imsi_bcd) == false) {
         ogs_error("Invalid IMSI for User-Name[%s] Public-Identity[%s]",
                     user_name, public_identity);
-        result_code = OGS_DIAM_CX_ERROR_IDENTITY_NOT_REGISTERED;
+        experimental_result_code = OGS_DIAM_CX_ERROR_IDENTITY_NOT_REGISTERED;
         error_occurred = 1;
         goto out;
     }
@@ -1264,7 +1268,7 @@ static int hss_ogs_diam_cx_sar_cb(struct msg **msg, struct avp *avp,
         ogs_error("Cannot find Visited-Network-Identifier "
                     "for User-Name[%s] Public-Identity[%s]",
                     user_name, public_identity);
-        result_code = OGS_DIAM_CX_ERROR_IDENTITY_NOT_REGISTERED;
+        experimental_result_code = OGS_DIAM_CX_ERROR_IDENTITY_NOT_REGISTERED;
         error_occurred = 1;
         goto out;
     }
@@ -1273,7 +1277,7 @@ static int hss_ogs_diam_cx_sar_cb(struct msg **msg, struct avp *avp,
     rv = hss_db_ims_data(imsi_bcd, &ims_data);
     if (rv != OGS_OK) {
         ogs_error("Cannot get IMS-Data for IMSI: %s", imsi_bcd);
-        result_code = OGS_DIAM_CX_ERROR_USER_UNKNOWN;
+        experimental_result_code = OGS_DIAM_CX_ERROR_USER_UNKNOWN;
         error_occurred = 1;
         goto out;
     }
@@ -1345,7 +1349,7 @@ static int hss_ogs_diam_cx_sar_cb(struct msg **msg, struct avp *avp,
         }
 
         /* Get Server-Assignment-Type AVP (Mandatory) */
-        ret = fd_msg_search_avp(qry,
+        ret = ogs_diam_msg_search_avp(qry,
                 ogs_diam_cx_server_assignment_type, &avp);
         if (ret != 0) {
             ogs_error("Failed to search Server-Assignment-Type AVP");
@@ -1374,7 +1378,7 @@ static int hss_ogs_diam_cx_sar_cb(struct msg **msg, struct avp *avp,
                 OGS_DIAM_CX_SERVER_ASSIGNMENT_RE_REGISTRATION) {
 
             /* Get User-Data-Already-Available AVP (Mandatory) */
-            ret = fd_msg_search_avp(
+            ret = ogs_diam_msg_search_avp(
                     qry, ogs_diam_cx_user_data_already_available, &avp);
             if (ret != 0) {
                 ogs_error("Failed to search User-Data-Already-Available AVP");
@@ -1398,16 +1402,17 @@ static int hss_ogs_diam_cx_sar_cb(struct msg **msg, struct avp *avp,
                 goto out;
             }
 
-            if (hdr->avp_value->i32 ==
+            /* Restore MSISDN identities even if the S-CSCF has the profile. */
+            hss_cx_associate_msisdn(
+                    user_name, visited_network_identifier, &ims_data);
+
+            if (hdr->avp_value->i32 !=
                     OGS_DIAM_CX_USER_DATA_ALREADY_AVAILABLE) {
-                /* Nothing to do */
-            } else {
                 /* Set the User-Data AVP */
-                user_data = hss_cx_download_user_data(
-                        user_name, visited_network_identifier, &ims_data);
+                user_data = hss_cx_download_user_data(user_name, &ims_data);
                 if (!user_data) {
                     ogs_error("Failed to download user data");
-                    result_code = OGS_DIAM_CX_ERROR_USER_UNKNOWN;
+                    experimental_result_code = OGS_DIAM_CX_ERROR_USER_UNKNOWN;
                     error_occurred = 1;
                     goto out;
                 }
@@ -1501,6 +1506,8 @@ static int hss_ogs_diam_cx_sar_cb(struct msg **msg, struct avp *avp,
         if (user_name) ogs_free(user_name);
         if (public_identity) ogs_free(public_identity);
         if (server_name) ogs_free(server_name);
+        if (visited_network_identifier) ogs_free(visited_network_identifier);
+        ogs_ims_data_free(&ims_data);
 
         return 0;
     }
@@ -1512,10 +1519,8 @@ out:
         ret = ogs_diam_message_vendor_specific_appid_set(
                 ans, OGS_DIAM_CX_APPLICATION_ID);
 
-        /* Set the Experimental-Result, Origin-Host and Origin-Realm AVPs */
-        if (result_code != 0) {
-            ret = ogs_diam_message_experimental_rescode_set(ans, result_code);
-        }
+        /* Set the result, Origin-Host and Origin-Realm AVPs */
+        hss_fd_set_result(ans, result_code, experimental_result_code);
 
         /* Set the Auth-Session-State AVP */
         ret = fd_msg_avp_new(ogs_diam_auth_session_state, 0, &avp);
@@ -1544,6 +1549,8 @@ out:
     if (user_name) ogs_free(user_name);
     if (public_identity) ogs_free(public_identity);
     if (server_name) ogs_free(server_name);
+    if (visited_network_identifier) ogs_free(visited_network_identifier);
+    ogs_ims_data_free(&ims_data);
 
     return 0;
 }
@@ -1554,6 +1561,7 @@ static int hss_ogs_diam_cx_lir_cb(struct msg **msg, struct avp *avp,
 {
     int ret;
     uint32_t result_code = 0;
+    uint32_t experimental_result_code = 0;
     struct msg *ans = NULL, *qry = NULL;
     struct avp_hdr *hdr = NULL;
     union avp_value val;
@@ -1581,7 +1589,7 @@ static int hss_ogs_diam_cx_lir_cb(struct msg **msg, struct avp *avp,
     ans = *msg;
 
     /* Get Public-Identity AVP (Mandatory) */
-    ret = fd_msg_search_avp(qry, ogs_diam_cx_public_identity, &avp);
+    ret = ogs_diam_msg_search_avp(qry, ogs_diam_cx_public_identity, &avp);
     if (ret != 0) {
         ogs_error("Failed to search Public-Identity AVP");
         result_code = OGS_DIAM_MISSING_AVP;
@@ -1624,7 +1632,7 @@ static int hss_ogs_diam_cx_lir_cb(struct msg **msg, struct avp *avp,
     server_name = hss_cx_get_server_name(public_identity);
     if (!server_name) {
         ogs_error("No Server-Name in Public-Identity[%s]", public_identity);
-        result_code = OGS_DIAM_CX_SERVER_NAME_NOT_STORED;
+        experimental_result_code = OGS_DIAM_CX_SERVER_NAME_NOT_STORED;
         error_occurred = 1;
         goto out;
     }
@@ -1709,6 +1717,7 @@ static int hss_ogs_diam_cx_lir_cb(struct msg **msg, struct avp *avp,
 
         /* Cleanup resources */
         if (public_identity) ogs_free(public_identity);
+        if (server_name) ogs_free(server_name);
 
         return 0;
     }
@@ -1723,13 +1732,8 @@ out:
             ogs_warn("Failed to set Vendor-Specific-Application-Id in error");
         }
 
-        /* Set the Experimental-Result, Origin-Host and Origin-Realm AVPs */
-        if (result_code != 0) {
-            ret = ogs_diam_message_experimental_rescode_set(ans, result_code);
-            if (ret != 0) {
-                ogs_warn("Failed to set experimental result code");
-            }
-        }
+        /* Set the result, Origin-Host and Origin-Realm AVPs */
+        hss_fd_set_result(ans, result_code, experimental_result_code);
 
         /* Set the Auth-Session-State AVP */
         ret = fd_msg_avp_new(ogs_diam_auth_session_state, 0, &avp);
@@ -1762,6 +1766,7 @@ out:
 
     /* Cleanup resources */
     if (public_identity) ogs_free(public_identity);
+    if (server_name) ogs_free(server_name);
 
     return 0;
 }

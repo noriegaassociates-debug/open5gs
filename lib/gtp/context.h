@@ -65,7 +65,6 @@ typedef struct ogs_gtp_context_s {
  * PGW gateway. Some of members may not be used by the specific type of node */
 typedef struct ogs_gtp_node_s {
     ogs_lnode_t     node;           /* A node of list_t */
-    void            *data_ptr;      /* Can be used by app */
 
     ogs_sockaddr_t  *sa_list;       /* Socket Address List Candidate */
 
@@ -74,14 +73,38 @@ typedef struct ogs_gtp_node_s {
 
     ogs_ip_t        ip;             /* F-TEID IP Address Duplicate Check */
 
+    uint32_t        gtpu_ref_count; /* Number of PFCP FARs/PDRs referencing
+                                     * this GTP-U peer (used by lib/pfcp) */
+
     ogs_list_t      local_list;
     ogs_list_t      remote_list;
 } ogs_gtp_node_t;
 
+/*
+ * gtpu.server.interface
+ *
+ * The UPF has N3 and N9, and the SGW-U has S1-U and S5-U. N3 and S1-U are
+ * on the RAN side, N9 and S5-U are between two user plane nodes.
+ */
+typedef enum {
+    OGS_GTPU_INTERFACE_ANY = 0,     /* Not configured: all interfaces */
+    OGS_GTPU_INTERFACE_N3_S1U,
+    OGS_GTPU_INTERFACE_N9_S5U,
+} ogs_gtpu_interface_e;
+
+/* An entry of gtpu.server */
 typedef struct ogs_gtpu_resource_s {
     ogs_lnode_t lnode;
 
+    ogs_gtpu_interface_e interface;
+    char dnn[OGS_MAX_DNN_LEN+1];    /* Empty if not configured: all DNNs */
+
+    /* IP addresses to be advertised and TEID range */
     ogs_user_plane_ip_resource_info_t info;
+
+    /* Local sockets in gtpu_list. NULL if there is no address */
+    ogs_socknode_t *node;           /* IPv4 */
+    ogs_socknode_t *node6;          /* IPv6 */
 } ogs_gtpu_resource_t;
 
 void ogs_gtp_context_init(int num_of_gtpu_resource);
@@ -101,6 +124,8 @@ void ogs_gtp_node_remove_all(ogs_list_t *list);
 
 ogs_gtp_node_t *ogs_gtp_node_find_by_addr(
         ogs_list_t *list, ogs_sockaddr_t *addr);
+ogs_gtp_node_t *ogs_gtp2_node_for_request(
+        ogs_list_t *list, ogs_gtp_node_t *gnode);
 ogs_gtp_node_t *ogs_gtp_node_find_by_f_teid(
         ogs_list_t *list, ogs_gtp2_f_teid_t *f_teid);
 

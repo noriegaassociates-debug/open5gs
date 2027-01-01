@@ -102,17 +102,8 @@ bool smf_namf_comm_handle_n1_n2_message_transfer(
         if (recvmsg->res_status == OGS_SBI_HTTP_STATUS_OK) {
             if (N1N2MessageTransferRspData->cause ==
                 OpenAPI_n1_n2_message_transfer_cause_N1_N2_TRANSFER_INITIATED) {
-                if (stream) {
-                    if (sess->vsmf_to_hsmf_modify_stream_id >=
-                            OGS_MIN_POOL_ID &&
-                        sess->vsmf_to_hsmf_modify_stream_id <=
-                            OGS_MAX_POOL_ID)
-                        ogs_error("N1 N2 modified stream ID [%d]"
-                                "has not been used yet",
-                                sess->vsmf_to_hsmf_modify_stream_id);
-                    sess->vsmf_to_hsmf_modify_stream_id =
-                        ogs_sbi_id_from_stream(stream);
-                }
+                /* The H-SMF stream was stored when the N1N2 transaction
+                 * was created. NAS completion may already have used it. */
             } else {
                 ogs_error("Not implemented [cause:%d]",
                         N1N2MessageTransferRspData->cause);
@@ -127,17 +118,8 @@ bool smf_namf_comm_handle_n1_n2_message_transfer(
                 else
                     ogs_error("No HTTP Location");
 
-                if (stream) {
-                    if (sess->vsmf_to_hsmf_modify_stream_id >=
-                            OGS_MIN_POOL_ID &&
-                        sess->vsmf_to_hsmf_modify_stream_id <=
-                            OGS_MAX_POOL_ID)
-                        ogs_error("N1 N2 modified stream ID [%d]"
-                                "has not been used yet",
-                                sess->vsmf_to_hsmf_modify_stream_id);
-                    sess->vsmf_to_hsmf_modify_stream_id =
-                        ogs_sbi_id_from_stream(stream);
-                }
+                /* Keep the H-SMF stream saved at transaction creation.
+                 * A late paging response must not restore a consumed ID. */
             } else {
                 ogs_error("Not implemented [cause:%d]",
                         N1N2MessageTransferRspData->cause);
@@ -173,6 +155,7 @@ bool smf_namf_comm_handle_n1_n2_message_transfer(
         break;
 
     case SMF_UE_OR_NETWORK_REQUESTED_PDU_SESSION_RELEASE:
+    case SMF_PCF_INITIATED_PDU_SESSION_RELEASE:
     case SMF_ERROR_INDICATON_RECEIVED_FROM_5G_AN:
 
         N1N2MessageTransferRspData = recvmsg->N1N2MessageTransferRspData;
@@ -229,16 +212,11 @@ bool smf_namf_comm_handle_n1_n2_message_transfer(
                 smf_namf_comm_send_n1_n2_message_transfer(sess, NULL, &param);
             } else if (N1N2MessageTransferRspData->cause ==
                 OpenAPI_n1_n2_message_transfer_cause_N1_N2_TRANSFER_INITIATED) {
-                if (stream) {
-                    if (sess->vsmf_to_hsmf_release_stream_id >=
-                            OGS_MIN_POOL_ID &&
-                        sess->vsmf_to_hsmf_release_stream_id <= OGS_MAX_POOL_ID)
-                        ogs_error("N1 N2 released stream ID [%d]"
-                                "has not been used yet",
-                                sess->vsmf_to_hsmf_release_stream_id);
-                    sess->vsmf_to_hsmf_release_stream_id =
-                        ogs_sbi_id_from_stream(stream);
-                }
+                /*
+                 * H-SMF stream was stored when the N1N2 message was
+                 * sent. N1/N2 released updates may already have
+                 * consumed it before this response arrives.
+                 */
             } else {
                 ogs_error("Not implemented [cause:%d]",
                         N1N2MessageTransferRspData->cause);

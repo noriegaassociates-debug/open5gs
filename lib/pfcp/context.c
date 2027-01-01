@@ -17,7 +17,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-#include "app/ogs-app.h"
+#include "runtime/ogs-runtime.h"
 #include "ogs-pfcp.h"
 
 int __ogs_pfcp_domain;
@@ -52,21 +52,28 @@ void ogs_pfcp_context_init(void)
 
     ogs_log_install_domain(&__ogs_pfcp_domain, "pfcp", ogs_core()->log.level);
 
-    ogs_pool_init(&ogs_pfcp_node_pool, ogs_app()->pool.nf);
+    ogs_pool_init(&ogs_pfcp_node_pool, ogs_runtime()->pool.nf);
 
     ogs_pool_init(&ogs_pfcp_far_pool,
-            ogs_app()->pool.sess * OGS_MAX_NUM_OF_FAR);
+            ogs_runtime()->pool.sess * OGS_MAX_NUM_OF_FAR);
     ogs_pool_init(&ogs_pfcp_urr_pool,
-            ogs_app()->pool.sess * OGS_MAX_NUM_OF_URR);
+            ogs_runtime()->pool.sess * OGS_MAX_NUM_OF_URR);
     ogs_pool_init(&ogs_pfcp_qer_pool,
-            ogs_app()->pool.sess * OGS_MAX_NUM_OF_QER);
+            ogs_runtime()->pool.sess * OGS_MAX_NUM_OF_QER);
     ogs_pool_init(&ogs_pfcp_bar_pool,
-            ogs_app()->pool.sess * OGS_MAX_NUM_OF_BAR);
+            ogs_runtime()->pool.sess * OGS_MAX_NUM_OF_BAR);
 
     ogs_pool_init(&ogs_pfcp_pdr_pool,
-            ogs_app()->pool.sess * OGS_MAX_NUM_OF_PDR);
+            ogs_runtime()->pool.sess * OGS_MAX_NUM_OF_PDR);
     ogs_pool_init(&ogs_pfcp_pdr_teid_pool, ogs_pfcp_pdr_pool.size);
-    ogs_pool_random_id_generate(&ogs_pfcp_pdr_teid_pool);
+    /*
+     * Keep the fixed set of 1..size for the PDR TEID.
+     *
+     * After a UPF/SGW-U restart, PFCP restoration sends the old TEIDs
+     * with CH=0. ogs_pfcp_pdr_swap_teid() accepts only 1..size
+     * (#3574, #3747) and finds them in pdr_random_to_index[].
+     */
+    ogs_pool_sequence_id_shuffle(&ogs_pfcp_pdr_teid_pool);
 
     pdr_random_to_index = ogs_calloc(
             sizeof(ogs_pool_id_t), ogs_pfcp_pdr_pool.size+1);
@@ -75,7 +82,7 @@ void ogs_pfcp_context_init(void)
         pdr_random_to_index[ogs_pfcp_pdr_teid_pool.array[i]] = i;
 
     ogs_pool_init(&ogs_pfcp_rule_pool,
-            ogs_app()->pool.sess *
+            ogs_runtime()->pool.sess *
             OGS_MAX_NUM_OF_PDR * OGS_MAX_NUM_OF_FLOW_IN_PDR);
 
     ogs_pool_init(&ogs_pfcp_dev_pool, OGS_MAX_NUM_OF_DEV);
@@ -188,7 +195,6 @@ static int ogs_pfcp_check_subnet_overlapping(void)
                     ogs_error("Invalid family in subnet configuration [%d]",
                             subnet->gw.family);
                     rv = OGS_ERROR;
-                    ogs_assert_if_reached();
                 }
             }
         }
@@ -201,7 +207,7 @@ static int ogs_pfcp_context_validation(const char *local)
 {
     if (ogs_list_first(&self.pfcp_list) == NULL &&
         ogs_list_first(&self.pfcp_list6) == NULL) {
-        ogs_error("No %s.pfcp.address: in '%s'", local, ogs_app()->file);
+        ogs_error("No %s.pfcp.address: in '%s'", local, ogs_config()->file);
         return OGS_ERROR;
     }
     if (ogs_pfcp_check_subnet_overlapping() != OGS_OK)
@@ -217,8 +223,11 @@ int ogs_pfcp_context_parse_config(const char *local, const char *remote)
     ogs_yaml_iter_t root_iter;
     int idx = 0;
 
-    document = ogs_app()->document;
-    ogs_assert(document);
+    document = ogs_config()->document;
+    if (!document) {
+        ogs_error("Missing PFCP configuration document");
+        return OGS_ERROR;
+    }
 
     rv = ogs_pfcp_context_prepare();
     if (rv != OGS_OK) return rv;
@@ -226,20 +235,29 @@ int ogs_pfcp_context_parse_config(const char *local, const char *remote)
     ogs_yaml_iter_init(&root_iter, document);
     while (ogs_yaml_iter_next(&root_iter)) {
         const char *root_key = ogs_yaml_iter_key(&root_iter);
-        ogs_assert(root_key);
+        if (!root_key) {
+            ogs_error("Invalid top-level configuration key");
+            return OGS_ERROR;
+        }
         if ((!strcmp(root_key, local)) &&
-            idx++ == ogs_app()->config_section_id) {
+            idx++ == ogs_config()->section_id) {
             ogs_yaml_iter_t local_iter;
             ogs_yaml_iter_recurse(&root_iter, &local_iter);
             while (ogs_yaml_iter_next(&local_iter)) {
                 const char *local_key = ogs_yaml_iter_key(&local_iter);
-                ogs_assert(local_key);
+                if (!local_key) {
+                    ogs_error("Invalid key in %s", local);
+                    return OGS_ERROR;
+                }
                 if (!strcmp(local_key, "pfcp")) {
                     ogs_yaml_iter_t pfcp_iter;
                     ogs_yaml_iter_recurse(&local_iter, &pfcp_iter);
                     while (ogs_yaml_iter_next(&pfcp_iter)) {
                         const char *pfcp_key = ogs_yaml_iter_key(&pfcp_iter);
-                        ogs_assert(pfcp_key);
+                        if (!pfcp_key) {
+                            ogs_error("Invalid key in pfcp");
+                            return OGS_ERROR;
+                        }
                         if (!strcmp(pfcp_key, "server")) {
                             ogs_yaml_iter_t server_iter, server_array;
                             ogs_yaml_iter_recurse(&pfcp_iter, &server_array);
@@ -269,17 +287,27 @@ int ogs_pfcp_context_parse_config(const char *local, const char *remote)
                                 } else if (ogs_yaml_iter_type(&server_array) ==
                                     YAML_SCALAR_NODE) {
                                     break;
-                                } else
-                                    ogs_assert_if_reached();
+                                } else {
+                                    ogs_error("Invalid pfcp.server configuration");
+                                    return OGS_ERROR;
+                                }
 
                                 while (ogs_yaml_iter_next(&server_iter)) {
                                     const char *server_key =
                                         ogs_yaml_iter_key(&server_iter);
-                                    ogs_assert(server_key);
+                                    if (!server_key) {
+                                        ogs_error("Invalid key in pfcp.server");
+                                        return OGS_ERROR;
+                                    }
                                     if (!strcmp(server_key, "family")) {
                                         const char *v =
                                             ogs_yaml_iter_value(&server_iter);
-                                        if (v) family = atoi(v);
+                                        if (!v) {
+                                            ogs_error("Cannot read "
+                                                    "pfcp.server.family");
+                                            return OGS_ERROR;
+                                        }
+                                        family = atoi(v);
                                         if (family != AF_UNSPEC &&
                                             family != AF_INET &&
                                             family != AF_INET6) {
@@ -292,11 +320,13 @@ int ogs_pfcp_context_parse_config(const char *local, const char *remote)
                                         }
                                     } else if (!strcmp(server_key, "address")) {
                                         ogs_yaml_iter_t hostname_iter;
-                                        ogs_yaml_iter_recurse(&server_iter,
-                                                &hostname_iter);
-                                        ogs_assert(ogs_yaml_iter_type(
-                                                    &hostname_iter) !=
-                                                YAML_MAPPING_NODE);
+                                        if (ogs_yaml_iter_recurse_values(
+                                                    &server_iter,
+                                                    &hostname_iter) != OGS_OK) {
+                                            ogs_error("Cannot read "
+                                                    "pfcp.server.address");
+                                            return OGS_ERROR;
+                                        }
 
                                         do {
                                             if (ogs_yaml_iter_type(
@@ -307,8 +337,14 @@ int ogs_pfcp_context_parse_config(const char *local, const char *remote)
                                                     break;
                                             }
 
-                                            ogs_assert(num <
-                                                    OGS_MAX_NUM_OF_HOSTNAME);
+                                            if (num >=
+                                                    OGS_ARRAY_SIZE(hostname)) {
+                                                ogs_error("Too many "
+                                                    "pfcp.server.address entries "
+                                                    "(max %zu)",
+                                                    OGS_ARRAY_SIZE(hostname));
+                                                return OGS_ERROR;
+                                            }
                                             hostname[num++] =
                                                 ogs_yaml_iter_value(
                                                         &hostname_iter);
@@ -318,11 +354,13 @@ int ogs_pfcp_context_parse_config(const char *local, const char *remote)
                                     } else if (!strcmp(
                                                 server_key, "advertise")) {
                                         ogs_yaml_iter_t hostname_iter;
-                                        ogs_yaml_iter_recurse(&server_iter,
-                                                &hostname_iter);
-                                        ogs_assert(ogs_yaml_iter_type(
-                                                    &hostname_iter) !=
-                                                YAML_MAPPING_NODE);
+                                        if (ogs_yaml_iter_recurse_values(
+                                                    &server_iter,
+                                                    &hostname_iter) != OGS_OK) {
+                                            ogs_error("Cannot read "
+                                                    "pfcp.server.advertise");
+                                            return OGS_ERROR;
+                                        }
 
                                         do {
                                             if (ogs_yaml_iter_type(
@@ -333,8 +371,14 @@ int ogs_pfcp_context_parse_config(const char *local, const char *remote)
                                                     break;
                                             }
 
-                                            ogs_assert(num <
-                                                    OGS_MAX_NUM_OF_HOSTNAME);
+                                            if (num_of_advertise >=
+                                                    OGS_ARRAY_SIZE(advertise)) {
+                                                ogs_error("Too many "
+                                                    "pfcp.server.advertise entries "
+                                                    "(max %zu)",
+                                                    OGS_ARRAY_SIZE(advertise));
+                                                return OGS_ERROR;
+                                            }
                                             advertise[num_of_advertise++] =
                                                 ogs_yaml_iter_value(
                                                         &hostname_iter);
@@ -344,18 +388,26 @@ int ogs_pfcp_context_parse_config(const char *local, const char *remote)
                                     } else if (!strcmp(server_key, "port")) {
                                         const char *v =
                                             ogs_yaml_iter_value(&server_iter);
-                                        if (v) {
-                                            port = atoi(v);
-                                            self.pfcp_port = port;
+                                        if (!v) {
+                                            ogs_error("Cannot read "
+                                                    "pfcp.server.port");
+                                            return OGS_ERROR;
                                         }
+                                        port = atoi(v);
+                                        self.pfcp_port = port;
                                     } else if (!strcmp(server_key, "dev")) {
                                         dev = ogs_yaml_iter_value(&server_iter);
+                                        if (!dev) {
+                                            ogs_error("Cannot read "
+                                                    "pfcp.server.dev");
+                                            return OGS_ERROR;
+                                        }
                                     } else if (!strcmp(server_key, "option")) {
-                                        rv = ogs_app_parse_sockopt_config(
+                                        rv = ogs_config_parse_sockopt(
                                                 &server_iter, &option);
                                         if (rv != OGS_OK) {
-                                            ogs_error("ogs_app_parse_sockopt_"
-                                                    "config() failed");
+                                            ogs_error("ogs_config_parse_"
+                                                    "sockopt() failed");
                                             return rv;
                                         }
                                         is_option = true;
@@ -372,7 +424,10 @@ int ogs_pfcp_context_parse_config(const char *local, const char *remote)
                                 for (i = 0; i < num; i++) {
                                     rv = ogs_addaddrinfo(&addr,
                                             family, hostname[i], port, 0);
-                                    ogs_assert(rv == OGS_OK);
+                                    if (rv != OGS_OK) {
+                                        if (addr) ogs_freeaddrinfo(addr);
+                                        return OGS_ERROR;
+                                    }
                                 }
 
                                 /* Add each address as a separate socknode */
@@ -407,7 +462,10 @@ int ogs_pfcp_context_parse_config(const char *local, const char *remote)
                                 for (i = 0; i < num_of_advertise; i++) {
                                     rv = ogs_addaddrinfo(&addr,
                                             family, advertise[i], port, 0);
-                                    ogs_assert(rv == OGS_OK);
+                                    if (rv != OGS_OK) {
+                                        if (addr) ogs_freeaddrinfo(addr);
+                                        return OGS_ERROR;
+                                    }
                                 }
 
                                 if (addr) {
@@ -442,7 +500,10 @@ int ogs_pfcp_context_parse_config(const char *local, const char *remote)
                                                 NULL : &self.pfcp_list6,
                                             dev, self.pfcp_port,
                                             is_option ? &option : NULL);
-                                    ogs_assert(rv == OGS_OK);
+                                    if (rv != OGS_OK) {
+                                        ogs_error("Cannot probe PFCP device [%s]", dev);
+                                        return OGS_ERROR;
+                                    }
                                 }
 
                             } while (ogs_yaml_iter_type(&server_array) ==
@@ -453,7 +514,10 @@ int ogs_pfcp_context_parse_config(const char *local, const char *remote)
                             while (ogs_yaml_iter_next(&client_iter)) {
                                 const char *client_key =
                                     ogs_yaml_iter_key(&client_iter);
-                                ogs_assert(client_key);
+                                if (!client_key) {
+                                    ogs_error("Invalid key in pfcp.client");
+                                    return OGS_ERROR;
+                                }
                                 if (!strcmp(client_key, remote)) {
                                     ogs_yaml_iter_t remote_array, remote_iter;
                                     ogs_yaml_iter_recurse(
@@ -493,19 +557,32 @@ int ogs_pfcp_context_parse_config(const char *local, const char *remote)
                                                     &remote_array) ==
                                                 YAML_SCALAR_NODE) {
                                             break;
-                                        } else
-                                            ogs_assert_if_reached();
+                                        } else {
+                                            ogs_error("Invalid pfcp.client configuration");
+                                            return OGS_ERROR;
+                                        }
 
                                         while (ogs_yaml_iter_next(
                                                     &remote_iter)) {
                                             const char *remote_key =
                                                 ogs_yaml_iter_key(&remote_iter);
-                                            ogs_assert(remote_key);
+                                            if (!remote_key) {
+                                                ogs_error("Invalid key in "
+                                                        "pfcp.client.%s",
+                                                        remote);
+                                                return OGS_ERROR;
+                                            }
                                             if (!strcmp(remote_key, "family")) {
                                                 const char *v =
                                                     ogs_yaml_iter_value(
                                                             &remote_iter);
-                                                if (v) family = atoi(v);
+                                                if (!v) {
+                                                    ogs_error("Cannot read "
+                                                            "pfcp.client.%s.%s",
+                                                            remote, remote_key);
+                                                    return OGS_ERROR;
+                                                }
+                                                family = atoi(v);
                                                 if (family != AF_UNSPEC &&
                                                     family != AF_INET &&
                                                     family != AF_INET6) {
@@ -521,12 +598,15 @@ int ogs_pfcp_context_parse_config(const char *local, const char *remote)
                                             } else if (!strcmp(remote_key,
                                                         "address")) {
                                                 ogs_yaml_iter_t hostname_iter;
-                                                ogs_yaml_iter_recurse(
-                                                        &remote_iter,
-                                                        &hostname_iter);
-                                                ogs_assert(ogs_yaml_iter_type(
+                                                if (ogs_yaml_iter_recurse_values(
+                                                            &remote_iter,
                                                             &hostname_iter) !=
-                                                        YAML_MAPPING_NODE);
+                                                        OGS_OK) {
+                                                    ogs_error("Cannot read "
+                                                            "pfcp.client.%s.%s",
+                                                            remote, remote_key);
+                                                    return OGS_ERROR;
+                                                }
 
                                                 do {
                                                     if (ogs_yaml_iter_type(
@@ -537,8 +617,15 @@ int ogs_pfcp_context_parse_config(const char *local, const char *remote)
                                                             break;
                                                     }
 
-                                                    ogs_assert(num <
-                                                    OGS_MAX_NUM_OF_HOSTNAME);
+                                                    if (num >=
+                                                            OGS_ARRAY_SIZE(hostname)) {
+                                                        ogs_error("Too many "
+                                                            "pfcp.client.%s.%s entries "
+                                                            "(max %zu)",
+                                                            remote, remote_key,
+                                                            OGS_ARRAY_SIZE(hostname));
+                                                        return OGS_ERROR;
+                                                    }
                                                     hostname[num++] =
                                                         ogs_yaml_iter_value(
                                                             &hostname_iter);
@@ -553,22 +640,29 @@ int ogs_pfcp_context_parse_config(const char *local, const char *remote)
                                                 const char *v =
                                                     ogs_yaml_iter_value(
                                                             &remote_iter);
-                                                if (v) port = atoi(v);
+                                                if (!v) {
+                                                    ogs_error("Cannot read "
+                                                            "pfcp.client.%s.%s",
+                                                            remote, remote_key);
+                                                    return OGS_ERROR;
+                                                }
+                                                port = atoi(v);
                                             } else if (!strcmp(remote_key,
                                                         "tac")) {
                                                 ogs_yaml_iter_t tac_iter;
-                                                ogs_yaml_iter_recurse(
-                                                        &remote_iter,
-                                                        &tac_iter);
-                                                ogs_assert(ogs_yaml_iter_type(
+                                                if (ogs_yaml_iter_recurse_values(
+                                                            &remote_iter,
                                                             &tac_iter) !=
-                                                        YAML_MAPPING_NODE);
+                                                        OGS_OK) {
+                                                    ogs_error("Cannot read "
+                                                            "pfcp.client.%s.%s",
+                                                            remote, remote_key);
+                                                    return OGS_ERROR;
+                                                }
 
                                                 do {
                                                     const char *v = NULL;
 
-                                                    ogs_assert(num_of_tac <
-                                                            OGS_MAX_NUM_OF_TAI);
                                                     if (ogs_yaml_iter_type(
                                                                 &tac_iter) ==
                                                         YAML_SEQUENCE_NODE) {
@@ -577,13 +671,20 @@ int ogs_pfcp_context_parse_config(const char *local, const char *remote)
                                                             break;
                                                     }
 
+                                                    if (num_of_tac >=
+                                                            OGS_ARRAY_SIZE(tac)) {
+                                                        ogs_error("Too many "
+                                                            "pfcp.client.%s.%s entries "
+                                                            "(max %zu)",
+                                                            remote, remote_key,
+                                                            OGS_ARRAY_SIZE(tac));
+                                                        return OGS_ERROR;
+                                                    }
                                                     v = ogs_yaml_iter_value(
                                                             &tac_iter);
-                                                    if (v) {
-                                                        tac[num_of_tac] =
-                                                            atoi(v);
-                                                        num_of_tac++;
-                                                    }
+                                                    tac[num_of_tac] =
+                                                        atoi(v);
+                                                    num_of_tac++;
                                                 } while (ogs_yaml_iter_type(
                                                             &tac_iter) ==
                                                         YAML_SEQUENCE_NODE);
@@ -592,18 +693,19 @@ int ogs_pfcp_context_parse_config(const char *local, const char *remote)
                                                     !strcmp(
                                                         remote_key, "dnn")) {
                                                 ogs_yaml_iter_t dnn_iter;
-                                                ogs_yaml_iter_recurse(
-                                                        &remote_iter,
-                                                        &dnn_iter);
-                                                ogs_assert(ogs_yaml_iter_type(
+                                                if (ogs_yaml_iter_recurse_values(
+                                                            &remote_iter,
                                                             &dnn_iter) !=
-                                                        YAML_MAPPING_NODE);
+                                                        OGS_OK) {
+                                                    ogs_error("Cannot read "
+                                                            "pfcp.client.%s.%s",
+                                                            remote, remote_key);
+                                                    return OGS_ERROR;
+                                                }
 
                                                 do {
                                                     const char *v = NULL;
 
-                                                    ogs_assert(num_of_dnn <
-                                                            OGS_MAX_NUM_OF_DNN);
                                                     if (ogs_yaml_iter_type(
                                                                 &dnn_iter) ==
                                                         YAML_SEQUENCE_NODE) {
@@ -612,31 +714,38 @@ int ogs_pfcp_context_parse_config(const char *local, const char *remote)
                                                             break;
                                                     }
 
+                                                    if (num_of_dnn >=
+                                                            OGS_ARRAY_SIZE(dnn)) {
+                                                        ogs_error("Too many "
+                                                            "pfcp.client.%s.%s entries "
+                                                            "(max %zu)",
+                                                            remote, remote_key,
+                                                            OGS_ARRAY_SIZE(dnn));
+                                                        return OGS_ERROR;
+                                                    }
                                                     v = ogs_yaml_iter_value(
                                                             &dnn_iter);
-                                                    if (v) {
-                                                        dnn[num_of_dnn] = v;
-                                                        num_of_dnn++;
-                                                    }
+                                                    dnn[num_of_dnn] = v;
+                                                    num_of_dnn++;
                                                 } while (ogs_yaml_iter_type(
                                                             &dnn_iter) ==
                                                         YAML_SEQUENCE_NODE);
                                             } else if (!strcmp(remote_key,
                                                         "e_cell_id")) {
                                                 ogs_yaml_iter_t e_cell_id_iter;
-                                                ogs_yaml_iter_recurse(
-                                                        &remote_iter,
-                                                        &e_cell_id_iter);
-                                                ogs_assert(ogs_yaml_iter_type(
+                                                if (ogs_yaml_iter_recurse_values(
+                                                            &remote_iter,
                                                             &e_cell_id_iter) !=
-                                                        YAML_MAPPING_NODE);
+                                                        OGS_OK) {
+                                                    ogs_error("Cannot read "
+                                                            "pfcp.client.%s.%s",
+                                                            remote, remote_key);
+                                                    return OGS_ERROR;
+                                                }
 
                                                 do {
                                                     const char *v = NULL;
 
-                                                    ogs_assert(
-                                                            num_of_e_cell_id <
-                                                        OGS_MAX_NUM_OF_ENB_ID);
                                                     if (ogs_yaml_iter_type(
                                                             &e_cell_id_iter) ==
                                                         YAML_SEQUENCE_NODE) {
@@ -645,34 +754,51 @@ int ogs_pfcp_context_parse_config(const char *local, const char *remote)
                                                             break;
                                                     }
 
+                                                    if (num_of_e_cell_id >=
+                                                            OGS_ARRAY_SIZE(e_cell_id)) {
+                                                        ogs_error("Too many "
+                                                            "pfcp.client.%s.%s entries "
+                                                            "(max %zu)",
+                                                            remote, remote_key,
+                                                            OGS_ARRAY_SIZE(e_cell_id));
+                                                        return OGS_ERROR;
+                                                    }
                                                     v = ogs_yaml_iter_value(
                                                             &e_cell_id_iter);
-                                                    if (v) {
-                                                        e_cell_id[
-                                                            num_of_e_cell_id] =
-                                                        ogs_uint64_from_string_hexadecimal(
-                                                                (char*)v);
-                                                        num_of_e_cell_id++;
+                                                    {
+                                                        uint64_t cell_id = 0;
+
+                                                        /* E-UTRAN Cell Identity is 28 bits */
+                                                        if (ogs_uint64_from_string_hexadecimal(
+                                                                    &cell_id, v) == false ||
+                                                                cell_id > 0xfffffff) {
+                                                            ogs_error("Invalid e_cell_id [%s]",
+                                                                    v ? v : "NULL");
+                                                            return OGS_ERROR;
+                                                        }
+                                                        e_cell_id[num_of_e_cell_id] =
+                                                            (uint32_t)cell_id;
                                                     }
+                                                    num_of_e_cell_id++;
                                                 } while (ogs_yaml_iter_type(
                                                             &e_cell_id_iter) ==
                                                         YAML_SEQUENCE_NODE);
                                             } else if (!strcmp(remote_key,
                                                         "nr_cell_id")) {
                                                 ogs_yaml_iter_t nr_cell_id_iter;
-                                                ogs_yaml_iter_recurse(
-                                                        &remote_iter,
-                                                        &nr_cell_id_iter);
-                                                ogs_assert(ogs_yaml_iter_type(
+                                                if (ogs_yaml_iter_recurse_values(
+                                                            &remote_iter,
                                                             &nr_cell_id_iter) !=
-                                                        YAML_MAPPING_NODE);
+                                                        OGS_OK) {
+                                                    ogs_error("Cannot read "
+                                                            "pfcp.client.%s.%s",
+                                                            remote, remote_key);
+                                                    return OGS_ERROR;
+                                                }
 
                                                 do {
                                                     const char *v = NULL;
 
-                                                    ogs_assert(
-                                                            num_of_nr_cell_id <
-                                                        OGS_MAX_NUM_OF_ENB_ID);
                                                     if (ogs_yaml_iter_type(
                                                             &nr_cell_id_iter) ==
                                                         YAML_SEQUENCE_NODE) {
@@ -681,15 +807,32 @@ int ogs_pfcp_context_parse_config(const char *local, const char *remote)
                                                             break;
                                                     }
 
+                                                    if (num_of_nr_cell_id >=
+                                                            OGS_ARRAY_SIZE(nr_cell_id)) {
+                                                        ogs_error("Too many "
+                                                            "pfcp.client.%s.%s entries "
+                                                            "(max %zu)",
+                                                            remote, remote_key,
+                                                            OGS_ARRAY_SIZE(nr_cell_id));
+                                                        return OGS_ERROR;
+                                                    }
                                                     v = ogs_yaml_iter_value(
                                                             &nr_cell_id_iter);
-                                                    if (v) {
-                                                        nr_cell_id[
-                                                            num_of_nr_cell_id] =
-                                                        ogs_uint64_from_string_hexadecimal(
-                                                                (char*)v);
-                                                        num_of_nr_cell_id++;
+                                                    {
+                                                        uint64_t cell_id = 0;
+
+                                                        /* NR Cell Identity is 36 bits */
+                                                        if (ogs_uint64_from_string_hexadecimal(
+                                                                    &cell_id, v) == false ||
+                                                                cell_id > 0xfffffffffULL) {
+                                                            ogs_error("Invalid nr_cell_id [%s]",
+                                                                    v ? v : "NULL");
+                                                            return OGS_ERROR;
+                                                        }
+                                                        nr_cell_id[num_of_nr_cell_id] =
+                                                            (uint64_t)cell_id;
                                                     }
+                                                    num_of_nr_cell_id++;
                                                 } while (ogs_yaml_iter_type(
                                                         &nr_cell_id_iter) ==
                                                         YAML_SEQUENCE_NODE);
@@ -702,7 +845,10 @@ int ogs_pfcp_context_parse_config(const char *local, const char *remote)
                                         for (i = 0; i < num; i++) {
                                             rv = ogs_addaddrinfo(&addr, family,
                                                     hostname[i], port, 0);
-                                            ogs_assert(rv == OGS_OK);
+                                            if (rv != OGS_OK) {
+                                                if (addr) ogs_freeaddrinfo(addr);
+                                                return OGS_ERROR;
+                                            }
                                         }
 
                                         ogs_filter_ip_version(&addr,
@@ -716,7 +862,10 @@ int ogs_pfcp_context_parse_config(const char *local, const char *remote)
                                         if (addr == NULL) continue;
 
                                         node = ogs_pfcp_node_new(addr);
-                                        ogs_assert(node);
+                                        if (!node) {
+                                            ogs_freeaddrinfo(addr);
+                                            return OGS_ERROR;
+                                        }
                                         ogs_list_add(
                                                 &self.pfcp_peer_list, node);
 
@@ -780,35 +929,57 @@ int ogs_pfcp_context_parse_config(const char *local, const char *remote)
                         } else if (ogs_yaml_iter_type(&subnet_array) ==
                                 YAML_SCALAR_NODE) {
                             break;
-                        } else
-                            ogs_assert_if_reached();
+                        } else {
+                            ogs_error("Invalid session configuration");
+                            return OGS_ERROR;
+                        }
 
                         while (ogs_yaml_iter_next(&subnet_iter)) {
                             const char *subnet_key =
                                 ogs_yaml_iter_key(&subnet_iter);
-                            ogs_assert(subnet_key);
+                            if (!subnet_key) {
+                                ogs_error("Invalid key in session");
+                                return OGS_ERROR;
+                            }
                             if (!strcmp(subnet_key, "subnet")) {
                                 char *v =
                                     (char *)ogs_yaml_iter_value(&subnet_iter);
-                                if (v) {
-                                    ipstr = (const char *)strsep(&v, "/");
-                                    if (ipstr) {
-                                        mask_or_numbits = (const char *)v;
-                                    }
+                                if (!v) {
+                                    ogs_error("Cannot read session.subnet");
+                                    return OGS_ERROR;
+                                }
+                                ipstr = (const char *)strsep(&v, "/");
+                                if (ipstr) {
+                                    mask_or_numbits = (const char *)v;
                                 }
                             } else if (!strcmp(subnet_key, "gateway")) {
                                 gateway = ogs_yaml_iter_value(&subnet_iter);
+                                if (!gateway) {
+                                    ogs_error("Cannot read session.gateway");
+                                    return OGS_ERROR;
+                                }
                             } else if (!strcmp(subnet_key, "apn") ||
                                         !strcmp(subnet_key, "dnn")) {
                                 dnn = ogs_yaml_iter_value(&subnet_iter);
+                                if (!dnn) {
+                                    ogs_error("Cannot read session.%s",
+                                            subnet_key);
+                                    return OGS_ERROR;
+                                }
                             } else if (!strcmp(subnet_key, "dev")) {
                                 dev = ogs_yaml_iter_value(&subnet_iter);
+                                if (!dev) {
+                                    ogs_error("Cannot read session.dev");
+                                    return OGS_ERROR;
+                                }
                             } else if (!strcmp(subnet_key, "range")) {
                                 ogs_yaml_iter_t range_iter;
-                                ogs_yaml_iter_recurse(
-                                        &subnet_iter, &range_iter);
-                                ogs_assert(ogs_yaml_iter_type(&range_iter) !=
-                                    YAML_MAPPING_NODE);
+                                if (ogs_yaml_iter_recurse_values(
+                                            &subnet_iter,
+                                            &range_iter) != OGS_OK) {
+                                    ogs_error("Cannot read session.range");
+                                    return OGS_ERROR;
+                                }
                                 do {
                                     char *v = NULL;
 
@@ -820,18 +991,22 @@ int ogs_pfcp_context_parse_config(const char *local, const char *remote)
 
                                     v = (char *)
                                         ogs_yaml_iter_value(&range_iter);
-                                    if (v) {
-                                        ogs_assert(num <
-                                                OGS_MAX_NUM_OF_SUBNET_RANGE);
-                                        low[num] =
-                                            (const char *)strsep(&v, "-");
-                                        if (low[num] && strlen(low[num]) == 0)
-                                            low[num] = NULL;
-
-                                        high[num] = (const char *)v;
-                                        if (high[num] && strlen(high[num]) == 0)
-                                            high[num] = NULL;
+                                    if (num >=
+                                            OGS_ARRAY_SIZE(low)) {
+                                        ogs_error("Too many "
+                                            "session.range entries "
+                                            "(max %zu)",
+                                            OGS_ARRAY_SIZE(low));
+                                        return OGS_ERROR;
                                     }
+                                    low[num] =
+                                        (const char *)strsep(&v, "-");
+                                    if (low[num] && strlen(low[num]) == 0)
+                                        low[num] = NULL;
+
+                                    high[num] = (const char *)v;
+                                    if (high[num] && strlen(high[num]) == 0)
+                                        high[num] = NULL;
 
                                     if (low[num] || high[num]) num++;
                                 } while (
@@ -843,7 +1018,7 @@ int ogs_pfcp_context_parse_config(const char *local, const char *remote)
 
                         subnet = ogs_pfcp_subnet_add(
                                 ipstr, mask_or_numbits, gateway, dnn, dev);
-                        ogs_assert(subnet);
+                        if (!subnet) return OGS_ERROR;
 
                         subnet->num_of_range = num;
                         for (i = 0; i < subnet->num_of_range; i++) {
@@ -1110,6 +1285,24 @@ int ogs_pfcp_node_merge(ogs_pfcp_node_t *node,
     return OGS_OK;
 }
 
+/* Take the next address of the node in round-robin sequence. */
+ogs_sockaddr_t *ogs_pfcp_node_next_addr(ogs_pfcp_node_t *node)
+{
+    ogs_sockaddr_t *addr = NULL;
+
+    ogs_assert(node);
+    ogs_assert(node->addr_list);
+
+    addr = node->current_addr;
+    if (!addr)
+        addr = node->addr_list;
+
+    /* At the end of the list, NULL starts again from the first address. */
+    node->current_addr = addr->next;
+
+    return addr;
+}
+
 void ogs_pfcp_node_remove(ogs_list_t *list, ogs_pfcp_node_t *node)
 {
     ogs_assert(list);
@@ -1160,31 +1353,135 @@ bool ogs_pfcp_node_id_compare(
     }
 }
 
+/*
+ * An entry without `interface` or `dnn` matches all interfaces or DNNs, but
+ * an entry with the same value is preferred. `interface` is compared first.
+ * If two entries are equally good, the first one in the file is used.
+ *
+ * 'dnn' is NULL if it was not received, since Network Instance is optional.
+ * The SMF does not send it for the tunnel to itself. An address for a specific
+ * DNN is the last choice then, even if its `interface` is the same. It is not
+ * excluded, because all entries may have `dnn`.
+ */
+static ogs_gtpu_resource_t *find_gtpu_resource_by_interface(ogs_list_t *list,
+        const char *dnn, ogs_gtpu_interface_e interface, bool ipv4, bool ipv6)
+{
+    ogs_gtpu_resource_t *resource = NULL, *best = NULL;
+    int score, best_score = -1;
+
+    ogs_assert(list);
+
+    ogs_list_for_each(list, resource) {
+        /* IPv4 and IPv6 addresses can be in different entries */
+        if (!(ipv4 && resource->info.v4) && !(ipv6 && resource->info.v6))
+            continue;
+
+        score = 0;
+
+        if (resource->interface != OGS_GTPU_INTERFACE_ANY) {
+            if (resource->interface != interface)
+                continue;
+            score += 2;
+        }
+
+        if (!dnn) {
+            /* More than the score of `interface` */
+            if (!strlen(resource->dnn))
+                score += 4;
+        } else if (strlen(resource->dnn)) {
+            if (ogs_strcasecmp(resource->dnn, dnn) != 0)
+                continue;
+            score += 1;
+        }
+
+        if (score > best_score) {
+            best = resource;
+            best_score = score;
+        }
+    }
+
+    return best;
+}
+
+/*
+ * Find the gtpu.server entry for a tunnel of the UPF or SGW-U.
+ *
+ * 'pfcp_interface' and 'interface_type' are the Source Interface of a PDR
+ * or the Destination Interface of a FAR. The type is optional, and it is 0
+ * (S1-U) if it was not received.
+ *
+ * Returns NULL if no entry can be used. The caller shall reject the tunnel,
+ * because an address of another interface or DNN is on the wrong network.
+ */
 ogs_gtpu_resource_t *ogs_pfcp_find_gtpu_resource(ogs_list_t *list,
-        char *dnn, ogs_pfcp_interface_t source_interface)
+        const char *dnn, ogs_pfcp_interface_t pfcp_interface,
+        ogs_pfcp_3gpp_interface_type_t interface_type, bool ipv4, bool ipv6)
 {
     ogs_gtpu_resource_t *resource = NULL;
 
     ogs_assert(list);
 
-    ogs_list_for_each(list, resource) {
-        bool match = true;
+    /*
+     * N9 is Core in the visited UPF but Access in the home UPF, where only
+     * the type is different from N3. N6 has no GTP-U tunnel, so Core is
+     * always N9 in the UPF and S5-U in the SGW-U.
+     */
+    if (pfcp_interface == OGS_PFCP_INTERFACE_CORE ||
+        interface_type == OGS_PFCP_3GPP_INTERFACE_TYPE_N9 ||
+        interface_type == OGS_PFCP_3GPP_INTERFACE_TYPE_N9_FOR_ROAMING ||
+        interface_type == OGS_PFCP_3GPP_INTERFACE_TYPE_N9_FOR_DATA_FORWARDING)
+        return find_gtpu_resource_by_interface(
+                list, dnn, OGS_GTPU_INTERFACE_N9_S5U, ipv4, ipv6);
 
-        if (resource->info.assoni &&
-            strlen(resource->info.network_instance) &&
-            dnn && strlen(dnn) &&
-            ogs_strcasecmp(dnn, resource->info.network_instance) != 0) {
-            match = false;
-        }
+    resource = find_gtpu_resource_by_interface(
+            list, dnn, OGS_GTPU_INTERFACE_N3_S1U, ipv4, ipv6);
 
-        if (resource->info.assosi &&
-            resource->info.source_interface <= OGS_PFCP_INTERFACE_LI_FUNCTION &&
-            source_interface <= OGS_PFCP_INTERFACE_LI_FUNCTION &&
-            source_interface != resource->info.source_interface) {
-            match = false;
-        }
+    /*
+     * The tunnel to the SMF is neither N3 nor N9. A home UPF may have only
+     * an N9 address, so use it for this tunnel as well.
+     */
+    if (!resource && pfcp_interface == OGS_PFCP_INTERFACE_CP_FUNCTION)
+        resource = find_gtpu_resource_by_interface(
+                list, dnn, OGS_GTPU_INTERFACE_N9_S5U, ipv4, ipv6);
 
-        if (match == true) return resource;
+    return resource;
+}
+
+/*
+ * GTP-U peer nodes in gtpu_peer_list are created on demand by
+ * ogs_pfcp_setup_far_gtpu_node()/ogs_pfcp_setup_pdr_gtpu_node() and
+ * shared by all FARs/PDRs carrying the same IP. In the UPF and SGW-U, the
+ * local socket shall be the same as well. gnode->gtpu_ref_count
+ * counts those FARs/PDRs; when the last one is removed, the peer is
+ * removed from gtpu_peer_list and returned to the pool. Without this,
+ * a peer whose eNB/gNB was renumbered would occupy a pool entry until
+ * the process exits and repeated IP changes would eventually exhaust
+ * `global.max.gtp_peer`.
+ */
+static void gtpu_peer_release(ogs_gtp_node_t *gnode)
+{
+    ogs_assert(gnode);
+    ogs_assert(gnode->gtpu_ref_count > 0);
+
+    if (--gnode->gtpu_ref_count == 0)
+        ogs_gtp_node_remove(&ogs_gtp_self()->gtpu_peer_list, gnode);
+}
+
+/*
+ * A gNB can use a different local address for each DNN. Compare the socket
+ * too, or the second DNN would send from the address of the first one.
+ */
+static ogs_gtp_node_t *gtpu_peer_find(
+        ogs_ip_t *ip, ogs_sock_t *sock, ogs_sock_t *sock6)
+{
+    ogs_gtp_node_t *gnode = NULL;
+
+    ogs_assert(ip);
+
+    ogs_list_for_each(&ogs_gtp_self()->gtpu_peer_list, gnode) {
+        if (memcmp(&gnode->ip, ip, sizeof(*ip)) == 0 &&
+            (gnode->sock == sock || gnode->sock == sock6))
+            return gnode;
     }
 
     return NULL;
@@ -1195,6 +1492,8 @@ int ogs_pfcp_setup_far_gtpu_node(ogs_pfcp_far_t *far)
     int rv;
     ogs_ip_t ip;
     ogs_gtp_node_t *gnode = NULL;
+    ogs_gtpu_resource_t *resource = NULL;
+    ogs_sock_t *sock = NULL, *sock6 = NULL;
 
     ogs_assert(far);
 
@@ -1203,26 +1502,51 @@ int ogs_pfcp_setup_far_gtpu_node(ogs_pfcp_far_t *far)
     /* No Outer Header Creation */
     if (ip.len == 0) return OGS_DONE;
 
-    gnode = ogs_gtp_node_find_by_ip(&ogs_gtp_self()->gtpu_peer_list, &ip);
+    /*
+     * The F-TEID of the opposite direction is allocated by the same rule, so
+     * the packets are sent from the address given to the peer. The exception
+     * is IPv4 and IPv6 in separate entries, where only the first one is given
+     * but the peer may have the other family only.
+     */
+    resource = ogs_pfcp_find_gtpu_resource(
+            &ogs_gtp_self()->gtpu_resource_list,
+            far->dnn, far->dst_if, far->dst_if_type, ip.ipv4, ip.ipv6);
+    if (!resource) {
+        ogs_error("No gtpu.server for FAR-ID[%u] "
+                "Destination-Interface[%u] Type[%u] DNN[%s] "
+                "IPv4[%d] IPv6[%d]",
+                far->id, far->dst_if, far->dst_if_type,
+                far->dnn ? far->dnn : "", ip.ipv4, ip.ipv6);
+        return OGS_ERROR;
+    }
+    if (resource->node)
+        sock = resource->node->sock;
+    if (resource->node6)
+        sock6 = resource->node6->sock;
+
+    gnode = gtpu_peer_find(&ip, sock, sock6);
     if (!gnode) {
         gnode = ogs_gtp_node_add_by_ip(
             &ogs_gtp_self()->gtpu_peer_list, &ip, ogs_gtp_self()->gtpu_port);
         if (!gnode) {
-            ogs_error("ogs_gtp_node_add_by_ip() failed");
+            ogs_error("Cannot allocate GTP-U peer "
+                    "[FAR-ID:%u TEID:0x%x]",
+                    far->id, far->outer_header_creation.teid);
             return OGS_ERROR;
         }
 
-        rv = ogs_gtp_connect(
-                ogs_gtp_self()->gtpu_sock, ogs_gtp_self()->gtpu_sock6, gnode);
+        rv = ogs_gtp_connect(sock, sock6, gnode);
         if (rv != OGS_OK) {
-            ogs_error("ogs_gtp_connect() failed");
+            ogs_error("Cannot connect GTP-U peer "
+                    "[FAR-ID:%u TEID:0x%x rv:%d]",
+                    far->id, far->outer_header_creation.teid, rv);
             /*
              * ogs_gtp_node_new() zeroes gnode->addr, and only a successful
              * ogs_gtp_connect() fills it in. On failure the node stays in
              * gtpu_peer_list with ogs_sa_family == 0, so the next request
-             * carrying the same IP address finds it through
-             * ogs_gtp_node_find_by_ip(), skips ogs_gtp_connect() entirely
-             * and reaches ogs_pfcp_far_f_teid_hash_set(), which aborts:
+             * carrying the same IP address could find it through
+             * gtpu_peer_find(), skip ogs_gtp_connect() entirely
+             * and reach ogs_pfcp_far_f_teid_hash_set(), which aborts:
              *
              *   [pfcp] FATAL: Unknown family(0) (../lib/pfcp/context.c)
              *
@@ -1234,7 +1558,15 @@ int ogs_pfcp_setup_far_gtpu_node(ogs_pfcp_far_t *far)
         }
     }
 
-    OGS_SETUP_GTP_NODE(far, gnode);
+    /* Update FAR can move to another peer; keep the count per pointer */
+    if (far->gnode != gnode) {
+        ogs_warn("Set FAR-ID[%u] GTP-U peer [TEID:0x%x]",
+                far->id, far->outer_header_creation.teid);
+        gnode->gtpu_ref_count++;
+        if (far->gnode)
+            gtpu_peer_release(far->gnode);
+        OGS_SETUP_GTP_NODE(far, gnode);
+    }
 
     return OGS_OK;
 }
@@ -1275,7 +1607,13 @@ int ogs_pfcp_setup_pdr_gtpu_node(ogs_pfcp_pdr_t *pdr)
         }
     }
 
-    OGS_SETUP_GTP_NODE(pdr, gnode);
+    /* Update PDR can move to another peer; keep the count per pointer */
+    if (pdr->gnode != gnode) {
+        gnode->gtpu_ref_count++;
+        if (pdr->gnode)
+            gtpu_peer_release(pdr->gnode);
+        OGS_SETUP_GTP_NODE(pdr, gnode);
+    }
 
     return OGS_OK;
 }
@@ -1287,6 +1625,129 @@ void ogs_pfcp_sess_clear(ogs_pfcp_sess_t *sess)
     ogs_pfcp_urr_remove_all(sess);
     ogs_pfcp_qer_remove_all(sess);
     if (sess->bar) ogs_pfcp_bar_delete(sess->bar);
+}
+
+static bool mark_has_id(
+        const uint32_t *marked_id, int num_of_marked, uint32_t id)
+{
+    int i;
+
+    for (i = 0; i < num_of_marked; i++) {
+        if (marked_id[i] == id)
+            return true;
+    }
+
+    return false;
+}
+
+/*
+ * Record IDs, not object addresses: a freed pool slot may later be reused.
+ * This is an inventory for cleanup, not a copy of the rules' contents.
+ */
+void ogs_pfcp_sess_mark(ogs_pfcp_sess_t *sess, ogs_pfcp_sess_mark_t *mark)
+{
+    ogs_pfcp_pdr_t *pdr = NULL;
+    ogs_pfcp_far_t *far = NULL;
+    ogs_pfcp_urr_t *urr = NULL;
+    ogs_pfcp_qer_t *qer = NULL;
+
+    ogs_assert(sess);
+    ogs_assert(mark);
+
+    memset(mark, 0, sizeof(*mark));
+
+    ogs_list_for_each(&sess->pdr_list, pdr) {
+        ogs_assert(mark->num_of_pdr < OGS_ARRAY_SIZE(mark->pdr_id));
+        mark->pdr_id[mark->num_of_pdr++] = pdr->id;
+    }
+    ogs_list_for_each(&sess->far_list, far) {
+        ogs_assert(mark->num_of_far < OGS_ARRAY_SIZE(mark->far_id));
+        mark->far_id[mark->num_of_far++] = far->id;
+    }
+    ogs_list_for_each(&sess->urr_list, urr) {
+        ogs_assert(mark->num_of_urr < OGS_ARRAY_SIZE(mark->urr_id));
+        mark->urr_id[mark->num_of_urr++] = urr->id;
+    }
+    ogs_list_for_each(&sess->qer_list, qer) {
+        ogs_assert(mark->num_of_qer < OGS_ARRAY_SIZE(mark->qer_id));
+        mark->qer_id[mark->num_of_qer++] = qer->id;
+    }
+
+    mark->has_bar = (sess->bar != NULL);
+
+    ogs_info("Mark rules [PDR:%d FAR:%d URR:%d QER:%d BAR:%d]",
+            mark->num_of_pdr, mark->num_of_far,
+            mark->num_of_urr, mark->num_of_qer, mark->has_bar);
+}
+
+/*
+ * Remove rules whose IDs were not present at ogs_pfcp_sess_mark().
+ * Modification handlers reject duplicate PDR/FAR/URR/QER Create IDs first,
+ * so a marked ID cannot be replaced by a Create in the same request.
+ *
+ * Delete PDRs before the rules they reference. Existing PDRs cannot acquire
+ * new references through Update PDR, and referenced-rule Removes are rejected.
+ * Applied Updates and Removes are not restored; retained counts can therefore
+ * be smaller than the mark without indicating a cleanup failure.
+ * PFCPSMReq-Flags are request-local and must be cleared on surviving FARs.
+ * Callers log the SEIDs and the final rule counts around this cleanup.
+ */
+void ogs_pfcp_sess_clear_since_mark(
+        ogs_pfcp_sess_t *sess, const ogs_pfcp_sess_mark_t *mark)
+{
+    ogs_pfcp_pdr_t *pdr = NULL, *next_pdr = NULL;
+    ogs_pfcp_far_t *far = NULL, *next_far = NULL;
+    ogs_pfcp_urr_t *urr = NULL, *next_urr = NULL;
+    ogs_pfcp_qer_t *qer = NULL, *next_qer = NULL;
+
+    ogs_assert(sess);
+    ogs_assert(mark);
+
+    ogs_list_for_each_safe(&sess->pdr_list, next_pdr, pdr) {
+        if (!mark_has_id(mark->pdr_id, mark->num_of_pdr, pdr->id)) {
+            ogs_error("Rejected modification: remove new PDR-ID[%u]",
+                    pdr->id);
+            ogs_pfcp_pdr_remove(pdr);
+        }
+    }
+    ogs_list_for_each_safe(&sess->far_list, next_far, far) {
+        if (!mark_has_id(mark->far_id, mark->num_of_far, far->id)) {
+            ogs_error("Rejected modification: remove new FAR-ID[%u]",
+                    far->id);
+            ogs_pfcp_far_remove(far);
+        } else {
+            /*
+             * A failed flags pass skips normal End Marker processing.
+             * Do not carry that request's flags into the next request.
+             */
+            if (far->smreq_flags.value)
+                ogs_info("Rejected modification: clear FAR-ID[%u] "
+                        "request flags[0x%x]",
+                        far->id, far->smreq_flags.value);
+            far->smreq_flags.value = 0;
+        }
+    }
+    ogs_list_for_each_safe(&sess->urr_list, next_urr, urr) {
+        if (!mark_has_id(mark->urr_id, mark->num_of_urr, urr->id)) {
+            ogs_error("Rejected modification: remove new URR-ID[%u]",
+                    urr->id);
+            ogs_pfcp_urr_remove(urr);
+        }
+    }
+    ogs_list_for_each_safe(&sess->qer_list, next_qer, qer) {
+        if (!mark_has_id(mark->qer_id, mark->num_of_qer, qer->id)) {
+            ogs_error("Rejected modification: remove new QER-ID[%u]",
+                    qer->id);
+            ogs_pfcp_qer_remove(qer);
+        }
+    }
+
+    /* An existing BAR may have been replaced; that change is retained. */
+    if (!mark->has_bar && sess->bar) {
+        ogs_error("Rejected modification: remove new BAR-ID[%u]",
+                sess->bar->id);
+        ogs_pfcp_bar_delete(sess->bar);
+    }
 }
 
 static void pdr_log_state(ogs_pfcp_sess_t *sess, const char *reason)
@@ -1440,12 +1901,79 @@ int ogs_pfcp_pdr_swap_teid(ogs_pfcp_pdr_t *pdr)
     return OGS_PFCP_CAUSE_REQUEST_ACCEPTED;
 }
 
-uint8_t ogs_pfcp_object_teid_hash_set(
-        ogs_pfcp_object_type_e type, ogs_pfcp_pdr_t *pdr,
-        bool restoration_indication)
+static void pdr_teid_hash_register(
+        ogs_pfcp_object_type_e type, ogs_pfcp_pdr_t *pdr)
 {
-    ogs_assert(type);
+    void *object = NULL;
+
+    ogs_assert(type == OGS_PFCP_OBJ_PDR_TYPE ||
+            type == OGS_PFCP_OBJ_SESS_TYPE);
     ogs_assert(pdr);
+    ogs_assert(pdr->sess);
+    ogs_assert(!pdr->hash.teid.registered);
+
+    /* Only the registered PDR owns the TEID's entry and removes it. */
+    pdr->hash.teid.key = pdr->f_teid.teid;
+    pdr->hash.teid.type = type;
+    pdr->hash.teid.registered = true;
+
+    object = type == OGS_PFCP_OBJ_PDR_TYPE ?
+        (void *)pdr : (void *)pdr->sess;
+    ogs_hash_set(self.object_teid_hash,
+            &pdr->hash.teid.key, sizeof(pdr->hash.teid.key), object);
+    ogs_info("Register local F-TEID[0x%x] [PDR-ID:%u type:%d]",
+            pdr->hash.teid.key, pdr->id, type);
+}
+
+/*
+ * When removing or changing the registered PDR, move a shared TEID
+ * to a live PDR so other QFIs can still use the tunnel (#2003).
+ */
+static void pdr_teid_hash_remove(ogs_pfcp_pdr_t *pdr)
+{
+    ogs_pfcp_pdr_t *other = NULL;
+    ogs_pfcp_object_type_e type;
+    uint32_t teid;
+
+    ogs_assert(pdr);
+    ogs_assert(pdr->sess);
+
+    if (!pdr->hash.teid.registered)
+        /* New PDRs and non-owners of a shared TEID have nothing to remove. */
+        return;
+
+    type = pdr->hash.teid.type;
+    teid = pdr->hash.teid.key;
+
+    ogs_info("Remove local F-TEID[0x%x] registration [PDR-ID:%u]",
+            teid, pdr->id);
+    /* NULL removes the entry; it does not leave a NULL-valued lookup. */
+    ogs_hash_set(self.object_teid_hash,
+            &pdr->hash.teid.key, sizeof(pdr->hash.teid.key), NULL);
+    pdr->hash.teid.registered = false;
+
+    ogs_list_for_each(&pdr->sess->pdr_list, other) {
+        if (other != pdr && !other->hash.teid.registered &&
+                other->f_teid_len &&
+                other->f_teid.teid == teid) {
+            ogs_warn("Transfer local F-TEID[0x%x] [PDR-ID:%u -> %u]",
+                    teid, pdr->id, other->id);
+            pdr_teid_hash_register(type, other);
+            break;
+        }
+    }
+}
+
+uint8_t ogs_pfcp_object_teid_hash_set(
+        ogs_pfcp_object_type_e type, ogs_pfcp_pdr_t *pdr)
+{
+    ogs_pfcp_object_t *object = NULL;
+    ogs_pfcp_sess_t *owner_sess = NULL;
+
+    ogs_assert(type == OGS_PFCP_OBJ_PDR_TYPE ||
+            type == OGS_PFCP_OBJ_SESS_TYPE);
+    ogs_assert(pdr);
+    ogs_assert(pdr->sess);
 
     if (ogs_pfcp_self()->up_function_features.ftup && pdr->f_teid.ch) {
 
@@ -1468,75 +1996,70 @@ uint8_t ogs_pfcp_object_teid_hash_set(
             ogs_gtpu_resource_t *resource = NULL;
             resource = ogs_pfcp_find_gtpu_resource(
                     &ogs_gtp_self()->gtpu_resource_list,
-                    pdr->dnn, pdr->src_if);
-            if (resource) {
-                if (!((resource->info.v4 && pdr->f_teid.ipv4) ||
-                      (resource->info.v6 && pdr->f_teid.ipv6))) {
-                    ogs_error("CH F-TEID address family mismatch: "
-                            "resource[v4:%d v6:%d] fteid[v4:%d v6:%d]",
-                            resource->info.v4, resource->info.v6,
-                            pdr->f_teid.ipv4, pdr->f_teid.ipv6);
-                    return OGS_PFCP_CAUSE_REQUEST_REJECTED;
-                }
-                if (OGS_OK != ogs_pfcp_user_plane_ip_resource_info_to_f_teid(
-                        &resource->info, &pdr->f_teid, &pdr->f_teid_len)) {
-                    ogs_error("user_plane_ip_resource_info_to_f_teid() "
-                            "failed in CH path");
-                    return OGS_PFCP_CAUSE_REQUEST_REJECTED;
-                }
-                if (resource->info.teidri)
-                    pdr->f_teid.teid = OGS_PFCP_GTPU_INDEX_TO_TEID(
-                            pdr->teid, resource->info.teidri,
-                            resource->info.teid_range);
-                else
-                    pdr->f_teid.teid = pdr->teid;
-            } else {
-                if (!((ogs_gtp_self()->gtpu_addr && pdr->f_teid.ipv4) ||
-                    (ogs_gtp_self()->gtpu_addr6 && pdr->f_teid.ipv6))) {
-                    ogs_error("CH F-TEID address family mismatch with local "
-                            "GTP-U address: gtpu[v4:%p v6:%p] "
-                            "fteid[v4:%d v6:%d]",
-                            ogs_gtp_self()->gtpu_addr,
-                            ogs_gtp_self()->gtpu_addr6,
-                            pdr->f_teid.ipv4, pdr->f_teid.ipv6);
-                    return OGS_PFCP_CAUSE_REQUEST_REJECTED;
-                }
-                if (OGS_OK != ogs_pfcp_sockaddr_to_f_teid(
-                        pdr->f_teid.ipv4 ?
-                            ogs_gtp_self()->gtpu_addr : NULL,
-                        pdr->f_teid.ipv6 ?
-                            ogs_gtp_self()->gtpu_addr6 : NULL,
-                        &pdr->f_teid, &pdr->f_teid_len)) {
-                    ogs_error("ogs_pfcp_sockaddr_to_f_teid() "
-                            "failed in CH path");
-                    return OGS_PFCP_CAUSE_REQUEST_REJECTED;
-                }
-                pdr->f_teid.teid = pdr->teid;
+                    pdr->dnn, pdr->src_if, pdr->src_if_type,
+                    pdr->f_teid.ipv4, pdr->f_teid.ipv6);
+            if (!resource) {
+                ogs_error("No gtpu.server for PDR-ID[%u] "
+                        "Source-Interface[%u] Type[%u] DNN[%s] "
+                        "IPv4[%d] IPv6[%d]",
+                        pdr->id, pdr->src_if, pdr->src_if_type,
+                        pdr->dnn ? pdr->dnn : "",
+                        pdr->f_teid.ipv4, pdr->f_teid.ipv6);
+                return OGS_PFCP_CAUSE_REQUEST_REJECTED;
             }
+            if (OGS_OK != ogs_pfcp_user_plane_ip_resource_info_to_f_teid(
+                    &resource->info, &pdr->f_teid, &pdr->f_teid_len)) {
+                ogs_error("user_plane_ip_resource_info_to_f_teid() "
+                        "failed in CH path");
+                return OGS_PFCP_CAUSE_REQUEST_REJECTED;
+            }
+            if (resource->info.teidri)
+                pdr->f_teid.teid = OGS_PFCP_GTPU_INDEX_TO_TEID(
+                        pdr->teid, resource->info.teidri,
+                        resource->info.teid_range);
+            else
+                pdr->f_teid.teid = pdr->teid;
         }
     }
 
-    if (pdr->hash.teid.len)
-        ogs_hash_set(self.object_teid_hash,
-                &pdr->hash.teid.key, pdr->hash.teid.len, NULL);
+    /*
+     * Validate the new TEID before removing the old registration. A rejected
+     * Update can then restore its fields while its old lookup remains valid.
+     * Same-session sharing is allowed; another session's entry is untouched.
+     */
+    object = ogs_pfcp_object_find_by_teid(pdr->f_teid.teid);
+    if (object) {
+        switch (object->type) {
+        case OGS_PFCP_OBJ_PDR_TYPE:
+            owner_sess = ((ogs_pfcp_pdr_t *)object)->sess;
+            break;
+        case OGS_PFCP_OBJ_SESS_TYPE:
+            owner_sess = (ogs_pfcp_sess_t *)object;
+            break;
+        default:
+            ogs_fatal("Unknown type [%d]", object->type);
+            ogs_assert_if_reached();
+        }
 
-    pdr->hash.teid.key = pdr->f_teid.teid;
-    pdr->hash.teid.len = sizeof(pdr->hash.teid.key);
+        if (owner_sess != pdr->sess) {
+            ogs_error("Reject PDR-ID[%u] F-TEID[0x%x]: "
+                    "registered by another session",
+                    pdr->id, pdr->f_teid.teid);
+            return OGS_PFCP_CAUSE_REQUEST_REJECTED;
+        }
 
-    switch(type) {
-    case OGS_PFCP_OBJ_PDR_TYPE:
-        ogs_hash_set(self.object_teid_hash,
-                &pdr->hash.teid.key, pdr->hash.teid.len, pdr);
-        break;
-    case OGS_PFCP_OBJ_SESS_TYPE:
-        ogs_assert(pdr->sess);
-        ogs_hash_set(self.object_teid_hash,
-                &pdr->hash.teid.key, pdr->hash.teid.len, pdr->sess);
-        break;
-    default:
-        ogs_fatal("Unknown type [%d]", type);
-        ogs_assert_if_reached();
+        ogs_assert(object->type == type);
     }
+
+    if (pdr->hash.teid.registered &&
+            pdr->hash.teid.key == pdr->f_teid.teid)
+        return OGS_PFCP_CAUSE_REQUEST_ACCEPTED;
+
+    pdr_teid_hash_remove(pdr);
+
+    /* A same-session PDR already owns this shared TEID. */
+    if (!object)
+        pdr_teid_hash_register(type, pdr);
 
     return OGS_PFCP_CAUSE_REQUEST_ACCEPTED;
 }
@@ -1545,20 +2068,6 @@ ogs_pfcp_object_t *ogs_pfcp_object_find_by_teid(uint32_t teid)
 {
     return (ogs_pfcp_object_t *)ogs_hash_get(
             self.object_teid_hash, &teid, sizeof(teid));
-}
-
-int ogs_pfcp_object_count_by_teid(ogs_pfcp_sess_t *sess, uint32_t teid)
-{
-    ogs_pfcp_pdr_t *pdr = NULL;
-    int count = 0;
-
-    ogs_assert(sess);
-
-    ogs_list_for_each(&sess->pdr_list, pdr) {
-        if (pdr->f_teid.teid == teid) count++;
-    }
-
-    return count;
 }
 
 ogs_pfcp_pdr_t *ogs_pfcp_pdr_find_by_choose_id(
@@ -1620,6 +2129,26 @@ void ogs_pfcp_pdr_associate_qer(ogs_pfcp_pdr_t *pdr, ogs_pfcp_qer_t *qer)
     pdr->qer = qer;
 }
 
+/* The URRs stay in the session. Other PDRs may still use them. */
+void ogs_pfcp_pdr_deassociate_all_urrs(ogs_pfcp_pdr_t *pdr)
+{
+    int i;
+
+    ogs_assert(pdr);
+
+    for (i = 0; i < pdr->num_of_urr; i++)
+        pdr->urr[i] = NULL;
+    pdr->num_of_urr = 0;
+}
+
+/* The QER stays in the session. Other PDRs may still use it. */
+void ogs_pfcp_pdr_deassociate_qer(ogs_pfcp_pdr_t *pdr)
+{
+    ogs_assert(pdr);
+
+    pdr->qer = NULL;
+}
+
 void ogs_pfcp_pdr_remove(ogs_pfcp_pdr_t *pdr)
 {
     int i;
@@ -1627,24 +2156,15 @@ void ogs_pfcp_pdr_remove(ogs_pfcp_pdr_t *pdr)
     ogs_assert(pdr);
     ogs_assert(pdr->sess);
 
+    pdr_teid_hash_remove(pdr);
+
     ogs_list_remove(&pdr->sess->pdr_list, pdr);
 
     ogs_pfcp_rule_remove_all(pdr);
 
-    if (pdr->hash.teid.len) {
-        /*
-         * Issues #2003
-         *
-         * In 5G Core, two PDRs can use different QFIDs for the same TEID.
-         * So, before deleting a TEID, we should check if there is a PDR
-         * using the same TEID.
-         *
-         * Since this PDR has already been deleted with ogs_list_remove() above,
-         * if the current list has a TEID count of 0, there are no other PDRs.
-         */
-        if (ogs_pfcp_object_count_by_teid(pdr->sess, pdr->f_teid.teid) == 0)
-            ogs_hash_set(self.object_teid_hash,
-                    &pdr->hash.teid.key, pdr->hash.teid.len, NULL);
+    if (pdr->gnode) {
+        gtpu_peer_release(pdr->gnode);
+        pdr->gnode = NULL;
     }
 
     if (pdr->dnn)
@@ -1748,44 +2268,81 @@ ogs_pfcp_far_t *ogs_pfcp_far_find_or_add(
     return far;
 }
 
-void ogs_pfcp_far_f_teid_hash_set(ogs_pfcp_far_t *far)
+static int far_f_teid_hash_key(
+        ogs_pfcp_far_t *far, ogs_pfcp_far_hash_f_teid_t *key)
 {
+    int len;
     int family;
-
     ogs_gtp_node_t *gnode = NULL;
     ogs_sockaddr_t *addr = NULL;
 
     ogs_assert(far);
+    ogs_assert(key);
+
     gnode = far->gnode;
     ogs_assert(gnode);
     addr = &gnode->addr;
-    ogs_assert(addr);
 
-    if (far->hash.f_teid.len)
-        ogs_hash_set(self.far_f_teid_hash,
-                &far->hash.f_teid.key, far->hash.f_teid.len, NULL);
-
-    far->hash.f_teid.key.teid = far->outer_header_creation.teid;
-    far->hash.f_teid.len = sizeof(far->hash.f_teid.key.teid);
+    memset(key, 0, sizeof(*key));
+    key->teid = far->outer_header_creation.teid;
+    len = sizeof(key->teid);
 
     family = addr->ogs_sa_family;
     switch (family) {
     case AF_INET:
-        memcpy(far->hash.f_teid.key.addr, &addr->sin.sin_addr, OGS_IPV4_LEN);
-        far->hash.f_teid.len += OGS_IPV4_LEN;
+        memcpy(key->addr, &addr->sin.sin_addr, OGS_IPV4_LEN);
+        len += OGS_IPV4_LEN;
         break;
     case AF_INET6:
-        memcpy(far->hash.f_teid.key.addr, &addr->sin6.sin6_addr, OGS_IPV6_LEN);
-        far->hash.f_teid.len += OGS_IPV6_LEN;
+        memcpy(key->addr, &addr->sin6.sin6_addr, OGS_IPV6_LEN);
+        len += OGS_IPV6_LEN;
         break;
     default:
-        ogs_fatal("Unknown family(%d)", family);
+        ogs_fatal("Unknown family(%d) [FAR-ID:%u TEID:0x%x]",
+                family, far->id, far->outer_header_creation.teid);
         ogs_abort();
-        return;
     }
 
-    ogs_hash_set(self.far_f_teid_hash,
-            &far->hash.f_teid.key, far->hash.f_teid.len, far);
+    return len;
+}
+
+void ogs_pfcp_far_f_teid_hash_set(ogs_pfcp_far_t *far)
+{
+    ogs_pfcp_far_hash_f_teid_t key;
+    int len;
+
+    ogs_assert(far);
+
+    len = far_f_teid_hash_key(far, &key);
+    if (far->hash.f_teid.len == len &&
+            memcmp(&far->hash.f_teid.key, &key, len) == 0)
+        return;
+
+    /*
+     * len is nonzero only for the FAR that registered the entry. Remove its
+     * old key before testing the new one: a collision must not leave Error
+     * Indications for the old tunnel pointing to an already updated FAR.
+     */
+    if (far->hash.f_teid.len) {
+        ogs_hash_set(self.far_f_teid_hash,
+                &far->hash.f_teid.key, far->hash.f_teid.len, NULL);
+        far->hash.f_teid.len = 0;
+    }
+
+    /*
+     * QoS flows may share a remote tunnel. This lookup is only for Error
+     * Indications, so keep the first FAR without rejecting the request.
+     * The final GTP node pass repeats this check on every accepted
+     * modification, so this is expected for each additional QoS flow.
+     */
+    if (ogs_hash_get_or_set(self.far_f_teid_hash, &key, len, far) != far)
+        return;
+
+    /* Keep the registered key to remove the entry later. */
+    memcpy(&far->hash.f_teid.key, &key, len);
+    far->hash.f_teid.len = len;
+    ogs_info("Register Error Indication F-TEID[0x%x] [FAR-ID:%u]",
+            key.teid, far->id);
 }
 
 ogs_pfcp_far_t *ogs_pfcp_far_find_by_gtpu_error_indication(ogs_pkbuf_t *pkbuf)
@@ -1801,6 +2358,12 @@ ogs_pfcp_far_t *ogs_pfcp_far_find_by_gtpu_error_indication(ogs_pkbuf_t *pkbuf)
 
     p = pkbuf->data;
     ogs_assert(p);
+
+    /* TEID Data I (5 octets) + GTP-U Peer Address Type and Length (3 octets) */
+    if (pkbuf->len < 8) {
+        ogs_error("Error Indication too short [%d]", pkbuf->len);
+        return NULL;
+    }
 
     /*
      * 8.3 Tunnel Endpoint Identifier Data I
@@ -1842,6 +2405,11 @@ ogs_pfcp_far_t *ogs_pfcp_far_find_by_gtpu_error_indication(ogs_pkbuf_t *pkbuf)
         return NULL;
     }
 
+    if (pkbuf->len < 8 + len) {
+        ogs_error("Truncated GTP-U Peer Address [%d:%d]", pkbuf->len, len);
+        return NULL;
+    }
+
     hashkey.teid = teid;
     memcpy(hashkey.addr, p, len);
     hashkey_len = 4 + len;
@@ -1858,8 +2426,7 @@ ogs_pfcp_far_t *ogs_pfcp_far_find_by_pfcp_session_report(
     ogs_pfcp_f_teid_t *remote_f_teid = NULL;
 
     uint32_t teid;
-    uint16_t len;  /* OGS_IPV4_LEN or OGS_IPV6_LEN */
-    uint32_t addr[4];
+    char buf[OGS_ADDRSTRLEN];
 
     ogs_assert(sess);
     ogs_assert(error_indication_report);
@@ -1877,30 +2444,53 @@ ogs_pfcp_far_t *ogs_pfcp_far_find_by_pfcp_session_report(
     remote_f_teid = error_indication_report->remote_f_teid.data;
     ogs_assert(remote_f_teid);
 
-    teid = be32toh(remote_f_teid->teid);
+    /* Flags (1 octet) and TEID (4 octets) must be present */
+    if (error_indication_report->remote_f_teid.len < 5) {
+        ogs_error("Invalid Remote F-TEID length [%d]",
+                error_indication_report->remote_f_teid.len);
+        return NULL;
+    }
+
     if (remote_f_teid->ipv4 && remote_f_teid->ipv6) {
         ogs_error("User plane should not set both IPv4 and IPv6");
         return NULL;
-    } else if (remote_f_teid->ipv4) {
-        len = OGS_IPV4_LEN;
-        memcpy(addr, &remote_f_teid->addr, len);
-    } else if (remote_f_teid->ipv6) {
-        len = OGS_IPV6_LEN;
-        memcpy(addr, remote_f_teid->addr6, len);
-    } else {
+    }
+    if (!remote_f_teid->ipv4 && !remote_f_teid->ipv6) {
         ogs_error("No IPv4 and IPv6");
         return NULL;
     }
+    if (error_indication_report->remote_f_teid.len <
+            5 + (remote_f_teid->ipv4 ? OGS_IPV4_LEN : OGS_IPV6_LEN)) {
+        ogs_error("Remote F-TEID too short for its address [%d]",
+                error_indication_report->remote_f_teid.len);
+        return NULL;
+    }
 
+    /*
+     * TS 29.244 5.10 identifies the affected tunnel by its Remote F-TEID.
+     * GTP-U peers at different addresses may allocate the same TEID.
+     */
+    teid = be32toh(remote_f_teid->teid);
     ogs_list_for_each(&sess->far_list, far) {
-        if (teid == far->outer_header_creation.teid)
+        ogs_pfcp_outer_header_creation_t *outer = &far->outer_header_creation;
+        ogs_ip_t peer_ip;
+
+        if (teid != outer->teid)
+            continue;
+
+        ogs_pfcp_outer_header_creation_to_ip(outer, &peer_ip);
+        if (remote_f_teid->ipv4 && outer->gtpu4 &&
+                remote_f_teid->addr == peer_ip.addr)
+            return far;
+        if (remote_f_teid->ipv6 && outer->gtpu6 &&
+                memcmp(remote_f_teid->addr6, peer_ip.addr6, OGS_IPV6_LEN) == 0)
             return far;
     }
 
-    ogs_error("Cannot find the session context "
-            "[TEID:0x%x,LEN:%d,ADDR:%08x %08x %08x %08x]",
-            teid, len, be32toh(addr[0]), be32toh(addr[1]),
-            be32toh(addr[2]), be32toh(addr[3]));
+    ogs_error("Cannot find FAR for Remote F-TEID [TEID:0x%x,ADDR:%s]",
+            teid, remote_f_teid->ipv4 ?
+                OGS_INET_NTOP(&remote_f_teid->addr, buf) :
+                OGS_INET6_NTOP(remote_f_teid->addr6, buf));
 
     return NULL;
 }
@@ -1941,9 +2531,22 @@ void ogs_pfcp_far_remove(ogs_pfcp_far_t *far)
         ogs_hash_set(self.far_teid_hash,
                 &far->hash.teid.key, far->hash.teid.len, NULL);
 
-    if (far->hash.f_teid.len)
+    /*
+     * Unlike the PDR data-path lookup, this Error Indication mapping ends
+     * with its registered FAR. Unregistered sharers have len == 0, so their
+     * removal cannot erase another FAR's entry. There is no FAR handoff.
+     */
+    if (far->hash.f_teid.len) {
+        ogs_info("Remove Error Indication F-TEID[0x%x] "
+                "[FAR-ID:%u]", far->hash.f_teid.key.teid, far->id);
         ogs_hash_set(self.far_f_teid_hash,
                 &far->hash.f_teid.key, far->hash.f_teid.len, NULL);
+    }
+
+    if (far->gnode) {
+        gtpu_peer_release(far->gnode);
+        far->gnode = NULL;
+    }
 
     if (far->dnn)
         ogs_free(far->dnn);
@@ -2295,7 +2898,7 @@ int ogs_pfcp_ue_pool_generate(void)
             }
 
             inc = 0;
-            while(poolindex < ogs_app()->pool.sess) {
+            while(poolindex < ogs_runtime()->pool.sess) {
                 ogs_pfcp_ue_ip_t *ue_ip = NULL;
 
                 ue_ip = &subnet->pool.array[poolindex];
@@ -2525,7 +3128,7 @@ ogs_pfcp_subnet_t *ogs_pfcp_subnet_add(
     if (dnn)
         ogs_cpystrn(subnet->dnn, dnn, OGS_MAX_DNN_LEN);
 
-    ogs_pool_init(&subnet->pool, ogs_app()->pool.sess);
+    ogs_pool_init(&subnet->pool, ogs_runtime()->pool.sess);
 
     ogs_list_add(&self.subnet_list, subnet);
 

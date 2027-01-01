@@ -56,7 +56,7 @@ static void uni_directional_func(abts_case *tc, void *data)
     mobile_identity_suci.protection_scheme_id = OGS_PROTECTION_SCHEME_NULL;
     mobile_identity_suci.home_network_pki_value = 0;
 
-    test_ue = test_ue_add_by_suci(&mobile_identity_suci, "0000203190");
+    test_ue = test_ue_add_by_suci(&mobile_identity_suci, "1032548622");
     ogs_assert(test_ue);
 
     test_ue->nr_cgi.cell_id = 0x40001;
@@ -228,20 +228,6 @@ static void uni_directional_func(abts_case *tc, void *data)
     rv = testgnb_ngap_send(ngap, sendbuf);
     ABTS_INT_EQUAL(tc, OGS_OK, rv);
 
-    /* Receive GTP-U ICMP Packet */
-    recvbuf = testgnb_gtpu_read(gtpu);
-    ABTS_PTR_NOTNULL(tc, recvbuf);
-    ogs_pkbuf_free(recvbuf);
-
-    /* Send GTP-U ICMP Packet */
-    rv = test_gtpu_send_ping(gtpu, qos_flow, TEST_PING_IPV4);
-    ABTS_INT_EQUAL(tc, OGS_OK, rv);
-
-    /* Receive GTP-U ICMP Packet */
-    recvbuf = testgnb_gtpu_read(gtpu);
-    ABTS_PTR_NOTNULL(tc, recvbuf);
-    ogs_pkbuf_free(recvbuf);
-
     /* Receive PDUSessionResourceModifyRequest +
      * DL NAS transport +
      * PDU session modification command */
@@ -252,6 +238,16 @@ static void uni_directional_func(abts_case *tc, void *data)
             NGAP_ProcedureCode_id_PDUSessionResourceModify,
             test_ue->ngap_procedure_code);
 
+    /*
+     * Issue #5409
+     *
+     * The UPF has the PDR of the new QoS flow now, and buffers its packets
+     * until the gNB accepts the QoS flow. So do not wait for the reply here:
+     * it arrives after the PDUSessionResourceModifyResponse.
+     */
+    rv = test_gtpu_send_ping(gtpu, qos_flow, TEST_PING_IPV4);
+    ABTS_INT_EQUAL(tc, OGS_OK, rv);
+
     /* Send PDU session resource modify response */
     qos_flow = test_qos_flow_find_by_qfi(sess, 2);
     ogs_assert(qos_flow);
@@ -260,6 +256,18 @@ static void uni_directional_func(abts_case *tc, void *data)
     ABTS_PTR_NOTNULL(tc, sendbuf);
     rv = testgnb_ngap_send(ngap, sendbuf);
     ABTS_INT_EQUAL(tc, OGS_OK, rv);
+
+    /* Receive the replies to both GTP-U ICMP Packets */
+    recvbuf = testgnb_gtpu_read(gtpu);
+    ABTS_PTR_NOTNULL(tc, recvbuf);
+    ogs_pkbuf_free(recvbuf);
+
+    recvbuf = testgnb_gtpu_read(gtpu);
+    ABTS_PTR_NOTNULL(tc, recvbuf);
+    /* The buffered packet uses the new QoS flow: qos_flow_identifier == 2 */
+    ABTS_TRUE(tc, memcmp(recvbuf->data,
+        ogs_hex_from_string(_gtp_payload, tmp, sizeof(tmp)), 20) == 0);
+    ogs_pkbuf_free(recvbuf);
 
     /* Send PDU session resource modify complete */
     sess->ul_nas_transport_param.request_type =
@@ -448,7 +456,7 @@ static void bi_directional_func(abts_case *tc, void *data)
     mobile_identity_suci.protection_scheme_id = OGS_PROTECTION_SCHEME_NULL;
     mobile_identity_suci.home_network_pki_value = 0;
 
-    test_ue = test_ue_add_by_suci(&mobile_identity_suci, "0000203190");
+    test_ue = test_ue_add_by_suci(&mobile_identity_suci, "1032548642");
     ogs_assert(test_ue);
 
     test_ue->nr_cgi.cell_id = 0x40001;
@@ -620,20 +628,6 @@ static void bi_directional_func(abts_case *tc, void *data)
     rv = testgnb_ngap_send(ngap, sendbuf);
     ABTS_INT_EQUAL(tc, OGS_OK, rv);
 
-    /* Receive GTP-U ICMP Packet */
-    recvbuf = testgnb_gtpu_read(gtpu);
-    ABTS_PTR_NOTNULL(tc, recvbuf);
-    ogs_pkbuf_free(recvbuf);
-
-    /* Send GTP-U ICMP Packet */
-    rv = test_gtpu_send_ping(gtpu, qos_flow, TEST_PING_IPV4);
-    ABTS_INT_EQUAL(tc, OGS_OK, rv);
-
-    /* Receive GTP-U ICMP Packet */
-    recvbuf = testgnb_gtpu_read(gtpu);
-    ABTS_PTR_NOTNULL(tc, recvbuf);
-    ogs_pkbuf_free(recvbuf);
-
     /* Receive PDUSessionResourceModifyRequest +
      * DL NAS transport +
      * PDU session modification command */
@@ -644,6 +638,16 @@ static void bi_directional_func(abts_case *tc, void *data)
             NGAP_ProcedureCode_id_PDUSessionResourceModify,
             test_ue->ngap_procedure_code);
 
+    /*
+     * Issue #5409
+     *
+     * The UPF has the PDR of the new QoS flow now, and buffers its packets
+     * until the gNB accepts the QoS flow. So do not wait for the reply here:
+     * it arrives after the PDUSessionResourceModifyResponse.
+     */
+    rv = test_gtpu_send_ping(gtpu, qos_flow, TEST_PING_IPV4);
+    ABTS_INT_EQUAL(tc, OGS_OK, rv);
+
     /* Send PDU session resource modify response */
     qos_flow = test_qos_flow_find_by_qfi(sess, 2);
     ogs_assert(qos_flow);
@@ -652,6 +656,15 @@ static void bi_directional_func(abts_case *tc, void *data)
     ABTS_PTR_NOTNULL(tc, sendbuf);
     rv = testgnb_ngap_send(ngap, sendbuf);
     ABTS_INT_EQUAL(tc, OGS_OK, rv);
+
+    /* Receive the replies to both GTP-U ICMP Packets */
+    recvbuf = testgnb_gtpu_read(gtpu);
+    ABTS_PTR_NOTNULL(tc, recvbuf);
+    ogs_pkbuf_free(recvbuf);
+
+    recvbuf = testgnb_gtpu_read(gtpu);
+    ABTS_PTR_NOTNULL(tc, recvbuf);
+    ogs_pkbuf_free(recvbuf);
 
     /* Send PDU session resource modify complete */
     sess->ul_nas_transport_param.request_type =

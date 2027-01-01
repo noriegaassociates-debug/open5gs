@@ -20,7 +20,7 @@
 #ifndef PCF_CONTEXT_H
 #define PCF_CONTEXT_H
 
-#include "ogs-app.h"
+#include "ogs-runtime.h"
 #include "ogs-crypt.h"
 #include "ogs-sbi.h"
 #include "ogs-dbi.h"
@@ -37,13 +37,6 @@ extern int __pcf_log_domain;
 #undef OGS_LOG_DOMAIN
 #define OGS_LOG_DOMAIN __pcf_log_domain
 
-#define OGS_PCF_MAX_NUM_OF_QOS_PROFILE  64
-
-typedef struct pcf_qos_profile_s {
-    char    *reference;
-    uint8_t  qos_index;
-} pcf_qos_profile_t;
-
 typedef struct pcf_context_s {
     ogs_list_t      pcf_ue_am_list;
 #define PCF_UE_SM_IS_LAST_SESSION(__pCF) \
@@ -55,8 +48,8 @@ typedef struct pcf_context_s {
     ogs_hash_t      *ipv4addr_hash;
     ogs_hash_t      *ipv6prefix_hash;
 
-    pcf_qos_profile_t  qos_profile[OGS_PCF_MAX_NUM_OF_QOS_PROFILE];
-    int                num_of_qos_profile;
+    /* AF resPrio(PRIO_1..PRIO_16) to ARP priority level (0 = not mapped) */
+    uint8_t            arp_priority_level[OpenAPI_reserv_priority_PRIO_16 + 1];
 } pcf_context_t;
 
 struct pcf_ue_am_s {
@@ -262,11 +255,9 @@ int pcf_instance_get_load(void);
 #define PCF_SESSION_DATA_FLAG_NO_ERROR_LOG 0x01
 
 /*------------------------------------------------------------------
- * pcf_get_session_data - Retrieve session data from policy config or DB.
+ * pcf_get_session_data - Retrieve session data of a subscriber.
  *
- * This function retrieves session data for the given subscriber by
- * first checking for a policy configuration; if none is found, it
- * falls back to querying the database.
+ * See ogs_dbi_session_data() for where the session is looked up.
  *
  * Parameters:
  *   supi         - Subscriber identifier (read-only).

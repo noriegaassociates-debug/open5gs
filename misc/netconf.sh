@@ -3,8 +3,8 @@
 SYSTEM=`uname`;
 
 if [ "$SYSTEM" = "Linux" ]; then
-    if ! grep "ogstun" /proc/net/dev > /dev/null; then
-        ip tuntap add name ogstun mode tun
+    if ! ip link show dev ogstun > /dev/null 2>&1; then
+        ip tuntap add name ogstun mode tun user "${SUDO_UID:-$(id -u)}"
     fi
     if test "x`sysctl -n net.ipv6.conf.ogstun.disable_ipv6`" = x1; then
         echo "net.ipv6.conf.ogstun.disable_ipv6=0" > /etc/sysctl.d/30-open5gs.conf
@@ -45,6 +45,7 @@ else
     ifconfig lo0 alias 127.0.0.18 netmask 255.255.255.255
     ifconfig lo0 alias 127.0.0.19 netmask 255.255.255.255
     ifconfig lo0 alias 127.0.0.20 netmask 255.255.255.255
+    ifconfig lo0 alias 127.0.0.21 netmask 255.255.255.255
     ifconfig lo0 alias 127.0.0.50 netmask 255.255.255.255
     ifconfig lo0 alias 127.0.0.200 netmask 255.255.255.255
     ifconfig lo0 alias 127.0.0.201 netmask 255.255.255.255
@@ -71,6 +72,7 @@ else
     ifconfig lo0 alias 127.0.1.18 netmask 255.255.255.255
     ifconfig lo0 alias 127.0.1.19 netmask 255.255.255.255
     ifconfig lo0 alias 127.0.1.20 netmask 255.255.255.255
+    ifconfig lo0 alias 127.0.1.21 netmask 255.255.255.255
     ifconfig lo0 alias 127.0.1.50 netmask 255.255.255.255
     ifconfig lo0 alias 127.0.1.200 netmask 255.255.255.255
     ifconfig lo0 alias 127.0.1.201 netmask 255.255.255.255
@@ -123,6 +125,7 @@ else
     ifconfig lo0 alias 127.0.3.18 netmask 255.255.255.255
     ifconfig lo0 alias 127.0.3.19 netmask 255.255.255.255
     ifconfig lo0 alias 127.0.3.20 netmask 255.255.255.255
+    ifconfig lo0 alias 127.0.3.21 netmask 255.255.255.255
     ifconfig lo0 alias 127.0.3.50 netmask 255.255.255.255
     ifconfig lo0 alias 127.0.3.200 netmask 255.255.255.255
     ifconfig lo0 alias 127.0.3.201 netmask 255.255.255.255

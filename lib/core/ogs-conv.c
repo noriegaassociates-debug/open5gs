@@ -35,9 +35,15 @@ int ogs_ascii_to_hex(char *in, int in_len, void *out, int out_len)
     uint8_t *out_p = out;
 
     while(i < in_len && j < out_len) {
-        if (!isspace(in[i])) {
-            hex = isdigit(in[i]) ? in[i] - '0' :
-                islower(in[i]) ? in[i] - 'a' + 10 : in[i] - 'A' + 10;
+        if (!isspace((unsigned char)in[i])) {
+            hex = isdigit((unsigned char)in[i]) ? in[i] - '0' :
+                islower((unsigned char)in[i]) ?
+                    in[i] - 'a' + 10 : in[i] - 'A' + 10;
+            /*
+             * Non-hex input may produce a negative value. Mask it before
+             * shifting; input validation remains the checked API's job.
+             */
+            hex &= 0x0f;
             if ((k & 0x1) == 0) {
                 out_p[j] = (hex << 4);
             } else {
@@ -57,18 +63,34 @@ int ogs_ascii_to_hex_checked(
 {
     int i;
 
-    if (!in || !out)
+    if (!in) {
+        ogs_error("Missing hex input");
         return OGS_ERROR;
+    }
+    if (!out) {
+        ogs_error("Missing hex output buffer");
+        return OGS_ERROR;
+    }
 
-    if (in_len < 0 || out_len < 0 || out_len > INT_MAX / 2 ||
-        in_len != out_len * 2)
+    if (in_len < 0 || out_len < 0 || out_len > INT_MAX / 2) {
+        ogs_error("Invalid hex conversion length [input:%d output:%d]",
+                in_len, out_len);
         return OGS_ERROR;
+    }
+    if (in_len != out_len * 2) {
+        ogs_error("Invalid hex string length [%d], expected [%d]",
+                in_len, out_len * 2);
+        return OGS_ERROR;
+    }
 
     for (i = 0; i < in_len; i++) {
         if (!((in[i] >= '0' && in[i] <= '9') ||
               (in[i] >= 'a' && in[i] <= 'f') ||
-              (in[i] >= 'A' && in[i] <= 'F')))
+              (in[i] >= 'A' && in[i] <= 'F'))) {
+            ogs_error("Invalid hex character [0x%02x] at offset [%d]",
+                    (unsigned char)in[i], i);
             return OGS_ERROR;
+        }
     }
 
     ogs_ascii_to_hex((char *)in, in_len, out, out_len);
@@ -157,24 +179,50 @@ void *ogs_bcd_to_buffer_reverse_order(const char *in, void *out, int *out_len)
     return out;
 }
 
-void *ogs_buffer_to_bcd(uint8_t *in, int in_len, void *out)
+/*
+ * Decode TBCD (two digits per octet, low nibble first; 0xF in the high
+ * nibble of the last octet marks an odd number of digits) into
+ * a NUL-terminated ASCII string.
+ *
+ * Return out, or NULL if a nibble is not a decimal digit, or if all
+ * digits and the NUL do not fit in out_len. Nothing is written on
+ * failure : a truncated or mistyped identity would still look like a
+ * valid one.
+ */
+void *ogs_buffer_to_bcd(const uint8_t *in, int in_len, void *out, int out_len)
 {
-    int i = 0;
+    int i, num_of_digit;
     uint8_t *out_p = out;
 
-    for (i = 0; i < in_len-1; i++) {
-        out_p[i*2] = 0x30 + (in[i] & 0x0F);
-        out_p[i*2+1] = 0x30 + ((in[i] & 0xF0) >> 4);
+    if (in_len < 0 || in_len > INT_MAX / 2)
+        return NULL;
+
+    num_of_digit = in_len * 2;
+    if (in_len > 0 && (in[in_len-1] & 0xF0) == 0xF0)
+        num_of_digit--;
+
+    if (out_len < num_of_digit + 1)
+        return NULL;
+
+    /*
+     * Only 0..9 are digits, the odd-length filler dropped above being the
+     * one exception. 0x30 + nibble turns 0xa..0xf into ':' ';' '<' '='
+     * '>' '?' instead, and these identities end up in SBI resource path
+     * components, hash keys and database queries.
+     */
+    for (i = 0; i < num_of_digit; i++) {
+        uint8_t digit = (i & 1) ?
+            ((in[i/2] & 0xF0) >> 4) : (in[i/2] & 0x0F);
+        if (digit > 9)
+            return NULL;
     }
 
-    if ((in[i] & 0xF0) == 0xF0) {
-        out_p[i*2] = 0x30 + (in[i] & 0x0F);
-        out_p[i*2+1] = 0;
-    } else {
+    for (i = 0; i < in_len; i++) {
         out_p[i*2] = 0x30 + (in[i] & 0x0F);
         out_p[i*2+1] = 0x30 + ((in[i] & 0xF0) >> 4);
-        out_p[i*2+2] = 0;
     }
+    /* The filler, if any, is overwritten by the NUL */
+    out_p[num_of_digit] = 0;
 
     return out;
 }
@@ -217,85 +265,98 @@ char *ogs_uint64_to_0string(uint64_t x)
 
 char *ogs_uint64_to_string(uint64_t x)
 {
-    char *str, *p, *dup;
-
-    str = ogs_uint64_to_0string(x);
-    if (!str) {
-        ogs_error("ogs_uint64_to_0string[%lld] failed", (long long)x);
-        return NULL;
-    }
-
-    p = ogs_left_trimcharacter(str, '0');
-    if (!p) {
-        ogs_error("ogs_left_trimcharacter[%s] failld", str);
-        return NULL;
-    }
-
-    dup = ogs_strdup(p);
-    ogs_free(str);
-
-    return dup;
+    /*
+     * Zero is written as "0", not as an empty string, so that the result
+     * can always be read back with ogs_uint64_from_string().
+     */
+    return ogs_msprintf("%llx", (unsigned long long)x);
 }
 
-ogs_uint24_t ogs_uint24_from_string(char *str, int base)
+/* Return the value of one digit in the given base, or -1 if it is not one */
+static int digit_value(char ch, int base)
 {
-    ogs_uint24_t x;
+    int value;
 
-    ogs_assert(str);
+    /*
+     * Compare characters explicitly instead of using isdigit()/isxdigit(),
+     * which depend on the locale.
+     */
+    if (ch >= '0' && ch <= '9')
+        value = ch - '0';
+    else if (ch >= 'a' && ch <= 'f')
+        value = ch - 'a' + 10;
+    else if (ch >= 'A' && ch <= 'F')
+        value = ch - 'A' + 10;
+    else
+        return -1;
 
-    x.v = ogs_uint64_from_string(str, base);
-    return x;
+    if (value >= base)
+        return -1;
+
+    return value;
 }
 
-uint64_t ogs_uint64_from_string(char *str, int base)
+bool ogs_uint64_from_string(uint64_t *out, const char *in, int base)
 {
-    char *end = NULL;
-    unsigned long long v;
+    const char *p = NULL;
+    uint64_t value = 0;
 
-    ogs_assert(str);
+    ogs_assert(out);
+    /* Only the bases used by Open5GS are supported */
+    ogs_assert(base == 10 || base == 16);
 
-    if (str[0] == '\0') {
-    /* SupportedFeatures/OpenAPI allows empty string; treat as success(0). */
-        errno = 0;
-        return 0;
+    if (!in || !*in) {
+        ogs_error("Missing or empty input string");
+        return false;
     }
 
-    /* reject negative for uint64 */
-    if (str[0] == '-') {
-        errno = EINVAL;
-        ogs_log_message(OGS_LOG_ERROR, ogs_errno,
-                "strtoull() failed (negative) [%s]", str);
-        return 0;
+    /*
+     * strtoull() is not used because it skips leading whitespace and
+     * accepts a sign and a "0x" prefix. Received protocol fields must
+     * consist of digits only.
+     * Input may contain a SUPI. Report the position, never the value.
+     */
+    for (p = in; *p; p++) {
+        int digit = digit_value(*p, base);
+
+        if (digit < 0) {
+            ogs_error("Invalid base-%d digit at offset %zu",
+                    base, (size_t)(p - in));
+            return false;
+        }
+
+        /* Check before multiplying so that 'value' never overflows */
+        if (value > (UINT64_MAX - (uint64_t)digit) / (uint64_t)base) {
+            ogs_error("Base-%d value exceeds 64 bits", base);
+            return false;
+        }
+
+        value = value * (uint64_t)base + (uint64_t)digit;
     }
 
-    errno = 0;
-    v = strtoull(str, &end, base);
+    *out = value;
+    return true;
+}
 
-    /* no digits parsed */
-    if (end == str) {
-        errno = EINVAL;
-        ogs_log_message(OGS_LOG_ERROR, ogs_errno,
-                "strtoull() failed (no digits) [%s]", str);
-        return 0;
+bool ogs_uint24_from_string(ogs_uint24_t *out, const char *in, int base)
+{
+    uint64_t value = 0;
+
+    ogs_assert(out);
+
+    if (ogs_uint64_from_string(&value, in, base) == false) {
+        ogs_error("Invalid base-%d input for 24-bit conversion", base);
+        return false;
     }
 
-    /* trailing garbage */
-    if (*end != '\0') {
-        errno = EINVAL;
-        ogs_log_message(OGS_LOG_ERROR, ogs_errno,
-                "strtoull() failed (trailing) [%s]", str);
-        return 0;
+    /* Do not silently truncate a value such as "1000001" to 1 */
+    if (value > 0xffffff) {
+        ogs_error("Base-%d value exceeds 24 bits", base);
+        return false;
     }
 
-    /* overflow/underflow */
-    if (errno == ERANGE) {
-        ogs_log_message(OGS_LOG_ERROR, ogs_errno,
-                "strtoull() failed (range) [%s]", str);
-        return 0;
-    }
-
-    errno = 0;  /* success */
-    return (uint64_t)v;
+    out->v = (uint32_t)value;
+    return true;
 }
 
 double *ogs_alloc_double(double value)

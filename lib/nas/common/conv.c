@@ -19,39 +19,73 @@
 
 #include "ogs-nas-common.h"
 
-void ogs_nas_imeisv_to_bcd(
+int ogs_nas_imeisv_to_bcd(
     ogs_nas_mobile_identity_imeisv_t *imeisv, uint8_t imeisv_len, char *bcd)
 {
-    int bcd_len;
+    uint8_t digits[OGS_MAX_IMEISV_BCD_LEN];
+    int i;
 
-    bcd[0] = '0' + imeisv->digit1;
-    bcd[1] = '0' + imeisv->digit2;
-    bcd[2] = '0' + imeisv->digit3;
-    bcd[3] = '0' + imeisv->digit4;
-    bcd[4] = '0' + imeisv->digit5;
-    bcd[5] = '0' + imeisv->digit6;
-    bcd[6] = '0' + imeisv->digit7;
-    bcd[7] = '0' + imeisv->digit8;
-    bcd[8] = '0' + imeisv->digit9;
-    bcd[9] = '0' + imeisv->digit10;
-    bcd[10] = '0' + imeisv->digit11;
-    bcd[11] = '0' + imeisv->digit12;
-    bcd[12] = '0' + imeisv->digit13;
-    bcd[13] = '0' + imeisv->digit14;
-    bcd[14] = '0' + imeisv->digit15;
-    bcd[15] = '0' + imeisv->digit16;
-    bcd[16] = '0' + imeisv->digit17;
-
-    bcd_len = imeisv_len * 2 - 1;
-    if (!imeisv->odd_even) { /* if bcd length is even */
-        if (imeisv->digit17 != 0xf) {
-            ogs_warn("Spec warning : bcd[%d] = 0x%x, 0x%x",
-                    bcd_len-1, imeisv->digit17, bcd[bcd_len-1]);
-        }
-        (bcd_len)--;
+    /* IMEISV contains exactly 16 digits: 9 NAS octets with even parity.
+     * Check before writing, so invalid input leaves the stored identity
+     * untouched and cannot reach the unbounded BCD-to-buffer converters. */
+    if (imeisv_len != sizeof(*imeisv)) {
+        ogs_error("Invalid IMEISV length [%d], expected [%zu]",
+                imeisv_len, sizeof(*imeisv));
+        return OGS_ERROR;
+    }
+    if (imeisv->odd_even) {
+        ogs_error("Invalid IMEISV odd/even [%d], expected [0]",
+                imeisv->odd_even);
+        return OGS_ERROR;
     }
 
-    bcd[bcd_len] = 0;
+    /* Preserve the existing tolerance for a nonstandard filler. It is
+     * outside the 16 digits copied below, so it cannot enlarge bcd[]. */
+    if (imeisv->digit17 != 0xf)
+        ogs_error("Invalid IMEISV filler [0x%x], expected [0xf]; ignored",
+                (unsigned int)imeisv->digit17);
+
+    digits[0] = imeisv->digit1;
+    digits[1] = imeisv->digit2;
+    digits[2] = imeisv->digit3;
+    digits[3] = imeisv->digit4;
+    digits[4] = imeisv->digit5;
+    digits[5] = imeisv->digit6;
+    digits[6] = imeisv->digit7;
+    digits[7] = imeisv->digit8;
+    digits[8] = imeisv->digit9;
+    digits[9] = imeisv->digit10;
+    digits[10] = imeisv->digit11;
+    digits[11] = imeisv->digit12;
+    digits[12] = imeisv->digit13;
+    digits[13] = imeisv->digit14;
+    digits[14] = imeisv->digit15;
+    digits[15] = imeisv->digit16;
+
+    /*
+     * All 16 digits are decimal (TS 23.003 6.2.2). '0' + 0xa..0xf would
+     * store ':'..'?' instead of a digit.
+     *
+     * The MME converts bcd[] back to TBCD and sends it to the SMF as the
+     * ME Identity in Create Session Request. ogs_buffer_to_bcd() in the SMF
+     * fails on such a digit and the SMF rejects the whole session. Fail
+     * here instead : the MME and AMF then skip storing this IMEISV and
+     * continue the procedure.
+     *
+     * Check every digit before writing, to leave bcd[] unchanged on error.
+     */
+    for (i = 0; i < OGS_MAX_IMEISV_BCD_LEN; i++) {
+        if (digits[i] > 9) {
+            ogs_error("Invalid IMEISV digit%d [0x%x], expected [0..9]",
+                    i + 1, (unsigned int)digits[i]);
+            return OGS_ERROR;
+        }
+    }
+
+    for (i = 0; i < OGS_MAX_IMEISV_BCD_LEN; i++)
+        bcd[i] = '0' + digits[i];
+    bcd[OGS_MAX_IMEISV_BCD_LEN] = 0;
+    return OGS_OK;
 }
 
 void *ogs_nas_imeisv_bcd_to_buffer(const char *in, uint8_t *out, int *out_len)

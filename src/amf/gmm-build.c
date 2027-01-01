@@ -55,11 +55,6 @@ ogs_pkbuf_t *gmm_build_registration_accept(amf_ue_t *amf_ue)
     ogs_assert(amf_ue);
 
     memset(&message, 0, sizeof(message));
-    message.h.security_header_type =
-        OGS_NAS_SECURITY_HEADER_INTEGRITY_PROTECTED_AND_CIPHERED;
-    message.h.extended_protocol_discriminator =
-        OGS_NAS_EXTENDED_PROTOCOL_DISCRIMINATOR_5GMM;
-
     message.gmm.h.extended_protocol_discriminator =
         OGS_NAS_EXTENDED_PROTOCOL_DISCRIMINATOR_5GMM;
     message.gmm.h.message_type = OGS_NAS_5GS_REGISTRATION_ACCEPT;
@@ -172,7 +167,7 @@ ogs_pkbuf_t *gmm_build_registration_accept(amf_ue_t *amf_ue)
                 amf_ue->supi, pdu_session_reactivation_result->psi);
     }
 
-    pkbuf = nas_5gs_security_encode(amf_ue, &message);
+    pkbuf = ogs_nas_5gs_plain_encode(&message);
 
     return pkbuf;
 }
@@ -260,8 +255,6 @@ ogs_pkbuf_t *gmm_build_service_reject(
     ogs_nas_5gs_service_reject_t *service_reject = &message.gmm.service_reject;
     ogs_nas_pdu_session_status_t *pdu_session_status = NULL;
 
-    ogs_assert(amf_ue);
-
     pdu_session_status = &service_reject->pdu_session_status;
 
     memset(&message, 0, sizeof(message));
@@ -271,7 +264,7 @@ ogs_pkbuf_t *gmm_build_service_reject(
 
     service_reject->gmm_cause = gmm_cause;
 
-    if (amf_ue->nas.present.pdu_session_status) {
+    if (amf_ue && amf_ue->nas.present.pdu_session_status) {
         service_reject->presencemask |=
             OGS_NAS_5GS_SERVICE_REJECT_PDU_SESSION_STATUS_PRESENT;
         pdu_session_status->length = 2;
@@ -314,11 +307,6 @@ ogs_pkbuf_t *gmm_build_de_registration_request(
     ogs_assert(amf_ue);
 
     memset(&message, 0, sizeof(message));
-    message.h.security_header_type =
-        OGS_NAS_SECURITY_HEADER_INTEGRITY_PROTECTED_AND_CIPHERED;
-    message.h.extended_protocol_discriminator =
-        OGS_NAS_EXTENDED_PROTOCOL_DISCRIMINATOR_5GMM;
-
     message.gmm.h.extended_protocol_discriminator =
         OGS_NAS_EXTENDED_PROTOCOL_DISCRIMINATOR_5GMM;
     message.gmm.h.message_type = OGS_NAS_5GS_DEREGISTRATION_REQUEST_TO_UE;
@@ -333,7 +321,7 @@ ogs_pkbuf_t *gmm_build_de_registration_request(
         dereg_req->gmm_cause = gmm_cause;
     }
 
-    return nas_5gs_security_encode(amf_ue, &message);
+    return ogs_nas_5gs_plain_encode(&message);
 }
 
 ogs_pkbuf_t *gmm_build_identity_request(amf_ue_t *amf_ue)
@@ -421,11 +409,6 @@ ogs_pkbuf_t *gmm_build_security_mode_command(amf_ue_t *amf_ue)
     ogs_assert(amf_ue);
 
     memset(&message, 0, sizeof(message));
-    message.h.security_header_type =
-        OGS_NAS_SECURITY_HEADER_INTEGRITY_PROTECTED_AND_NEW_SECURITY_CONTEXT;
-    message.h.extended_protocol_discriminator =
-        OGS_NAS_EXTENDED_PROTOCOL_DISCRIMINATOR_5GMM;
-
     message.gmm.h.extended_protocol_discriminator =
         OGS_NAS_EXTENDED_PROTOCOL_DISCRIMINATOR_5GMM;
     message.gmm.h.message_type = OGS_NAS_5GS_SECURITY_MODE_COMMAND;
@@ -484,7 +467,7 @@ ogs_pkbuf_t *gmm_build_security_mode_command(amf_ue_t *amf_ue)
     ogs_kdf_nas_5gs(OGS_KDF_NAS_ENC_ALG, amf_ue->selected_enc_algorithm,
             amf_ue->kamf, amf_ue->knas_enc);
 
-    return nas_5gs_security_encode(amf_ue, &message);
+    return ogs_nas_5gs_plain_encode(&message);
 }
 
 ogs_pkbuf_t *gmm_build_configuration_update_command(
@@ -514,11 +497,6 @@ ogs_pkbuf_t *gmm_build_configuration_update_command(
     ogs_assert(param);
 
     memset(&message, 0, sizeof(message));
-    message.h.security_header_type =
-        OGS_NAS_SECURITY_HEADER_INTEGRITY_PROTECTED_AND_CIPHERED;
-    message.h.extended_protocol_discriminator =
-        OGS_NAS_EXTENDED_PROTOCOL_DISCRIMINATOR_5GMM;
-
     message.gmm.h.extended_protocol_discriminator =
         OGS_NAS_EXTENDED_PROTOCOL_DISCRIMINATOR_5GMM;
     message.gmm.h.message_type = OGS_NAS_5GS_CONFIGURATION_UPDATE_COMMAND;
@@ -615,14 +593,13 @@ ogs_pkbuf_t *gmm_build_configuration_update_command(
         mobile_identity->buffer = &mobile_identity_guti;
     }
 
-    return nas_5gs_security_encode(amf_ue, &message);
+    return ogs_nas_5gs_plain_encode(&message);
 }
 
-ogs_pkbuf_t *gmm_build_dl_nas_transport(amf_sess_t *sess,
+ogs_pkbuf_t *gmm_build_dl_nas_transport(amf_ue_t *amf_ue, uint8_t psi,
         uint8_t payload_container_type, ogs_pkbuf_t *payload_container,
         ogs_nas_5gmm_cause_t cause, uint8_t backoff_time)
 {
-    amf_ue_t *amf_ue = NULL;
     ogs_pkbuf_t *gmmbuf = NULL;
 
     ogs_nas_5gs_message_t message;
@@ -633,8 +610,6 @@ ogs_pkbuf_t *gmm_build_dl_nas_transport(amf_sess_t *sess,
     ogs_nas_5gmm_cause_t *gmm_cause = NULL;
     ogs_nas_gprs_timer_3_t *back_off_timer_value = NULL;
 
-    ogs_assert(sess);
-    amf_ue = amf_ue_find_by_id(sess->amf_ue_id);
     ogs_assert(amf_ue);
     ogs_assert(payload_container_type);
     ogs_assert(payload_container);
@@ -656,13 +631,21 @@ ogs_pkbuf_t *gmm_build_dl_nas_transport(amf_sess_t *sess,
         OGS_NAS_EXTENDED_PROTOCOL_DISCRIMINATOR_5GMM;
     message.gmm.h.message_type = OGS_NAS_5GS_DL_NAS_TRANSPORT;
 
+    /* Narrowing first would truncate the length used by the IE encoder. */
+    if (payload_container->len > UINT16_MAX) {
+        ogs_error("NAS payload container exceeds 16-bit length [%u]",
+                payload_container->len);
+        ogs_pkbuf_free(payload_container);
+        return NULL;
+    }
+
     dl_nas_transport->payload_container_type.value = payload_container_type;
     dl_nas_transport->payload_container.length = payload_container->len;
     dl_nas_transport->payload_container.buffer = payload_container->data;
 
     dl_nas_transport->presencemask |=
         OGS_NAS_5GS_DL_NAS_TRANSPORT_PDU_SESSION_ID_PRESENT;
-    *pdu_session_id = sess->psi;
+    *pdu_session_id = psi;
 
     if (cause) {
         dl_nas_transport->presencemask |=

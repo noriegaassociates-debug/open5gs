@@ -85,7 +85,7 @@ int ausf_context_parse_config(void)
     ogs_yaml_iter_t root_iter;
     int idx = 0;
 
-    document = ogs_app()->document;
+    document = ogs_config()->document;
     ogs_assert(document);
 
     rv = ausf_context_prepare();
@@ -94,14 +94,20 @@ int ausf_context_parse_config(void)
     ogs_yaml_iter_init(&root_iter, document);
     while (ogs_yaml_iter_next(&root_iter)) {
         const char *root_key = ogs_yaml_iter_key(&root_iter);
-        ogs_assert(root_key);
+        if (!root_key) {
+            ogs_error("Invalid top-level configuration key");
+            return OGS_ERROR;
+        }
         if ((!strcmp(root_key, "ausf")) &&
-            (idx++ == ogs_app()->config_section_id)) {
+            (idx++ == ogs_config()->section_id)) {
             ogs_yaml_iter_t ausf_iter;
             ogs_yaml_iter_recurse(&root_iter, &ausf_iter);
             while (ogs_yaml_iter_next(&ausf_iter)) {
                 const char *ausf_key = ogs_yaml_iter_key(&ausf_iter);
-                ogs_assert(ausf_key);
+                if (!ausf_key) {
+                    ogs_error("Invalid key in ausf");
+                    return OGS_ERROR;
+                }
                 if (!strcmp(ausf_key, "default")) {
                     /* handle config in sbi library */
                 } else if (!strcmp(ausf_key, "sbi")) {
@@ -226,8 +232,16 @@ ausf_ue_t *ausf_ue_find_by_suci_or_supi(char *suci_or_supi)
 
 ausf_ue_t *ausf_ue_find_by_ctx_id(char *ctx_id)
 {
+    uint32_t index;
+
     ogs_assert(ctx_id);
-    return ogs_pool_find(&ausf_ue_pool, atoll(ctx_id));
+
+    if (ogs_sbi_resource_index_from_string(&index, ctx_id) == false) {
+        ogs_error("Invalid AUSF Context ID [%s]", ctx_id);
+        return NULL;
+    }
+
+    return ogs_pool_find(&ausf_ue_pool, index);
 }
 
 ausf_ue_t *ausf_ue_find_by_id(ogs_pool_id_t id)

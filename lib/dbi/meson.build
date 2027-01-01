@@ -19,11 +19,25 @@ libdbi_sources = files('''
     ogs-dbi.h
 
     ogs-mongoc.h
+    yaml-document-private.h
+    mongodb-document-private.h
+    policy.h
+    policy-file.h
+    subscriber-file.h
+    eir.h
+    equipment-file.h
 
     ogs-mongoc.c
+    yaml-document.c
+    mongodb-document.c
+    policy.c
+    policy-file.c
+    subscriber-file.c
     subscription.c
     session.c
     ims.c
+    eir.c
+    equipment-file.c
 '''.split())
 
 libmongoc_dep = dependency('libmongoc-1.0', required : false)
@@ -52,11 +66,11 @@ libdbi = library('ogsdbi',
     version : libogslib_version,
     c_args : libdbi_c_args,
     include_directories : [libdbi_inc, libinc],
-    dependencies : [libproto_dep, libmongoc_dep],
+    dependencies : [libconfig_dep, libmongoc_dep],
     install : true)
 
 libdbi_dep = declare_dependency(
     link_with : libdbi,
     include_directories : [libdbi_inc, libinc],
     compile_args : libdbi_public_c_args,
-    dependencies : [libproto_dep, libmongoc_dep])
+    dependencies : [libconfig_dep, libmongoc_dep])

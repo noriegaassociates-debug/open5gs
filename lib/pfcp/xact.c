@@ -18,7 +18,7 @@
  */
 
 #include "ogs-pfcp.h"
-#include "ogs-app.h"
+#include "ogs-runtime.h"
 
 #define PFCP_MIN_XACT_ID             1
 #define PFCP_MAX_XACT_ID             0x800000
@@ -36,9 +36,11 @@ static uint32_t g_xact_id = 0;
 static OGS_POOL(pool, ogs_pfcp_xact_t);
 
 static ogs_pfcp_xact_t *ogs_pfcp_xact_remote_create(
-        ogs_pfcp_node_t *node, uint32_t sqn);
+        ogs_pfcp_node_t *node, uint32_t sqn, ogs_sockaddr_t *from);
 static ogs_pfcp_xact_stage_t ogs_pfcp_xact_get_stage(
         uint8_t type, uint32_t xid);
+static bool ogs_pfcp_xact_response_matches_request(
+        uint8_t request_type, uint8_t response_type);
 static int ogs_pfcp_xact_update_rx(ogs_pfcp_xact_t *xact, uint8_t type);
 
 static void response_timeout(void *data);
@@ -49,7 +51,7 @@ int ogs_pfcp_xact_init(void)
 {
     ogs_assert(ogs_pfcp_xact_initialized == 0);
 
-    ogs_pool_init(&pool, ogs_app()->pool.xact);
+    ogs_pool_init(&pool, ogs_runtime()->pool.xact);
 
     g_xact_id = 0;
 
@@ -71,13 +73,14 @@ ogs_pfcp_xact_t *ogs_pfcp_xact_local_create(ogs_pfcp_node_t *node,
         void (*cb)(ogs_pfcp_xact_t *xact, void *data), void *data)
 {
     ogs_pfcp_xact_t *xact = NULL;
+    ogs_sockaddr_t *addr = NULL;
 
     ogs_assert(node);
 
     ogs_pool_id_calloc(&pool, &xact);
     if (!xact) {
         ogs_error("Maximum number of xact[%lld] reached",
-                    (long long)ogs_app()->pool.xact);
+                    (long long)ogs_runtime()->pool.xact);
         return NULL;
     }
     xact->index = ogs_pool_index(&pool, xact);
@@ -88,12 +91,32 @@ ogs_pfcp_xact_t *ogs_pfcp_xact_local_create(ogs_pfcp_node_t *node,
     xact->cb = cb;
     xact->data = data;
 
+    /* A node always has at least one address. If it has more, take turns. */
+    addr = ogs_pfcp_node_next_addr(node);
+    ogs_assert(addr);
+    memcpy(&xact->peer_addr, addr, sizeof(xact->peer_addr));
+
+    /*
+     * Do not use the port in the list. It can be the source port of a Request
+     * from the peer, where the peer does not receive our Request.
+     */
+    if (node->config_addr)
+        /* The peer is in the configuration file. Use the port there. */
+        xact->peer_addr.ogs_sin_port = node->config_addr->ogs_sin_port;
+    else
+        /* We know the peer only from its packet. Use 8805 (TS 29.244 4.2.2). */
+        xact->peer_addr.ogs_sin_port = htobe16(OGS_PFCP_UDP_PORT);
+
+    /* Link before allocating timers so failure cleanup can unlink safely. */
+    ogs_list_add(xact->org == OGS_PFCP_LOCAL_ORIGINATOR ?
+            &xact->node->local_list : &xact->node->remote_list, xact);
+
     xact->tm_response = ogs_timer_add(
-            ogs_app()->timer_mgr, response_timeout,
+            ogs_runtime()->timer_mgr, response_timeout,
             OGS_UINT_TO_POINTER(xact->id));
     if (!xact->tm_response) {
         ogs_error("Maximum number of xact->tm_response[%lld] reached",
-                    (long long)ogs_app()->pool.timer);
+                    (long long)ogs_runtime()->pool.timer);
         ogs_pfcp_xact_delete(xact);
         return NULL;
     }
@@ -101,11 +124,11 @@ ogs_pfcp_xact_t *ogs_pfcp_xact_local_create(ogs_pfcp_node_t *node,
         ogs_local_conf()->time.message.pfcp.n1_response_rcount;
 
     xact->tm_holding = ogs_timer_add(
-            ogs_app()->timer_mgr, holding_timeout,
+            ogs_runtime()->timer_mgr, holding_timeout,
             OGS_UINT_TO_POINTER(xact->id));
     if (!xact->tm_holding) {
         ogs_error("Maximum number of xact->tm_holding[%lld] reached",
-                    (long long)ogs_app()->pool.timer);
+                    (long long)ogs_runtime()->pool.timer);
         ogs_pfcp_xact_delete(xact);
         return NULL;
     }
@@ -113,17 +136,14 @@ ogs_pfcp_xact_t *ogs_pfcp_xact_local_create(ogs_pfcp_node_t *node,
         ogs_local_conf()->time.message.pfcp.n1_holding_rcount;
 
     xact->tm_delayed_commit = ogs_timer_add(
-            ogs_app()->timer_mgr, delayed_commit_timeout,
+            ogs_runtime()->timer_mgr, delayed_commit_timeout,
             OGS_UINT_TO_POINTER(xact->id));
     if (!xact->tm_delayed_commit) {
         ogs_error("Maximum number of xact->tm_delayed_commit[%lld] reached",
-                    (long long)ogs_app()->pool.timer);
+                    (long long)ogs_runtime()->pool.timer);
         ogs_pfcp_xact_delete(xact);
         return NULL;
     }
-
-    ogs_list_add(xact->org == OGS_PFCP_LOCAL_ORIGINATOR ?
-            &xact->node->local_list : &xact->node->remote_list, xact);
 
     ogs_list_init(&xact->pdr_to_create_list);
 
@@ -136,7 +156,7 @@ ogs_pfcp_xact_t *ogs_pfcp_xact_local_create(ogs_pfcp_node_t *node,
 }
 
 static ogs_pfcp_xact_t *ogs_pfcp_xact_remote_create(
-        ogs_pfcp_node_t *node, uint32_t sqn)
+        ogs_pfcp_node_t *node, uint32_t sqn, ogs_sockaddr_t *from)
 {
     ogs_pfcp_xact_t *xact = NULL;
 
@@ -145,7 +165,7 @@ static ogs_pfcp_xact_t *ogs_pfcp_xact_remote_create(
     ogs_pool_id_calloc(&pool, &xact);
     if (!xact) {
         ogs_error("Maximum number of xact[%lld] reached",
-                    (long long)ogs_app()->pool.xact);
+                    (long long)ogs_runtime()->pool.xact);
         return NULL;
     }
     xact->index = ogs_pool_index(&pool, xact);
@@ -154,12 +174,19 @@ static ogs_pfcp_xact_t *ogs_pfcp_xact_remote_create(
     xact->xid = OGS_PFCP_SQN_TO_XID(sqn);
     xact->node = node;
 
+    /* The peer sent the Request from this address. Send the Response to it. */
+    memcpy(&xact->peer_addr, from, sizeof(xact->peer_addr));
+
+    /* Link before allocating timers so failure cleanup can unlink safely. */
+    ogs_list_add(xact->org == OGS_PFCP_LOCAL_ORIGINATOR ?
+            &xact->node->local_list : &xact->node->remote_list, xact);
+
     xact->tm_response = ogs_timer_add(
-            ogs_app()->timer_mgr, response_timeout,
+            ogs_runtime()->timer_mgr, response_timeout,
             OGS_UINT_TO_POINTER(xact->id));
     if (!xact->tm_response) {
         ogs_error("Maximum number of xact->tm_response[%lld] reached",
-                    (long long)ogs_app()->pool.timer);
+                    (long long)ogs_runtime()->pool.timer);
         ogs_pfcp_xact_delete(xact);
         return NULL;
     }
@@ -167,11 +194,11 @@ static ogs_pfcp_xact_t *ogs_pfcp_xact_remote_create(
         ogs_local_conf()->time.message.pfcp.n1_response_rcount;
 
     xact->tm_holding = ogs_timer_add(
-            ogs_app()->timer_mgr, holding_timeout,
+            ogs_runtime()->timer_mgr, holding_timeout,
             OGS_UINT_TO_POINTER(xact->id));
     if (!xact->tm_holding) {
         ogs_error("Maximum number of xact->tm_holding[%lld] reached",
-                    (long long)ogs_app()->pool.timer);
+                    (long long)ogs_runtime()->pool.timer);
         ogs_pfcp_xact_delete(xact);
         return NULL;
     }
@@ -179,17 +206,14 @@ static ogs_pfcp_xact_t *ogs_pfcp_xact_remote_create(
         ogs_local_conf()->time.message.pfcp.n1_holding_rcount;
 
     xact->tm_delayed_commit = ogs_timer_add(
-            ogs_app()->timer_mgr, delayed_commit_timeout,
+            ogs_runtime()->timer_mgr, delayed_commit_timeout,
             OGS_UINT_TO_POINTER(xact->id));
     if (!xact->tm_delayed_commit) {
         ogs_error("Maximum number of xact->tm_delayed_commit[%lld] reached",
-                    (long long)ogs_app()->pool.timer);
+                    (long long)ogs_runtime()->pool.timer);
         ogs_pfcp_xact_delete(xact);
         return NULL;
     }
-
-    ogs_list_add(xact->org == OGS_PFCP_LOCAL_ORIGINATOR ?
-            &xact->node->local_list : &xact->node->remote_list, xact);
 
     ogs_debug("[%d] %s Create  peer %s",
             xact->xid,
@@ -362,7 +386,8 @@ static int ogs_pfcp_xact_update_rx(ogs_pfcp_xact_t *xact, uint8_t type)
                             xact->step, type,
                             ogs_sockaddr_to_string_static(
                                 xact->node->addr_list));
-                    ogs_expect(OGS_OK == ogs_pfcp_sendto(xact->node, pkbuf));
+                    ogs_expect(OGS_OK ==
+                            ogs_pfcp_sendto(pkbuf, &xact->peer_addr));
                 } else {
                     ogs_warn("[%d] %s Request Duplicated. Discard!"
                             " for step %d type %d peer %s",
@@ -426,7 +451,8 @@ static int ogs_pfcp_xact_update_rx(ogs_pfcp_xact_t *xact, uint8_t type)
                             xact->step, type,
                             ogs_sockaddr_to_string_static(
                                 xact->node->addr_list));
-                    ogs_expect(OGS_OK == ogs_pfcp_sendto(xact->node, pkbuf));
+                    ogs_expect(OGS_OK ==
+                            ogs_pfcp_sendto(pkbuf, &xact->peer_addr));
                 } else {
                     ogs_warn("[%d] %s Request Duplicated. Discard!"
                             " for step %d type %d peer %s",
@@ -588,7 +614,7 @@ int ogs_pfcp_xact_commit(ogs_pfcp_xact_t *xact)
     pkbuf = xact->seq[xact->step-1].pkbuf;
     ogs_assert(pkbuf);
 
-    ogs_expect(OGS_OK == ogs_pfcp_sendto(xact->node, pkbuf));
+    ogs_expect(OGS_OK == ogs_pfcp_sendto(pkbuf, &xact->peer_addr));
 
     return OGS_OK;
 }
@@ -635,7 +661,7 @@ static void response_timeout(void *data)
         pkbuf = xact->seq[xact->step-1].pkbuf;
         ogs_assert(pkbuf);
 
-        ogs_expect(OGS_OK == ogs_pfcp_sendto(xact->node, pkbuf));
+        ogs_expect(OGS_OK == ogs_pfcp_sendto(pkbuf, &xact->peer_addr));
     } else {
         ogs_warn("[%d] %s No Reponse. Give up! "
                 "for step %d type %d peer %s",
@@ -715,19 +741,53 @@ static void delayed_commit_timeout(void *data)
     ogs_pfcp_xact_commit(xact);
 }
 
+/*
+ * Find a Request that the peer sent to us.
+ *
+ * TS 29.244 6.4: Each address and port of the peer has its own Sequence
+ * Numbers. The same number from another port is another Request.
+ */
+static ogs_pfcp_xact_t *find_request_from_peer(
+        ogs_pfcp_node_t *node, uint32_t xid, ogs_sockaddr_t *from)
+{
+    ogs_pfcp_xact_t *xact = NULL;
+
+    ogs_list_for_each(&node->remote_list, xact) {
+        if (xact->xid == xid && ogs_sockaddr_is_equal(&xact->peer_addr, from))
+            return xact;
+    }
+
+    return NULL;
+}
+
+/* Find a Request that we sent to the peer. */
+static ogs_pfcp_xact_t *find_request_to_peer(
+        ogs_pfcp_node_t *node, uint32_t xid)
+{
+    ogs_pfcp_xact_t *xact = NULL;
+
+    ogs_list_for_each(&node->local_list, xact) {
+        if (xact->xid == xid)
+            return xact;
+    }
+
+    return NULL;
+}
+
 int ogs_pfcp_xact_receive(
-        ogs_pfcp_node_t *node, ogs_pfcp_header_t *h, ogs_pfcp_xact_t **xact)
+        ogs_pfcp_node_t *node, ogs_pfcp_header_t *h,
+        ogs_sockaddr_t *from, ogs_pfcp_xact_t **xact)
 {
     int rv;
 
     uint8_t type;
     uint32_t sqn, xid;
     ogs_pfcp_xact_stage_t stage;
-    ogs_list_t *list = NULL;
     ogs_pfcp_xact_t *new = NULL;
 
     ogs_assert(node);
     ogs_assert(h);
+    ogs_assert(from);
 
     type = h->type;
     sqn = h->sqn;
@@ -736,13 +796,11 @@ int ogs_pfcp_xact_receive(
 
     switch (stage) {
     case PFCP_XACT_INITIAL_STAGE:
-        list = &node->remote_list;
+        new = find_request_from_peer(node, xid, from);
         break;
     case PFCP_XACT_INTERMEDIATE_STAGE:
-        list = &node->local_list;
-        break;
     case PFCP_XACT_FINAL_STAGE:
-        list = &node->local_list;
+        new = find_request_to_peer(node, xid);
         break;
     default:
         ogs_error("[%d] Unexpected type %u from PFCP peer %s",
@@ -750,23 +808,63 @@ int ogs_pfcp_xact_receive(
         return OGS_ERROR;
     }
 
-    ogs_assert(list);
-    ogs_list_for_each(list, new) {
-        if (new->xid == xid) {
-            ogs_debug("[%d] %s Find    peer %s",
-                new->xid,
-                new->org == OGS_PFCP_LOCAL_ORIGINATOR ? "LOCAL " : "REMOTE",
-                ogs_sockaddr_to_string_static(node->addr_list));
-            break;
+    if (new)
+        ogs_debug("[%d] %s Find    peer %s",
+            new->xid,
+            new->org == OGS_PFCP_LOCAL_ORIGINATOR ? "LOCAL " : "REMOTE",
+            ogs_sockaddr_to_string_static(node->addr_list));
+
+    /*
+     * 3GPP TS 29.244 7.6.5: an unexpected response shall be discarded.
+     * A response of another message type, or with the SEID of another
+     * session, does not answer the outstanding request.
+     *
+     * The transaction was found by its sequence number only, so both
+     * checks below are needed before the response is accepted. On
+     * discard the transaction is kept: T3-RESPONSE keeps running, so the
+     * request is still retransmitted and the matching response can still
+     * complete it.
+     *
+     * PFCP has no Command procedure like GTPv2-C, so the outstanding
+     * request of a local transaction is always the one sent in step 0.
+     */
+    if (new && stage == PFCP_XACT_FINAL_STAGE) {
+        if (ogs_pfcp_xact_response_matches_request(
+                    new->seq[0].type, type) == false) {
+            ogs_error("[%d] Discard response type %u "
+                    "for request type %u from PFCP peer %s",
+                    xid, type, new->seq[0].type,
+                    ogs_sockaddr_to_string_static(node->addr_list));
+            return OGS_RETRY;
+        }
+
+        /*
+         * A response for a session carries the SEID that we allocated
+         * for that session. A zero SEID is still allowed, as before: the
+         * peer sends SEID 0 when it cannot find the session, for example
+         * in a rejection with cause "Session context not found".
+         */
+        if (new->local_seid && h->seid_presence && h->seid &&
+            h->seid != new->local_seid) {
+            ogs_error("[%d] Discard response type %u with SEID 0x%lx "
+                    "for request SEID 0x%lx from PFCP peer %s",
+                    xid, type, (long)h->seid, (long)new->local_seid,
+                    ogs_sockaddr_to_string_static(node->addr_list));
+            return OGS_RETRY;
         }
     }
 
     if (!new) {
         ogs_debug("[%d] Cannot find new type %u from PFCP peer %s",
                 xid, type, ogs_sockaddr_to_string_static(node->addr_list));
-        new = ogs_pfcp_xact_remote_create(node, sqn);
+        new = ogs_pfcp_xact_remote_create(node, sqn, from);
+        if (!new) {
+            ogs_error("[%d] No PFCP transaction resource for type %u "
+                    "from peer %s", xid, type,
+                    ogs_sockaddr_to_string_static(node->addr_list));
+            return OGS_ERROR;
+        }
     }
-    ogs_assert(new);
 
     ogs_debug("[%d] %s Receive peer %s",
             new->xid,
@@ -784,6 +882,77 @@ int ogs_pfcp_xact_receive(
 
     *xact = new;
     return rv;
+}
+
+/*
+ * Check whether a PFCP message in the final stage answers the request
+ * that is outstanding in the transaction (xact->seq[0].type).
+ *
+ * The table below lists every message type that ogs_pfcp_xact_get_stage()
+ * classifies as a request, together with the only message that answers
+ * it, as defined in TS 29.244 Table 7.3-1. Each pair is written out on
+ * purpose instead of being derived from the numeric message type, so
+ * that a reader can check it against the specification line by line.
+ *
+ * Version Not Supported Response may answer any request, so it is
+ * accepted for every request, as it was before this helper was added.
+ *
+ * PFD Management, Node Report, Session Set Deletion and Session Set
+ * Modification are not listed: ogs_pfcp_xact_get_stage() does not
+ * classify them, so a response to them is rejected before this check.
+ *
+ * Returns true if response_type answers request_type, false otherwise.
+ * This function only compares message types and does not change state.
+ */
+static bool ogs_pfcp_xact_response_matches_request(
+        uint8_t request_type, uint8_t response_type)
+{
+    uint8_t expected_type = 0;
+
+    if (response_type == OGS_PFCP_VERSION_NOT_SUPPORTED_RESPONSE_TYPE)
+        return true;
+
+    switch (request_type) {
+    case OGS_PFCP_HEARTBEAT_REQUEST_TYPE:
+        expected_type = OGS_PFCP_HEARTBEAT_RESPONSE_TYPE;
+        break;
+    case OGS_PFCP_ASSOCIATION_SETUP_REQUEST_TYPE:
+        expected_type = OGS_PFCP_ASSOCIATION_SETUP_RESPONSE_TYPE;
+        break;
+    case OGS_PFCP_ASSOCIATION_UPDATE_REQUEST_TYPE:
+        expected_type = OGS_PFCP_ASSOCIATION_UPDATE_RESPONSE_TYPE;
+        break;
+    case OGS_PFCP_ASSOCIATION_RELEASE_REQUEST_TYPE:
+        expected_type = OGS_PFCP_ASSOCIATION_RELEASE_RESPONSE_TYPE;
+        break;
+    case OGS_PFCP_SESSION_ESTABLISHMENT_REQUEST_TYPE:
+        expected_type = OGS_PFCP_SESSION_ESTABLISHMENT_RESPONSE_TYPE;
+        break;
+    case OGS_PFCP_SESSION_MODIFICATION_REQUEST_TYPE:
+        expected_type = OGS_PFCP_SESSION_MODIFICATION_RESPONSE_TYPE;
+        break;
+    case OGS_PFCP_SESSION_DELETION_REQUEST_TYPE:
+        expected_type = OGS_PFCP_SESSION_DELETION_RESPONSE_TYPE;
+        break;
+    case OGS_PFCP_SESSION_REPORT_REQUEST_TYPE:
+        expected_type = OGS_PFCP_SESSION_REPORT_RESPONSE_TYPE;
+        break;
+
+    default:
+        /*
+         * A request type missing from the table above. If a new request
+         * is added to ogs_pfcp_xact_get_stage() without its response
+         * being added here, every response to it is discarded. Log it so
+         * that the missing entry can be found from the log alone.
+         */
+        ogs_error("No response defined for request type %u "
+                "(response type %u): add it to "
+                "ogs_pfcp_xact_response_matches_request()",
+                request_type, response_type);
+        return false;
+    }
+
+    return response_type == expected_type;
 }
 
 static ogs_pfcp_xact_stage_t ogs_pfcp_xact_get_stage(uint8_t type, uint32_t xid)

@@ -37,6 +37,8 @@ void testgmm_recv(test_ue_t *test_ue, ogs_pkbuf_t *pkbuf)
                 &message.gmm.registration_request);
         break;
     case OGS_NAS_5GS_REGISTRATION_REJECT:
+        test_ue->registration_reject_cause =
+            message.gmm.registration_reject.gmm_cause;
         break;
     case OGS_NAS_5GS_SERVICE_ACCEPT:
         testgmm_handle_service_accept(test_ue, &message.gmm.service_accept);
@@ -52,6 +54,7 @@ void testgmm_recv(test_ue_t *test_ue, ogs_pkbuf_t *pkbuf)
                 &message.gmm.authentication_request);
         break;
     case OGS_NAS_5GS_AUTHENTICATION_REJECT:
+    case OGS_NAS_5GS_DEREGISTRATION_ACCEPT_FROM_UE:
         break;
     case OGS_NAS_5GS_SECURITY_MODE_COMMAND:
         break;
@@ -89,6 +92,7 @@ void testgsm_recv(test_sess_t *sess, ogs_pkbuf_t *pkbuf)
     sess->pti = message.gsm.h.procedure_transaction_identity;
 
     test_ue->gsm_message_type = message.gsm.h.message_type;
+    test_ue->gsm_psi = message.gsm.h.pdu_session_identity;
     switch (message.gsm.h.message_type) {
     case OGS_NAS_5GS_PDU_SESSION_ESTABLISHMENT_ACCEPT:
         testgsm_handle_pdu_session_establishment_accept(sess,
@@ -102,7 +106,16 @@ void testgsm_recv(test_sess_t *sess, ogs_pkbuf_t *pkbuf)
         break;
     case OGS_NAS_5GS_PDU_SESSION_RELEASE_COMMAND:
         break;
+    case OGS_NAS_5GS_PDU_SESSION_MODIFICATION_REJECT:
+        test_ue->gsm_reject_cause =
+            message.gsm.pdu_session_modification_reject.gsm_cause;
+        break;
     case OGS_NAS_5GS_PDU_SESSION_RELEASE_REJECT:
+        test_ue->gsm_reject_cause =
+            message.gsm.pdu_session_release_reject.gsm_cause;
+        break;
+    case OGS_NAS_5GS_5GSM_STATUS:
+        test_ue->gsm_status_cause = message.gsm.gsm_status.gsm_cause;
         break;
     default:
         ogs_error("Unknown message[%d]", message.gsm.h.message_type);
@@ -152,12 +165,16 @@ void testemm_recv(test_ue_t *test_ue, ogs_pkbuf_t *pkbuf)
         break;
     case OGS_NAS_EPS_AUTHENTICATION_REJECT:
         break;
+    case OGS_NAS_EPS_DETACH_ACCEPT:
+        break;
     case OGS_NAS_EPS_SECURITY_MODE_COMMAND:
         break;
     case OGS_NAS_EPS_ATTACH_ACCEPT:
         testemm_handle_attach_accept(test_ue, &message.emm.attach_accept);
         break;
     case OGS_NAS_EPS_ATTACH_REJECT:
+        test_ue->attach_reject_cause =
+            message.emm.attach_reject.emm_cause;
         break;
     case OGS_NAS_EPS_SERVICE_REJECT:
         break;
@@ -166,6 +183,8 @@ void testemm_recv(test_ue_t *test_ue, ogs_pkbuf_t *pkbuf)
                 &message.emm.tracking_area_update_accept);
         break;
     case OGS_NAS_EPS_TRACKING_AREA_UPDATE_REJECT:
+        test_ue->tau_reject_cause =
+            message.emm.tracking_area_update_reject.emm_cause;
         break;
     case OGS_NAS_EPS_EMM_INFORMATION:
         break;

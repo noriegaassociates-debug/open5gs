@@ -29,7 +29,7 @@ static void pfcp_node_fsm_init(ogs_pfcp_node_t *node, bool try_to_associate)
     e.pfcp_node = node;
 
     if (try_to_associate == true) {
-        node->t_association = ogs_timer_add(ogs_app()->timer_mgr,
+        node->t_association = ogs_timer_add(ogs_runtime()->timer_mgr,
                 sgwu_timer_association, node);
         ogs_assert(node->t_association);
     }
@@ -125,6 +125,14 @@ static void pfcp_recv_cb(short when, ogs_socket_t fd, void *data)
     node = ogs_pfcp_node_find(&ogs_pfcp_self()->pfcp_peer_list,
             pfcp_status == OGS_PFCP_STATUS_SUCCESS ? &node_id : NULL, &from);
     if (!node) {
+        /* TS 29.244 6.2.2.2 */
+        if (message->h.type == OGS_PFCP_HEARTBEAT_REQUEST_TYPE &&
+            !message->h.seid_presence &&
+            message->pfcp_heartbeat_request.recovery_time_stamp.presence) {
+            ogs_pfcp_send_heartbeat_response_to(fd, &from, message->h.sqn);
+            goto cleanup;
+        }
+
         if (message->h.type == OGS_PFCP_ASSOCIATION_SETUP_REQUEST_TYPE ||
             message->h.type == OGS_PFCP_ASSOCIATION_SETUP_RESPONSE_TYPE) {
             ogs_assert(pfcp_status == OGS_PFCP_STATUS_SUCCESS);
@@ -162,8 +170,9 @@ static void pfcp_recv_cb(short when, ogs_socket_t fd, void *data)
     e->pfcp_node = node;
     e->pkbuf = pkbuf;
     e->pfcp_message = message;
+    memcpy(&message->from, &from, sizeof(message->from));
 
-    rv = ogs_queue_push(ogs_app()->queue, e);
+    rv = ogs_queue_push(ogs_runtime()->queue, e);
     if (rv != OGS_OK) {
         ogs_error("ogs_queue_push() failed:%d", (int)rv);
         goto cleanup;
@@ -187,7 +196,7 @@ int sgwu_pfcp_open(void)
         sock = ogs_pfcp_server(node);
         if (!sock) return OGS_ERROR;
 
-        node->poll = ogs_pollset_add(ogs_app()->pollset,
+        node->poll = ogs_pollset_add(ogs_runtime()->pollset,
                 OGS_POLLIN, sock->fd, pfcp_recv_cb, sock);
         ogs_assert(node->poll);
     }
@@ -195,7 +204,7 @@ int sgwu_pfcp_open(void)
         sock = ogs_pfcp_server(node);
         if (!sock) return OGS_ERROR;
 
-        node->poll = ogs_pollset_add(ogs_app()->pollset,
+        node->poll = ogs_pollset_add(ogs_runtime()->pollset,
                 OGS_POLLIN, sock->fd, pfcp_recv_cb, sock);
         ogs_assert(node->poll);
     }
@@ -370,12 +379,14 @@ int sgwu_pfcp_send_session_report_request(
     sxabuf = ogs_pfcp_build_session_report_request(h.type, report);
     if (!sxabuf) {
         ogs_error("ogs_pfcp_build_session_report_request() failed");
+        ogs_pfcp_xact_delete(xact);
         return OGS_ERROR;
     }
 
     rv = ogs_pfcp_xact_update_tx(xact, &h, sxabuf);
     if (rv != OGS_OK) {
         ogs_error("ogs_pfcp_xact_update_tx() failed");
+        ogs_pfcp_xact_delete(xact);
         return OGS_ERROR;
     }
 

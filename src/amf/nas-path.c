@@ -20,6 +20,7 @@
 #include "ngap-path.h"
 #include "ngap-build.h"
 #include "gmm-build.h"
+#include "nas-security.h"
 #include "nas-path.h"
 
 int nas_5gs_send_to_gnb(amf_ue_t *amf_ue, ogs_pkbuf_t *pkbuf)
@@ -51,10 +52,37 @@ int nas_5gs_send_to_downlink_nas_transport(
 {
     int rv;
     ogs_pkbuf_t *ngapbuf = NULL;
+    const ogs_nas_5gmm_header_t *h = NULL;
+    bool protect;
 
     ogs_assert(ran_ue);
     ogs_assert(amf_ue);
     ogs_assert(pkbuf);
+
+    /*
+     * TS 24.501 4.4.4.1: protect plain 5GMM messages once secure NAS
+     * exchange has been established on this connection.
+     */
+    h = (const ogs_nas_5gmm_header_t *)pkbuf->data;
+    protect = amf_ue->integrity_verified &&
+        h->extended_protocol_discriminator ==
+            OGS_NAS_EXTENDED_PROTOCOL_DISCRIMINATOR_5GMM &&
+        h->security_header_type == OGS_NAS_SECURITY_HEADER_PLAIN_NAS_MESSAGE;
+
+    /* A Service Reject before NG binding belongs to the new connection. */
+    if (protect && ran_ue->amf_ue_id == OGS_INVALID_POOL_ID &&
+        pkbuf->len >= sizeof(*h) &&
+        h->message_type == OGS_NAS_5GS_SERVICE_REJECT)
+        protect = false;
+
+    if (protect) {
+        pkbuf = nas_5gs_security_protect(amf_ue,
+            OGS_NAS_SECURITY_HEADER_INTEGRITY_PROTECTED_AND_CIPHERED, pkbuf);
+        if (!pkbuf) {
+            ogs_error("nas_5gs_security_protect() failed");
+            return OGS_ERROR;
+        }
+    }
 
     ngapbuf = ngap_build_downlink_nas_transport(
             ran_ue, amf_ue, pkbuf, false, false);
@@ -119,6 +147,13 @@ int nas_5gs_send_registration_accept(amf_ue_t *amf_ue)
         }
     }
 
+    gmmbuf = nas_5gs_security_protect(amf_ue,
+            OGS_NAS_SECURITY_HEADER_INTEGRITY_PROTECTED_AND_CIPHERED, gmmbuf);
+    if (!gmmbuf) {
+        ogs_error("nas_5gs_security_protect() failed");
+        return OGS_ERROR;
+    }
+
     /*
      * Previously, AMF would sends PDUSessionResourceSetupRequest
      * when the following conditions were met:
@@ -175,6 +210,10 @@ int nas_5gs_send_registration_accept(amf_ue_t *amf_ue)
             ogs_expect(rv == OGS_OK);
         }
     }
+
+    /* The UE may use this GUTI before sending Registration Complete. */
+    if (rv == OGS_OK && amf_ue->next.m_tmsi)
+        amf_ue_publish_next_guti(amf_ue);
 
     return rv;
 }
@@ -309,6 +348,7 @@ int nas_5gs_send_service_reject(
         ran_ue_t *ran_ue, amf_ue_t *amf_ue, ogs_nas_5gmm_cause_t gmm_cause)
 {
     int rv;
+    bool unbound;
     ogs_pkbuf_t *gmmbuf = NULL;
 
     ogs_assert(ran_ue);
@@ -316,9 +356,14 @@ int nas_5gs_send_service_reject(
 
     ogs_debug("[%s] Service reject", amf_ue->supi);
 
-    gmmbuf = gmm_build_service_reject(amf_ue, gmm_cause);
+    /*
+     * Before NG binding, the serving connection owns the PDU session
+     * status and NAS downlink COUNT. Send only the cause on the new one.
+     */
+    unbound = ran_ue->amf_ue_id == OGS_INVALID_POOL_ID;
+    gmmbuf = gmm_build_service_reject(unbound ? NULL : amf_ue, gmm_cause);
     if (!gmmbuf) {
-        ogs_error("gmm_build_registration_reject() failed");
+        ogs_error("gmm_build_service_reject() failed");
         return OGS_ERROR;
     }
 
@@ -410,6 +455,12 @@ int nas_5gs_send_de_registration_request(
     if (!amf_ue->t3522.pkbuf) {
         ogs_error("ogs_pkbuf_copy(amf_ue->t3522.pkbuf) failed");
         ogs_pkbuf_free(gmmbuf);
+        return OGS_ERROR;
+    }
+    gmmbuf = nas_5gs_security_protect(amf_ue,
+            OGS_NAS_SECURITY_HEADER_INTEGRITY_PROTECTED_AND_CIPHERED, gmmbuf);
+    if (!gmmbuf) {
+        ogs_error("nas_5gs_security_protect() failed");
         return OGS_ERROR;
     }
     ogs_timer_start(amf_ue->t3522.timer,
@@ -566,17 +617,34 @@ int nas_5gs_send_security_mode_command(amf_ue_t *amf_ue)
     if (amf_ue->t3560.pkbuf) {
         gmmbuf = amf_ue->t3560.pkbuf;
     } else {
+        /* TS 24.501 4.4.3.1: a restored context keeps the COUNT it reached */
+        if (!memcmp(amf_ue->memento.knas_int, amf_ue->knas_int,
+                    OGS_SHA256_DIGEST_SIZE/2))
+            amf_ue->memento.dl_count = amf_ue->dl_count;
+
         gmmbuf = gmm_build_security_mode_command(amf_ue);
         if (!gmmbuf) {
             ogs_error("gmm_build_security_mode_command() failed");
             return OGS_ERROR;
         }
+
+        /* TS 24.501 5.4.2.2: NAS COUNTs reset for the initial command only */
+        amf_ue->dl_count = 0;
+        amf_ue->ul_count.i32 = 0;
+        amf_ue->ul_count_accepted = false;
     }
 
     amf_ue->t3560.pkbuf = ogs_pkbuf_copy(gmmbuf);
     if (!amf_ue->t3560.pkbuf) {
         ogs_error("ogs_pkbuf_copy(amf_ue->t3560.pkbuf) failed");
         ogs_pkbuf_free(gmmbuf);
+        return OGS_ERROR;
+    }
+    gmmbuf = nas_5gs_security_protect(amf_ue,
+        OGS_NAS_SECURITY_HEADER_INTEGRITY_PROTECTED_AND_NEW_SECURITY_CONTEXT,
+        gmmbuf);
+    if (!gmmbuf) {
+        ogs_error("nas_5gs_security_protect() failed");
         return OGS_ERROR;
     }
     ogs_timer_start(amf_ue->t3560.timer,
@@ -643,6 +711,13 @@ int nas_5gs_send_configuration_update_command(
         }
     }
 
+    gmmbuf = nas_5gs_security_protect(amf_ue,
+            OGS_NAS_SECURITY_HEADER_INTEGRITY_PROTECTED_AND_CIPHERED, gmmbuf);
+    if (!gmmbuf) {
+        ogs_error("nas_5gs_security_protect() failed");
+        return OGS_ERROR;
+    }
+
     amf_metrics_inst_global_inc(AMF_METR_GLOB_CTR_MM_CONF_UPDATE);
 
     rv = nas_5gs_send_to_downlink_nas_transport(ran_ue, amf_ue, gmmbuf);
@@ -679,9 +754,11 @@ int nas_send_pdu_session_setup_request(amf_sess_t *sess,
     }
 
     if (n1smbuf) {
-        gmmbuf = gmm_build_dl_nas_transport(sess,
+        gmmbuf = gmm_build_dl_nas_transport(amf_ue, sess->psi,
                 OGS_NAS_PAYLOAD_CONTAINER_N1_SM_INFORMATION, n1smbuf, 0, 0);
         if (!gmmbuf) {
+            /* The builder consumed N1, but N2 has not been handed to NGAP. */
+            ogs_pkbuf_free(n2smbuf);
             ogs_error("gmm_build_dl_nas_transport() failed");
             return OGS_ERROR;
         }
@@ -743,9 +820,11 @@ int nas_send_pdu_session_modification_command(amf_sess_t *sess,
     }
 
     if (n1smbuf) {
-        gmmbuf = gmm_build_dl_nas_transport(sess,
+        gmmbuf = gmm_build_dl_nas_transport(amf_ue, sess->psi,
                 OGS_NAS_PAYLOAD_CONTAINER_N1_SM_INFORMATION, n1smbuf, 0, 0);
         if (!gmmbuf) {
+            /* The builder consumed N1, but N2 has not been handed to NGAP. */
+            ogs_pkbuf_free(n2smbuf);
             ogs_error("gmm_build_dl_nas_transport() failed");
             return OGS_ERROR;
         }
@@ -775,10 +854,27 @@ int nas_send_pdu_session_modification_command(amf_sess_t *sess,
     return rv;
 }
 
+uint8_t nas_5gsm_message_type(const ogs_pkbuf_t *n1smbuf, uint8_t psi)
+{
+    const ogs_nas_5gsm_header_t *h;
+
+    if (!n1smbuf || n1smbuf->len < sizeof(*h))
+        return 0;
+
+    h = (const ogs_nas_5gsm_header_t *)n1smbuf->data;
+    if (h->extended_protocol_discriminator !=
+            OGS_NAS_EXTENDED_PROTOCOL_DISCRIMINATOR_5GSM ||
+        h->pdu_session_identity != psi)
+        return 0;
+
+    return h->message_type;
+}
+
 int nas_send_pdu_session_release_command(amf_sess_t *sess,
         ogs_pkbuf_t *n1smbuf, ogs_pkbuf_t *n2smbuf)
 {
     int rv;
+    bool n2_requested = n2smbuf != NULL;
 
     amf_ue_t *amf_ue = NULL;
     ran_ue_t *ran_ue = NULL;
@@ -786,27 +882,28 @@ int nas_send_pdu_session_release_command(amf_sess_t *sess,
     ogs_pkbuf_t *gmmbuf = NULL;
     ogs_pkbuf_t *ngapbuf = NULL;
 
-    ogs_assert(n2smbuf);
+    ogs_assert(n1smbuf || n2smbuf);
     ogs_assert(sess);
     amf_ue = amf_ue_find_by_id(sess->amf_ue_id);
     if (!amf_ue) {
         ogs_error("UE(amf-ue) context has already been removed");
         if (n1smbuf) ogs_pkbuf_free(n1smbuf);
-        ogs_pkbuf_free(n2smbuf);
+        if (n2smbuf) ogs_pkbuf_free(n2smbuf);
         return OGS_NOTFOUND;
     }
     ran_ue = ran_ue_find_by_id(amf_ue->ran_ue_id);
     if (!ran_ue) {
         ogs_error("[%s] NG context has already been removed", amf_ue->supi);
         if (n1smbuf) ogs_pkbuf_free(n1smbuf);
-        ogs_pkbuf_free(n2smbuf);
+        if (n2smbuf) ogs_pkbuf_free(n2smbuf);
         return OGS_NOTFOUND;
     }
 
     if (n1smbuf) {
-        gmmbuf = gmm_build_dl_nas_transport(sess,
+        gmmbuf = gmm_build_dl_nas_transport(amf_ue, sess->psi,
                 OGS_NAS_PAYLOAD_CONTAINER_N1_SM_INFORMATION, n1smbuf, 0, 0);
         if (!gmmbuf) {
+            if (n2smbuf) ogs_pkbuf_free(n2smbuf);
             ogs_error("gmm_build_dl_nas_transport() failed");
             return OGS_ERROR;
         }
@@ -830,7 +927,7 @@ int nas_send_pdu_session_release_command(amf_sess_t *sess,
      * - In this case, we should use the DownlinkNASTransport.
      *   instead of PDUSessionResourceReleaseCommand
      */
-    if (ran_ue->psimask.activated & (1 << sess->psi)) {
+    if (n2smbuf && (ran_ue->psimask.activated & (1 << sess->psi))) {
         ngapbuf = ngap_build_pdu_session_resource_release_command(
                 sess, gmmbuf, n2smbuf);
         if (!ngapbuf) {
@@ -838,20 +935,14 @@ int nas_send_pdu_session_release_command(amf_sess_t *sess,
                     "ngap_build_pdu_session_resource_release_command() failed");
             return OGS_ERROR;
         }
-
-        rv = nas_5gs_send_to_gnb(amf_ue, ngapbuf);
-        ogs_expect(rv == OGS_OK);
     } else if (gmmbuf) {
-        ogs_pkbuf_free(n2smbuf);
+        if (n2smbuf) ogs_pkbuf_free(n2smbuf);
         ngapbuf = ngap_build_downlink_nas_transport(
                 ran_ue, amf_ue, gmmbuf, false, false);
         if (!ngapbuf) {
             ogs_error("ngap_build_downlink_nas_transport() failed");
             return OGS_ERROR;
         }
-
-        rv = nas_5gs_send_to_gnb(amf_ue, ngapbuf);
-        ogs_expect(rv == OGS_OK);
     } else {
         /*
          * TS23.527
@@ -871,9 +962,18 @@ int nas_send_pdu_session_release_command(amf_sess_t *sess,
                 ran_ue->psimask.activated, gmmbuf, amf_ue->supi, sess->psi);
 
         ogs_pkbuf_free(n2smbuf);
-        rv = OGS_OK;
+        return OGS_OK;
     }
 
+    rv = nas_5gs_send_to_gnb(amf_ue, ngapbuf);
+    ogs_expect(rv == OGS_OK);
+    if (rv == OGS_OK) {
+        /* No N2 request means no RAN response or SMF update for N2. */
+        sess->pdu_session_release_complete_received = false;
+        sess->pdu_session_resource_release_complete = !n2_requested;
+        if (!n2_requested)
+            sess->n2_released = true;
+    }
     return rv;
 }
 
@@ -988,37 +1088,24 @@ int nas_5gs_send_gmm_reject_from_sbi(amf_ue_t *amf_ue, int status)
     return rv;
 }
 
-int nas_5gs_send_dl_nas_transport(ran_ue_t *ran_ue, amf_sess_t *sess,
+/* The builder frees payload_container, also when it fails. */
+int nas_5gs_send_dl_nas_transport(
+        ran_ue_t *ran_ue, amf_ue_t *amf_ue, uint8_t psi,
         uint8_t payload_container_type, ogs_pkbuf_t *payload_container,
         ogs_nas_5gmm_cause_t cause, uint8_t backoff_time)
 {
     int rv;
 
     ogs_pkbuf_t *gmmbuf = NULL;
-    amf_ue_t *amf_ue = NULL;
 
-    if (!sess) {
-        ogs_error("Session has already been removed");
-        return OGS_NOTFOUND;
-    }
-
-    amf_ue = amf_ue_find_by_id(sess->amf_ue_id);
-    if (!amf_ue) {
-        ogs_error("UE(amf-ue) context has already been removed");
-        return OGS_NOTFOUND;
-    }
-
-    if (!ran_ue) {
-        ogs_error("[%s] NG context has already been removed", amf_ue->supi);
-        return OGS_NOTFOUND;
-    }
-
+    ogs_assert(ran_ue);
+    ogs_assert(amf_ue);
     ogs_assert(payload_container_type);
     ogs_assert(payload_container);
 
     ogs_warn("[%s] DL NAS transport", amf_ue->suci);
 
-    gmmbuf = gmm_build_dl_nas_transport(sess,
+    gmmbuf = gmm_build_dl_nas_transport(amf_ue, psi,
             payload_container_type, payload_container, cause, backoff_time);
     if (!gmmbuf) {
         ogs_error("gmm_build_dl_nas_transport() failed");
@@ -1071,7 +1158,8 @@ int nas_5gs_send_gsm_reject(ran_ue_t *ran_ue, amf_sess_t *sess,
     ogs_assert(payload_container);
 
     rv = nas_5gs_send_dl_nas_transport(
-            ran_ue, sess, payload_container_type, payload_container, 0, 0);
+            ran_ue, amf_ue, sess->psi,
+            payload_container_type, payload_container, 0, 0);
     ogs_expect(rv == OGS_OK);
 
     return rv;
@@ -1101,8 +1189,12 @@ int nas_5gs_send_back_gsm_message(
         return OGS_NOTFOUND;
     }
 
-    ogs_assert(sess->payload_container_type);
-    ogs_assert(sess->payload_container);
+    if (sess->payload_container_type != OGS_NAS_PAYLOAD_CONTAINER_N1_SM_INFORMATION ||
+        !sess->payload_container) {
+        ogs_error("[%s:%d] No saved N1 SM payload to return [type:%d]",
+                amf_ue->supi, sess->psi, sess->payload_container_type);
+        return OGS_NOTFOUND;
+    }
 
     pbuf = ogs_pkbuf_copy(sess->payload_container);
     if (!pbuf) {
@@ -1111,7 +1203,7 @@ int nas_5gs_send_back_gsm_message(
     }
 
     rv = nas_5gs_send_dl_nas_transport(
-            ran_ue, sess, sess->payload_container_type, pbuf,
+            ran_ue, amf_ue, sess->psi, sess->payload_container_type, pbuf,
             cause, backoff_time);
     ogs_expect(rv == OGS_OK);
 

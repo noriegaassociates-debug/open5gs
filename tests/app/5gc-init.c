@@ -35,6 +35,7 @@ static ogs_thread_t *pcf_threads[OGS_MAX_NF_INSTANCES] = { NULL };
 static ogs_thread_t *nssf_threads[OGS_MAX_NF_INSTANCES] = { NULL };
 static ogs_thread_t *bsf_threads[OGS_MAX_NF_INSTANCES] = { NULL };
 static ogs_thread_t *udr_threads[OGS_MAX_NF_INSTANCES] = { NULL };
+static ogs_thread_t *eir_threads[OGS_MAX_NF_INSTANCES] = { NULL };
 
 
 static void run_threads(const char *nf_name, int count,
@@ -124,6 +125,11 @@ int app_initialize(const char *const argv[])
         run_threads("udr", ogs_global_conf()->parameter.udr_count,
                 argv_out, i, udr_threads);
 
+    if (ogs_global_conf()->parameter.no_eir == 0 &&
+            ogs_global_conf()->parameter.eir_count > 0)
+        run_threads("eir", ogs_global_conf()->parameter.eir_count,
+                argv_out, i, eir_threads);
+
     /*
      * Wait for all sockets listening
      * 
@@ -150,6 +156,10 @@ void app_terminate(void)
         if (upf_threads[i]) {
             ogs_thread_destroy(upf_threads[i]);
             upf_threads[i] = NULL;
+        }
+        if (eir_threads[i]) {
+            ogs_thread_destroy(eir_threads[i]);
+            eir_threads[i] = NULL;
         }
         if (udr_threads[i]) {
             ogs_thread_destroy(udr_threads[i]);
@@ -199,13 +209,14 @@ void test_5gc_init(void)
     ogs_log_install_domain(&__ogs_gtp_domain, "gtp", OGS_LOG_ERROR);
     ogs_log_install_domain(&__ogs_sbi_domain, "sbi", OGS_LOG_ERROR);
 
-    ogs_sctp_init(ogs_app()->usrsctp.udp_port);
-    ogs_assert(ogs_dbi_init(ogs_app()->db_uri) == OGS_OK);
+    ogs_sctp_init(ogs_config()->usrsctp.udp_port);
+
+    test_db_init();
 }
 
 void test_5gc_final(void)
 {
-    ogs_dbi_final();
+    test_db_final();
     ogs_sctp_final();
 
     test_context_final();

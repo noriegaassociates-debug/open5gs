@@ -23,10 +23,7 @@ int ogs_dbi_msisdn_data(
         char *imsi_or_msisdn_bcd, ogs_msisdn_data_t *msisdn_data)
 {
     int rv = OGS_OK;
-    mongoc_cursor_t *cursor = NULL;
-    bson_t *query = NULL;
-    bson_error_t error;
-    const bson_t *document;
+    bson_t *document = NULL;
     bson_iter_t iter;
     bson_iter_t child1_iter;
     const char *utf8 = NULL;
@@ -37,28 +34,9 @@ int ogs_dbi_msisdn_data(
 
     memset(msisdn_data, 0, sizeof(*msisdn_data));
 
-    query = BCON_NEW("$or",
-            "[",
-                "{", "imsi", BCON_UTF8(imsi_or_msisdn_bcd), "}",
-                "{", "msisdn", BCON_UTF8(imsi_or_msisdn_bcd), "}",
-            "]");
-#if MONGOC_CHECK_VERSION(1, 5, 0)
-    cursor = mongoc_collection_find_with_opts(
-            ogs_mongoc()->collection.subscriber, query, NULL, NULL);
-#else
-    cursor = mongoc_collection_find(ogs_mongoc()->collection.subscriber,
-            MONGOC_QUERY_NONE, 0, 0, 0, query, NULL, NULL);
-#endif
-
-    if (!mongoc_cursor_next(cursor, &document)) {
-        ogs_error("[%s] Cannot find IMSI or MSISDN in DB", imsi_or_msisdn_bcd);
-
-        rv = OGS_ERROR;
-        goto out;
-    }
-
-    if (mongoc_cursor_error(cursor, &error)) {
-        ogs_error("Cursor Failure: %s", error.message);
+    document = ogs_dbi_subscriber_find_by_imsi_or_msisdn(imsi_or_msisdn_bcd);
+    if (!document) {
+        ogs_error("[%s] Cannot find IMSI or MSISDN", imsi_or_msisdn_bcd);
 
         rv = OGS_ERROR;
         goto out;
@@ -87,7 +65,11 @@ int ogs_dbi_msisdn_data(
 
             bson_iter_recurse(&iter, &child1_iter);
             while (bson_iter_next(&child1_iter)) {
-                ogs_assert(msisdn_index < OGS_MAX_NUM_OF_MSISDN);
+                if (msisdn_index >= OGS_MAX_NUM_OF_MSISDN) {
+                    ogs_error("[%s] Ignore MSISDN; max %d reached",
+                            imsi_or_msisdn_bcd, OGS_MAX_NUM_OF_MSISDN);
+                    break;
+                }
 
                 if (BSON_ITER_HOLDS_UTF8(&child1_iter)) {
                     utf8 = bson_iter_utf8(&child1_iter, &length);
@@ -106,8 +88,7 @@ int ogs_dbi_msisdn_data(
     }
 
 out:
-    if (query) bson_destroy(query);
-    if (cursor) mongoc_cursor_destroy(cursor);
+    if (document) bson_destroy(document);
 
     return rv;
 }
@@ -115,47 +96,21 @@ out:
 int ogs_dbi_ims_data(char *supi, ogs_ims_data_t *ims_data)
 {
     int rv = OGS_OK;
-    mongoc_cursor_t *cursor = NULL;
-    bson_t *query = NULL;
-    bson_error_t error;
-    const bson_t *document;
+    bson_t *document = NULL;
     bson_iter_t iter;
     bson_iter_t child1_iter, child2_iter, child3_iter, child4_iter, child5_iter;
     bson_iter_t child6_iter, child7_iter, child8_iter, child9_iter;
     const char *utf8 = NULL;
     uint32_t length = 0;
 
-    char *supi_type = NULL;
-    char *supi_id = NULL;
-
     ogs_assert(ims_data);
     ogs_assert(supi);
 
     memset(ims_data, 0, sizeof(*ims_data));
 
-    if (ogs_id_get_type_value(supi, &supi_type, &supi_id) == false) {
-        ogs_error("Invalid supi=%s", supi);
-        return OGS_ERROR;
-    }
-
-    query = BCON_NEW(supi_type, BCON_UTF8(supi_id));
-#if MONGOC_CHECK_VERSION(1, 5, 0)
-    cursor = mongoc_collection_find_with_opts(
-            ogs_mongoc()->collection.subscriber, query, NULL, NULL);
-#else
-    cursor = mongoc_collection_find(ogs_mongoc()->collection.subscriber,
-            MONGOC_QUERY_NONE, 0, 0, 0, query, NULL, NULL);
-#endif
-
-    if (!mongoc_cursor_next(cursor, &document)) {
-        ogs_error("[%s] Cannot find IMSI in DB", supi);
-
-        rv = OGS_ERROR;
-        goto out;
-    }
-
-    if (mongoc_cursor_error(cursor, &error)) {
-        ogs_error("Cursor Failure: %s", error.message);
+    document = ogs_dbi_subscriber_find(supi);
+    if (!document) {
+        ogs_error("[%s] Cannot find subscriber", supi);
 
         rv = OGS_ERROR;
         goto out;
@@ -176,7 +131,11 @@ int ogs_dbi_ims_data(char *supi, ogs_ims_data_t *ims_data)
 
             bson_iter_recurse(&iter, &child1_iter);
             while (bson_iter_next(&child1_iter)) {
-                ogs_assert(msisdn_index < OGS_MAX_NUM_OF_MSISDN);
+                if (msisdn_index >= OGS_MAX_NUM_OF_MSISDN) {
+                    ogs_error("[%s] Ignore MSISDN; max %d reached",
+                            supi, OGS_MAX_NUM_OF_MSISDN);
+                    break;
+                }
 
                 if (BSON_ITER_HOLDS_UTF8(&child1_iter)) {
                     utf8 = bson_iter_utf8(&child1_iter, &length);
@@ -196,7 +155,11 @@ int ogs_dbi_ims_data(char *supi, ogs_ims_data_t *ims_data)
             int ifc_index = 0;
             bson_iter_recurse(&iter, &child2_iter);
             while (bson_iter_next(&child2_iter)) {
-                ogs_assert(ifc_index < OGS_MAX_NUM_OF_IFC);
+                if (ifc_index >= OGS_MAX_NUM_OF_IFC) {
+                    ogs_error("[%s] Ignore IFC; max %d reached",
+                            supi, OGS_MAX_NUM_OF_IFC);
+                    break;
+                }
                 bson_iter_recurse(&child2_iter, &child3_iter);
                 while (bson_iter_next(&child3_iter)) {
                     const char *child3_key = bson_iter_key(&child3_iter);
@@ -221,6 +184,20 @@ int ogs_dbi_ims_data(char *supi, ogs_ims_data_t *ims_data)
                                 ims_data->ifc[ifc_index]
                                     .application_server.default_handling =
                                     bson_iter_int32(&child4_iter);
+                            } else if (!strcmp(child4_key,
+                                        "include_register_request") &&
+                                    BSON_ITER_HOLDS_BOOL(&child4_iter)) {
+                                ims_data->ifc[ifc_index]
+                                    .application_server.
+                                        include_register_request =
+                                    bson_iter_bool(&child4_iter);
+                            } else if (!strcmp(child4_key,
+                                        "include_register_response") &&
+                                    BSON_ITER_HOLDS_BOOL(&child4_iter)) {
+                                ims_data->ifc[ifc_index]
+                                    .application_server.
+                                        include_register_response =
+                                    bson_iter_bool(&child4_iter);
                             }
                         }
                     } else if (!strcmp(child3_key, "trigger_point") &&
@@ -239,7 +216,12 @@ int ogs_dbi_ims_data(char *supi, ogs_ims_data_t *ims_data)
                                 int spt_index = 0;
                                 bson_iter_recurse(&child5_iter, &child6_iter);
                                 while (bson_iter_next(&child6_iter)) {
-                                    ogs_assert(spt_index < OGS_MAX_NUM_OF_SPT);
+                                    if (spt_index >= OGS_MAX_NUM_OF_SPT) {
+                                        ogs_error(
+                                            "[%s] Ignore SPT; max %d reached",
+                                            supi, OGS_MAX_NUM_OF_SPT);
+                                        break;
+                                    }
                                     bson_iter_recurse(&child6_iter,
                                                       &child7_iter);
                                     while (bson_iter_next(&child7_iter)) {
@@ -398,8 +380,8 @@ int ogs_dbi_ims_data(char *supi, ogs_ims_data_t *ims_data)
                                     }
                                     spt_index++;
                                 }
-                                ims_data->ifc->trigger_point.num_of_spt =
-                                    spt_index;
+                                ims_data->ifc[ifc_index]
+                                    .trigger_point.num_of_spt = spt_index;
                             }
                         }
                     }
@@ -411,11 +393,7 @@ int ogs_dbi_ims_data(char *supi, ogs_ims_data_t *ims_data)
     }
 
 out:
-    if (query) bson_destroy(query);
-    if (cursor) mongoc_cursor_destroy(cursor);
-
-    ogs_free(supi_type);
-    ogs_free(supi_id);
+    if (document) bson_destroy(document);
 
     return rv;
 }

@@ -19,6 +19,7 @@
 
 #include "ogs-sbi.h"
 
+static bool check_nf_service_versions(OpenAPI_nf_profile_t *NFProfile);
 static void handle_nf_service(
         ogs_sbi_nf_service_t *nf_service, OpenAPI_nf_service_t *NFService);
 static bool handle_smf_info(
@@ -72,6 +73,56 @@ void ogs_nnrf_nfm_handle_nf_register(
     }
 }
 
+/*
+ * An SMF with no TAIs or ranges matches every TAI. Dropping a malformed
+ * entry can therefore widen the advertised service area. Check all numeric
+ * TACs before clearing the cached profile, including entries in info maps.
+ * Pattern-only ranges have no numeric endpoints to convert.
+ */
+static bool check_tai_lists(OpenAPI_list_t *tais, OpenAPI_list_t *ranges)
+{
+    OpenAPI_lnode_t *node, *child;
+    ogs_uint24_t tac;
+
+    OpenAPI_list_for_each(tais, node) {
+        OpenAPI_tai_t *tai = node->data;
+
+        if (!tai || !tai->plmn_id) {
+            ogs_error("Missing PLMN in taiList");
+            return false;
+        }
+        if (!ogs_uint24_from_string_hexadecimal(&tac, tai->tac)) {
+            ogs_error("Invalid TAC in taiList [%s]",
+                    tai->tac ? tai->tac : "NULL");
+            return false;
+        }
+    }
+    OpenAPI_list_for_each(ranges, node) {
+        OpenAPI_tai_range_t *range = node->data;
+        if (!range || !range->plmn_id || !range->tac_range_list) {
+            ogs_error("Missing PLMN or TAC ranges in taiRangeList");
+            return false;
+        }
+        OpenAPI_list_for_each(range->tac_range_list, child) {
+            OpenAPI_tac_range_t *item = child->data;
+            if (item && item->pattern && !item->start && !item->end)
+                continue;
+            if (!item) {
+                ogs_error("Missing TAC range in taiRangeList");
+                return false;
+            }
+            if (!ogs_uint24_from_string_hexadecimal(&tac, item->start) ||
+                    !ogs_uint24_from_string_hexadecimal(&tac, item->end)) {
+                ogs_error("Invalid TAC range in taiRangeList [%s-%s]",
+                        item->start ? item->start : "NULL",
+                        item->end ? item->end : "NULL");
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool ogs_nnrf_nfm_handle_nf_profile(
         ogs_sbi_nf_instance_t *nf_instance, OpenAPI_nf_profile_t *NFProfile)
 {
@@ -83,6 +134,47 @@ bool ogs_nnrf_nfm_handle_nf_profile(
     ogs_assert(NFProfile->nf_instance_id);
     ogs_assert(NFProfile->nf_type);
     ogs_assert(NFProfile->nf_status);
+
+    /*
+     * Check before ogs_sbi_nf_instance_clear(). Discovery and notification
+     * handlers update an existing cache entry in place and keep it when
+     * this function fails, so a later rejection would leave a mix of the
+     * old and new profile (Issue #5332).
+     */
+    if (check_nf_service_versions(NFProfile) == false) {
+        ogs_error("[%s] NFService without versions",
+                NFProfile->nf_instance_id);
+        return false;
+    }
+
+    if (NFProfile->smf_info && !check_tai_lists(
+                NFProfile->smf_info->tai_list,
+                NFProfile->smf_info->tai_range_list)) {
+        ogs_error("[%s] Invalid smfInfo TAI", NFProfile->nf_instance_id);
+        return false;
+    }
+    OpenAPI_list_for_each(NFProfile->smf_info_list, node) {
+        OpenAPI_map_t *map = node->data;
+        OpenAPI_smf_info_t *info = map ? map->value : NULL;
+        if (info && !check_tai_lists(info->tai_list, info->tai_range_list)) {
+            ogs_error("[%s] Invalid smfInfoList TAI", NFProfile->nf_instance_id);
+            return false;
+        }
+    }
+    if (NFProfile->amf_info && !check_tai_lists(
+                NFProfile->amf_info->tai_list,
+                NFProfile->amf_info->tai_range_list)) {
+        ogs_error("[%s] Invalid amfInfo TAI", NFProfile->nf_instance_id);
+        return false;
+    }
+    OpenAPI_list_for_each(NFProfile->amf_info_list, node) {
+        OpenAPI_map_t *map = node->data;
+        OpenAPI_amf_info_t *info = map ? map->value : NULL;
+        if (info && !check_tai_lists(info->tai_list, info->tai_range_list)) {
+            ogs_error("[%s] Invalid amfInfoList TAI", NFProfile->nf_instance_id);
+            return false;
+        }
+    }
 
     ogs_sbi_nf_instance_clear(nf_instance);
 
@@ -129,7 +221,7 @@ bool ogs_nnrf_nfm_handle_nf_profile(
         if (nf_instance->num_of_ipv4 < OGS_SBI_MAX_NUM_OF_IP_ADDRESS) {
 
             rv = ogs_getaddrinfo(
-                    &addr, AF_UNSPEC,
+                    &addr, AF_INET,
                     node->data,
                     ogs_sbi_default_client_port(OpenAPI_uri_scheme_NULL), 0);
             if (rv != OGS_OK) {
@@ -152,7 +244,7 @@ bool ogs_nnrf_nfm_handle_nf_profile(
         if (nf_instance->num_of_ipv6 < OGS_SBI_MAX_NUM_OF_IP_ADDRESS) {
 
             rv = ogs_getaddrinfo(
-                    &addr, AF_UNSPEC,
+                    &addr, AF_INET6,
                     node->data,
                     ogs_sbi_default_client_port(OpenAPI_uri_scheme_NULL), 0);
             if (rv != OGS_OK) {
@@ -339,6 +431,53 @@ bool ogs_nnrf_nfm_handle_nf_profile(
     if (NFProfile->sepp_info &&
             handle_sepp_info(nf_instance, NFProfile->sepp_info) == false)
         return false;
+
+    return true;
+}
+
+/*
+ * TS 29.510 defines NFService.versions with minItems: 1, and
+ * build_nf_service() asserts that every stored service has a version.
+ * The OpenAPI parser accepts "versions":[], so reject such a profile
+ * before any service is stored. Check both nfServices and nfServiceList.
+ */
+static bool check_nf_service_versions(OpenAPI_nf_profile_t *NFProfile)
+{
+    OpenAPI_lnode_t *node = NULL;
+
+    ogs_assert(NFProfile);
+
+    OpenAPI_list_for_each(NFProfile->nf_services, node) {
+        OpenAPI_nf_service_t *NFService = node->data;
+
+        /* A NULL entry is skipped by ogs_nnrf_nfm_handle_nf_profile() */
+        if (!NFService)
+            continue;
+
+        if (!NFService->versions || !NFService->versions->count) {
+            ogs_error("No NFService.versions [%s]",
+                    NFService->service_instance_id ?
+                        NFService->service_instance_id : "NULL");
+            return false;
+        }
+    }
+
+    OpenAPI_list_for_each(NFProfile->nf_service_list, node) {
+        OpenAPI_map_t *NFServiceMap = node->data;
+        OpenAPI_nf_service_t *NFService = NULL;
+
+        /* A NULL entry is skipped by ogs_nnrf_nfm_handle_nf_profile() */
+        if (!NFServiceMap || !NFServiceMap->value)
+            continue;
+
+        NFService = NFServiceMap->value;
+        if (!NFService->versions || !NFService->versions->count) {
+            ogs_error("No NFService.versions [%s]",
+                    NFService->service_instance_id ?
+                        NFService->service_instance_id : "NULL");
+            return false;
+        }
+    }
 
     return true;
 }
@@ -553,8 +692,14 @@ static bool handle_smf_info(
 
             nr_tai = &nf_info->smf.nr_tai[nf_info->smf.num_of_nr_tai];
             ogs_assert(nr_tai);
+
+            if (ogs_uint24_from_string_hexadecimal(
+                        &nr_tai->tac, TaiItem->tac) == false) {
+                ogs_error("Invalid SmfInfo TAC [%s]", TaiItem->tac);
+                rv = false;
+                goto out;
+            }
             ogs_sbi_parse_plmn_id(&nr_tai->plmn_id, TaiItem->plmn_id);
-            nr_tai->tac = ogs_uint24_from_string_hexadecimal(TaiItem->tac);
 
             nf_info->smf.num_of_nr_tai++;
         }
@@ -594,16 +739,26 @@ static bool handle_smf_info(
                         break;
                     }
 
-                    nf_info->smf.nr_tai_range
-                        [nf_info->smf.num_of_nr_tai_range].
-                            start[tac_index] =
-                                ogs_uint24_from_string_hexadecimal(
-                                        TacRangeItem->start);
-                    nf_info->smf.nr_tai_range
-                        [nf_info->smf.num_of_nr_tai_range].
-                            end[tac_index] =
-                                ogs_uint24_from_string_hexadecimal(
-                                        TacRangeItem->end);
+                    if (ogs_uint24_from_string_hexadecimal(
+                                &nf_info->smf.nr_tai_range
+                                    [nf_info->smf.num_of_nr_tai_range].
+                                        start[tac_index],
+                                TacRangeItem->start) == false) {
+                        ogs_error("Invalid SmfInfo TAC range start [%s]",
+                                TacRangeItem->start);
+                        rv = false;
+                        goto out;
+                    }
+                    if (ogs_uint24_from_string_hexadecimal(
+                                &nf_info->smf.nr_tai_range
+                                    [nf_info->smf.num_of_nr_tai_range].
+                                        end[tac_index],
+                                TacRangeItem->end) == false) {
+                        ogs_error("Invalid SmfInfo TAC range end [%s]",
+                                TacRangeItem->end);
+                        rv = false;
+                        goto out;
+                    }
 
                     nf_info->smf.nr_tai_range
                         [nf_info->smf.num_of_nr_tai_range].
@@ -829,6 +984,7 @@ static bool handle_amf_info(
     OpenAPI_list_t *TacRangeList = NULL;
     OpenAPI_tac_range_t *TacRangeItem = NULL;
     OpenAPI_lnode_t *node = NULL, *node2 = NULL;
+    uint64_t amf_set_id = 0, amf_region_id = 0;
 
     ogs_assert(nf_instance);
     ogs_assert(AmfInfo);
@@ -840,10 +996,25 @@ static bool handle_amf_info(
         return false;
     }
 
-    nf_info->amf.amf_set_id = ogs_uint64_from_string_hexadecimal(
-            AmfInfo->amf_set_id);
-    nf_info->amf.amf_region_id = ogs_uint64_from_string_hexadecimal(
-            AmfInfo->amf_region_id);
+    /* AMF Set ID is 10 bits and AMF Region ID is 8 bits (TS 23.003) */
+    if (ogs_uint64_from_string_hexadecimal(
+                &amf_set_id, AmfInfo->amf_set_id) == false ||
+            amf_set_id > 0x3ff) {
+        ogs_error("Invalid AmfInfo->amfSetId [%s]",
+                AmfInfo->amf_set_id ? AmfInfo->amf_set_id : "NULL");
+        rv = false;
+        goto out;
+    }
+    if (ogs_uint64_from_string_hexadecimal(
+                &amf_region_id, AmfInfo->amf_region_id) == false ||
+            amf_region_id > 0xff) {
+        ogs_error("Invalid AmfInfo->amfRegionId [%s]",
+                AmfInfo->amf_region_id ? AmfInfo->amf_region_id : "NULL");
+        rv = false;
+        goto out;
+    }
+    nf_info->amf.amf_set_id = (uint16_t)amf_set_id;
+    nf_info->amf.amf_region_id = (uint8_t)amf_region_id;
 
     GuamiList = AmfInfo->guami_list;
     OpenAPI_list_for_each(GuamiList, node) {
@@ -860,9 +1031,14 @@ static bool handle_amf_info(
                     GuamiAmfInfoItem->plmn_id->mnc &&
                     GuamiAmfInfoItem->plmn_id->mcc) {
 
-                ogs_sbi_parse_guami(
+                if (!ogs_sbi_parse_guami(
                         &nf_info->amf.guami[nf_info->amf.num_of_guami],
-                        GuamiAmfInfoItem);
+                        GuamiAmfInfoItem)) {
+                    ogs_error("[%s] Invalid GUAMI in AMF NF profile",
+                            nf_instance->id);
+                    rv = false;
+                    break;
+                }
                 nf_info->amf.num_of_guami++;
             }
         }
@@ -884,8 +1060,13 @@ static bool handle_amf_info(
 
             nr_tai = &nf_info->amf.nr_tai[nf_info->amf.num_of_nr_tai];
 
+            if (ogs_uint24_from_string_hexadecimal(
+                        &nr_tai->tac, TaiItem->tac) == false) {
+                ogs_error("Invalid AmfInfo TAC [%s]", TaiItem->tac);
+                rv = false;
+                goto out;
+            }
             ogs_sbi_parse_plmn_id(&nr_tai->plmn_id, TaiItem->plmn_id);
-            nr_tai->tac = ogs_uint24_from_string_hexadecimal(TaiItem->tac);
             nf_info->amf.num_of_nr_tai++;
         }
     }
@@ -922,14 +1103,26 @@ static bool handle_amf_info(
                         break;
                     }
 
-                    nf_info->amf.nr_tai_range
-                        [nf_info->amf.num_of_nr_tai_range].start[tac_index] =
-                                ogs_uint24_from_string_hexadecimal(
-                                        TacRangeItem->start);
-                    nf_info->amf.nr_tai_range
-                        [nf_info->amf.num_of_nr_tai_range].end[tac_index] =
-                                ogs_uint24_from_string_hexadecimal(
-                                        TacRangeItem->end);
+                    if (ogs_uint24_from_string_hexadecimal(
+                                &nf_info->amf.nr_tai_range
+                                    [nf_info->amf.num_of_nr_tai_range].
+                                        start[tac_index],
+                                TacRangeItem->start) == false) {
+                        ogs_error("Invalid AmfInfo TAC range start [%s]",
+                                TacRangeItem->start);
+                        rv = false;
+                        goto out;
+                    }
+                    if (ogs_uint24_from_string_hexadecimal(
+                                &nf_info->amf.nr_tai_range
+                                    [nf_info->amf.num_of_nr_tai_range].
+                                        end[tac_index],
+                                TacRangeItem->end) == false) {
+                        ogs_error("Invalid AmfInfo TAC range end [%s]",
+                                TacRangeItem->end);
+                        rv = false;
+                        goto out;
+                    }
 
                     nf_info->amf.nr_tai_range
                         [nf_info->amf.num_of_nr_tai_range].num_of_tac_range++;
@@ -999,8 +1192,9 @@ static void handle_validity_time(
 
     if (!subscription_data->t_validity) {
         subscription_data->t_validity =
-            ogs_timer_add(ogs_app()->timer_mgr,
-                ogs_timer_subscription_validity, subscription_data);
+            ogs_timer_add(ogs_runtime()->timer_mgr,
+                ogs_timer_subscription_validity,
+                OGS_UINT_TO_POINTER(subscription_data->pool_id));
         ogs_assert(subscription_data->t_validity);
     }
     ogs_timer_start(subscription_data->t_validity,
@@ -1014,8 +1208,9 @@ static void handle_validity_time(
 
     if (!subscription_data->t_patch) {
         subscription_data->t_patch =
-            ogs_timer_add(ogs_app()->timer_mgr,
-                ogs_timer_subscription_patch, subscription_data);
+            ogs_timer_add(ogs_runtime()->timer_mgr,
+                ogs_timer_subscription_patch,
+                OGS_UINT_TO_POINTER(subscription_data->pool_id));
         ogs_assert(subscription_data->t_patch);
     }
     ogs_timer_start(subscription_data->t_patch, patch);
@@ -1125,8 +1320,12 @@ void ogs_nnrf_nfm_handle_nf_status_subscribe(
 
     /* SBI Features */
     if (SubscriptionData->nrf_supported_features) {
-        subscription_data->nrf_supported_features =
-            ogs_uint64_from_string_hexadecimal(
+        /* An invalid value leaves 0, so no optional feature is used */
+        subscription_data->nrf_supported_features = 0;
+        if (ogs_sbi_supported_features_from_string(
+                    &subscription_data->nrf_supported_features,
+                    SubscriptionData->nrf_supported_features) == false)
+            ogs_error("Invalid SubscriptionData->nrfSupportedFeatures [%s]",
                     SubscriptionData->nrf_supported_features);
     } else {
         subscription_data->nrf_supported_features = 0;
@@ -1174,6 +1373,63 @@ void ogs_nnrf_nfm_handle_nf_status_update(
 
     /* Update Subscription Validity Time */
     handle_validity_time(subscription_data, validity_time, action);
+}
+
+void ogs_nnrf_nfm_handle_nf_status_subscription_response(
+        ogs_sbi_message_t *recvmsg, void *data)
+{
+    ogs_sbi_subscription_data_t *subscription_data = NULL;
+
+    ogs_assert(recvmsg);
+
+    subscription_data = ogs_sbi_subscription_data_find_by_pool_id(
+            OGS_POINTER_TO_UINT(data));
+    if (!subscription_data) {
+        ogs_error("Subscription has already been removed [%d]",
+                (int)OGS_POINTER_TO_UINT(data));
+        return;
+    }
+
+    SWITCH(recvmsg->h.method)
+    CASE(OGS_SBI_HTTP_METHOD_POST)
+        if (recvmsg->res_status == OGS_SBI_HTTP_STATUS_CREATED ||
+            recvmsg->res_status == OGS_SBI_HTTP_STATUS_OK) {
+            ogs_nnrf_nfm_handle_nf_status_subscribe(
+                    subscription_data, recvmsg);
+        } else {
+            ogs_error("HTTP response error : %d", recvmsg->res_status);
+        }
+        break;
+
+    CASE(OGS_SBI_HTTP_METHOD_PATCH)
+        if (recvmsg->res_status == OGS_SBI_HTTP_STATUS_OK ||
+            recvmsg->res_status == OGS_SBI_HTTP_STATUS_NO_CONTENT) {
+            ogs_nnrf_nfm_handle_nf_status_update(subscription_data, recvmsg);
+        } else {
+            ogs_error("[%s] HTTP response error [%d]",
+                    subscription_data->id ? subscription_data->id : "Unknown",
+                    recvmsg->res_status);
+        }
+        break;
+
+    CASE(OGS_SBI_HTTP_METHOD_DELETE)
+        if (recvmsg->res_status == OGS_SBI_HTTP_STATUS_NO_CONTENT)
+            ogs_info("[%s] Subscription deleted",
+                    subscription_data->id ? subscription_data->id : "Unknown");
+        else
+            ogs_error("[%s] HTTP response error [%d]",
+                    subscription_data->id ? subscription_data->id : "Unknown",
+                    recvmsg->res_status);
+
+        ogs_sbi_subscription_data_remove(subscription_data);
+        break;
+
+    DEFAULT
+        ogs_error("[%s] Invalid HTTP method [%s]",
+                subscription_data->id ? subscription_data->id : "Unknown",
+                recvmsg->h.method);
+        ogs_assert_if_reached();
+    END
 }
 
 /*
@@ -1382,9 +1638,10 @@ bool ogs_nnrf_nfm_handle_nf_status_notify(
                         "due to insufficient space",
                         message.h.resource.component[1]);
                 ogs_assert(true == ogs_sbi_server_send_error(
-                        stream, OGS_SBI_HTTP_STATUS_PAYLOAD_TOO_LARGE,
-                        recvmsg, "Insufficient space",
-                        message.h.resource.component[1], NULL));
+                        stream, OGS_SBI_HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                        recvmsg, "Insufficient resources",
+                        message.h.resource.component[1],
+                        "INSUFFICIENT_RESOURCES"));
                 ogs_sbi_header_free(&header);
                 return false;
             }

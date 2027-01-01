@@ -22,31 +22,17 @@
 #include "sbi-path.h"
 #include "nas-path.h"
 
-static bool maximum_number_of_gnbs_is_reached(void)
-{
-    amf_gnb_t *gnb = NULL, *next_gnb = NULL;
-    int number_of_gnbs_online = 0;
-
-    ogs_list_for_each_safe(&amf_self()->gnb_list, next_gnb, gnb) {
-        if (gnb->state.ng_setup_success) {
-            number_of_gnbs_online++;
-        }
-    }
-
-    return number_of_gnbs_online >= ogs_global_conf()->max.peer;
-}
-
-static bool gnb_plmn_id_is_foreign(amf_gnb_t *gnb)
+static bool gnb_plmn_id_is_foreign(
+        const amf_supported_ta_t *ta_list, int num_of_ta)
 {
     int i, j, k;
     for (i = 0; i < amf_self()->num_of_plmn_support; i++) {
-        for (j = 0; j < gnb->num_of_supported_ta_list; j++) {
-            for (k = 0; k < gnb->supported_ta_list[j].num_of_bplmn_list; k++) {
+        for (j = 0; j < num_of_ta; j++) {
+            for (k = 0; k < ta_list[j].num_of_bplmn_list; k++) {
                 if (memcmp(&amf_self()->plmn_support[i].plmn_id,
-                           &gnb->supported_ta_list[j].bplmn_list[k].plmn_id,
-                           OGS_PLMN_ID_LEN) == 0){
+                           &ta_list[j].bplmn_list[k].plmn_id,
+                           OGS_PLMN_ID_LEN) == 0)
                     return false;
-                }
             }
         }
     }
@@ -54,58 +40,51 @@ static bool gnb_plmn_id_is_foreign(amf_gnb_t *gnb)
     return true;
 }
 
-static bool served_tai_is_found(amf_gnb_t *gnb)
+static bool gnb_has_served_tai(
+        const amf_supported_ta_t *ta_list, int num_of_ta)
 {
     int i, j;
-    int served_tai_index;
+    ogs_5gs_tai_t tai;
 
-    for (i = 0; i < gnb->num_of_supported_ta_list; i++) {
-        for (j = 0; j < gnb->supported_ta_list[i].num_of_bplmn_list; j++) {
-            ogs_5gs_tai_t tai;
-            memcpy(&tai.plmn_id,
-                    &gnb->supported_ta_list[i].bplmn_list[j].plmn_id,
-                        OGS_PLMN_ID_LEN);
-            tai.tac.v = gnb->supported_ta_list[i].tac.v;
-            served_tai_index = amf_find_served_tai(&tai);
-            if (served_tai_index >= 0 &&
-                    served_tai_index < OGS_MAX_NUM_OF_SUPPORTED_TA) {
-                ogs_debug("    TAC[%d]", gnb->supported_ta_list[i].tac.v);
-                ogs_debug("    PLMN_ID[MCC:%d MNC:%d]",
-                    ogs_plmn_id_mcc(&gnb->supported_ta_list[i].
-                        bplmn_list[j].plmn_id),
-                    ogs_plmn_id_mnc(&gnb->supported_ta_list[i].
-                        bplmn_list[j].plmn_id));
-                ogs_debug("    SERVED_TAI_INDEX[%d]", served_tai_index);
-                return true;
-            }
+    for (i = 0; i < num_of_ta; i++) {
+        tai.tac = ta_list[i].tac;
+        for (j = 0; j < ta_list[i].num_of_bplmn_list; j++) {
+            int index;
+
+            tai.plmn_id = ta_list[i].bplmn_list[j].plmn_id;
+            index = amf_find_served_tai(&tai);
+            if (index < 0)
+                continue;
+
+            ogs_debug("    TAC[%d]", tai.tac.v);
+            ogs_debug("    PLMN_ID[MCC:%d MNC:%d]",
+                    ogs_plmn_id_mcc(&tai.plmn_id),
+                    ogs_plmn_id_mnc(&tai.plmn_id));
+            ogs_debug("    SERVED_TAI_INDEX[%d]", index);
+            return true;
         }
     }
 
     return false;
 }
 
-static bool s_nssai_is_found(amf_gnb_t *gnb)
+static bool s_nssai_is_found(amf_supported_ta_t *ta_list, int num_of_ta)
 {
     int i, j, k;
-    ogs_s_nssai_t *s_nssai = NULL;
 
-    for (i = 0; i < gnb->num_of_supported_ta_list; i++) {
-        for (j = 0; j < gnb->supported_ta_list[i].num_of_bplmn_list; j++) {
-            for (k = 0; k < gnb->supported_ta_list[i].
-                                bplmn_list[j].num_of_s_nssai; k++) {
-                s_nssai = amf_find_s_nssai(
-                    &gnb->supported_ta_list[i].bplmn_list[j].plmn_id,
-                    &gnb->supported_ta_list[i].bplmn_list[j].s_nssai[k]);
-                if (s_nssai) {
+    for (i = 0; i < num_of_ta; i++) {
+        for (j = 0; j < ta_list[i].num_of_bplmn_list; j++) {
+            amf_broadcast_plmn_t *plmn = &ta_list[i].bplmn_list[j];
+
+            for (k = 0; k < plmn->num_of_s_nssai; k++) {
+                ogs_s_nssai_t *slice = &plmn->s_nssai[k];
+
+                if (amf_find_s_nssai(&plmn->plmn_id, slice)) {
                     ogs_debug("    PLMN_ID[MCC:%d MNC:%d]",
-                        ogs_plmn_id_mcc(&gnb->supported_ta_list[i].
-                            bplmn_list[j].plmn_id),
-                        ogs_plmn_id_mnc(&gnb->supported_ta_list[i].
-                            bplmn_list[j].plmn_id));
+                            ogs_plmn_id_mcc(&plmn->plmn_id),
+                            ogs_plmn_id_mnc(&plmn->plmn_id));
                     ogs_debug("    S_NSSAI[SST:%d SD:0x%x]",
-                        gnb->supported_ta_list[i].bplmn_list[j].s_nssai[k].sst,
-                        gnb->supported_ta_list[i].bplmn_list[j].
-                                    s_nssai[k].sd.v);
+                            slice->sst, slice->sd.v);
                     return true;
                 }
             }
@@ -114,7 +93,6 @@ static bool s_nssai_is_found(amf_gnb_t *gnb)
 
     return false;
 }
-
 
 static ran_ue_t *ngap_find_ran_ue_by_message_ue_ids(
         amf_gnb_t *gnb, NGAP_AMF_UE_NGAP_ID_t *AMF_UE_NGAP_ID,
@@ -191,8 +169,29 @@ static ran_ue_t *ngap_find_ran_ue_by_message_ue_ids(
         return NULL;
     }
 
+    /*
+     * TS 38.413 10.4: a handover target that has not acknowledged has no
+     * RAN UE NGAP ID yet. There is nothing to compare, and no message that
+     * needs a pair of IDs is expected from it.
+     */
+    if (ran_ue->ran_ue_ngap_id == INVALID_UE_NGAP_ID) {
+        ogs_warn("Handover not acknowledged [AMF_UE_NGAP_ID:%lld]",
+                (long long)amf_ue_ngap_id);
+        r = ngap_send_error_indication(
+                gnb, (uint64_t *)RAN_UE_NGAP_ID, &amf_ue_ngap_id,
+                NGAP_Cause_PR_protocol,
+                NGAP_CauseProtocol_message_not_compatible_with_receiver_state);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return NULL;
+    }
+
+    /*
+     * TS 38.413 10.6: the AMF UE NGAP ID is known, but the RAN UE NGAP ID
+     * differs from the stored one. Return the received IDs to the gNB.
+     */
     if (ran_ue->ran_ue_ngap_id != *RAN_UE_NGAP_ID) {
-        ogs_error("Invalid RAN_UE_NGAP_ID[%lld] for "
+        ogs_warn("Invalid RAN_UE_NGAP_ID[%lld] for "
                 "AMF_UE_NGAP_ID[%lld] [expected:%lld]",
                 (long long)*RAN_UE_NGAP_ID,
                 (long long)amf_ue_ngap_id,
@@ -200,7 +199,7 @@ static ran_ue_t *ngap_find_ran_ue_by_message_ue_ids(
         r = ngap_send_error_indication(
                 gnb, (uint64_t *)RAN_UE_NGAP_ID, &amf_ue_ngap_id,
                 NGAP_Cause_PR_radioNetwork,
-                NGAP_CauseRadioNetwork_unknown_local_UE_NGAP_ID);
+                NGAP_CauseRadioNetwork_inconsistent_remote_UE_NGAP_ID);
         ogs_expect(r == OGS_OK);
         ogs_assert(r != OGS_ERROR);
         return NULL;
@@ -255,10 +254,96 @@ static bool gnb_id_length_from_global_gnb_id(
     return true;
 }
 
+static bool parse_supported_ta_list(NGAP_SupportedTAList_t *SupportedTAList,
+        amf_supported_ta_t *ta_list, int num_of_ta)
+{
+    int i, j, k;
+
+    for (i = 0; i < num_of_ta; i++) {
+        amf_supported_ta_t *ta = &ta_list[i];
+        NGAP_SupportedTAItem_t *SupportedTAItem =
+            OGS_ASN_LIST_GET(SupportedTAList, i);
+
+        if (!SupportedTAItem) {
+            ogs_error("No SupportedTAItem");
+            return false;
+        }
+        if (!SupportedTAItem->broadcastPLMNList) {
+            ogs_error("No BroadcastPLMNList");
+            return false;
+        }
+
+        ogs_asn_OCTET_STRING_to_uint24(&SupportedTAItem->tAC, &ta->tac);
+        ogs_debug("    TAC[%d]", ta->tac.v);
+
+        ta->num_of_bplmn_list = ogs_min(
+                OGS_ASN_LIST_COUNT(SupportedTAItem->broadcastPLMNList),
+                (int)OGS_ARRAY_SIZE(ta->bplmn_list));
+        for (j = 0; j < ta->num_of_bplmn_list; j++) {
+            amf_broadcast_plmn_t *plmn = &ta->bplmn_list[j];
+            NGAP_BroadcastPLMNItem_t *BroadcastPLMNItem =
+                OGS_ASN_LIST_GET(SupportedTAItem->broadcastPLMNList, j);
+
+            if (!BroadcastPLMNItem) {
+                ogs_error("No BroadcastPLMNItem");
+                return false;
+            }
+            if (BroadcastPLMNItem->pLMNIdentity.size != sizeof(plmn->plmn_id)) {
+                ogs_error("Invalid PLMNIdentity size = %d (expected %d)",
+                        (int)BroadcastPLMNItem->pLMNIdentity.size,
+                        (int)sizeof(plmn->plmn_id));
+                return false;
+            }
+            if (!BroadcastPLMNItem->tAISliceSupportList) {
+                ogs_error("No TAISliceSupportList");
+                return false;
+            }
+
+            memcpy(&plmn->plmn_id, BroadcastPLMNItem->pLMNIdentity.buf,
+                    sizeof(plmn->plmn_id));
+            ogs_debug("    PLMN_ID[MCC:%d MNC:%d]",
+                    ogs_plmn_id_mcc(&plmn->plmn_id),
+                    ogs_plmn_id_mnc(&plmn->plmn_id));
+
+            plmn->num_of_s_nssai = ogs_min(
+                    OGS_ASN_LIST_COUNT(BroadcastPLMNItem->tAISliceSupportList),
+                    (int)OGS_ARRAY_SIZE(plmn->s_nssai));
+            for (k = 0; k < plmn->num_of_s_nssai; k++) {
+                ogs_s_nssai_t *slice = &plmn->s_nssai[k];
+                NGAP_SliceSupportItem_t *SliceSupportItem =
+                    OGS_ASN_LIST_GET(BroadcastPLMNItem->tAISliceSupportList, k);
+
+                if (!SliceSupportItem) {
+                    ogs_error("No SliceSupportItem");
+                    return false;
+                }
+                if (!SliceSupportItem->s_NSSAI) {
+                    ogs_error("No S-NSSAI");
+                    return false;
+                }
+
+                ogs_asn_OCTET_STRING_to_uint8(
+                        &SliceSupportItem->s_NSSAI->sST, &slice->sst);
+                if (SliceSupportItem->s_NSSAI->sD)
+                    ogs_asn_OCTET_STRING_to_uint24(
+                            SliceSupportItem->s_NSSAI->sD, &slice->sd);
+                else
+                    slice->sd.v = OGS_S_NSSAI_NO_SD_VALUE;
+
+                ogs_debug("    S_NSSAI[SST:%d SD:0x%x]",
+                        slice->sst, slice->sd.v);
+            }
+        }
+    }
+    return true;
+}
+
 void ngap_handle_ng_setup_request(amf_gnb_t *gnb, ogs_ngap_message_t *message)
 {
     char buf[OGS_ADDRSTRLEN];
-    int i, j, k, r;
+    int i, r;
+    amf_supported_ta_t *ta_list = NULL;
+    int num_of_ta = 0;
 
     NGAP_InitiatingMessage_t *initiatingMessage = NULL;
     NGAP_NGSetupRequest_t *NGSetupRequest = NULL;
@@ -270,8 +355,9 @@ void ngap_handle_ng_setup_request(amf_gnb_t *gnb, ogs_ngap_message_t *message)
     NGAP_PagingDRX_t *PagingDRX = NULL;
     NGAP_RANNodeName_t *RANNodeName_ng = NULL;
 
-    NGAP_Cause_PR group = NGAP_Cause_PR_NOTHING;
-    long cause = 0;
+    NGAP_CriticalityDiagnostics_t *diagnostics = NULL;
+    NGAP_Cause_PR failure_group = NGAP_Cause_PR_protocol;
+    long failure_cause = NGAP_CauseProtocol_semantic_error;
 
     uint32_t gnb_id;
     uint8_t gnb_id_length = 0;
@@ -307,332 +393,124 @@ void ngap_handle_ng_setup_request(amf_gnb_t *gnb, ogs_ngap_message_t *message)
         }
     }
 
-    /* Capture the optional RANNodeName IE (PrintableString) into the
-     * gNB context.  Truncated to fit ran_node_name[] less the NUL.
-     * Used by the /gnb-info JSON dumper so external monitors can show
-     * a friendly identifier alongside the SCTP peer address. */
-    gnb->ran_node_name[0] = '\0';
-    if (RANNodeName_ng && RANNodeName_ng->buf && RANNodeName_ng->size > 0) {
-        size_t copy_len = (size_t)RANNodeName_ng->size;
-        if (copy_len >= sizeof(gnb->ran_node_name))
-            copy_len = sizeof(gnb->ran_node_name) - 1;
-        memcpy(gnb->ran_node_name, RANNodeName_ng->buf, copy_len);
-        gnb->ran_node_name[copy_len] = '\0';
-    }
-
     if (!GlobalRANNodeID) {
         ogs_error("No GlobalRANNodeID");
-        group = NGAP_Cause_PR_protocol;
-        cause = NGAP_CauseProtocol_semantic_error;
-        r = ngap_send_ng_setup_failure(gnb, group, cause);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
+        goto respond;
     }
 
     globalGNB_ID = GlobalRANNodeID->choice.globalGNB_ID;
     if (!globalGNB_ID) {
         ogs_error("No globalGNB_ID");
-        group = NGAP_Cause_PR_protocol;
-        cause = NGAP_CauseProtocol_semantic_error;
-        r = ngap_send_ng_setup_failure(gnb, group, cause);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
+        goto respond;
     }
 
     if (!globalGNB_ID->gNB_ID) {
         ogs_error("No gNB_ID");
-        group = NGAP_Cause_PR_protocol;
-        cause = NGAP_CauseProtocol_semantic_error;
-        r = ngap_send_ng_setup_failure(gnb, group, cause);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
+        goto respond;
     }
 
     if (globalGNB_ID->pLMNIdentity.size != sizeof(gnb->plmn_id)) {
         ogs_error("Invalid PLMNIdentity size = %d (expected %d)",
                 (int)globalGNB_ID->pLMNIdentity.size,
                 (int)sizeof(gnb->plmn_id));
-        group = NGAP_Cause_PR_protocol;
-        cause = NGAP_CauseProtocol_semantic_error;
-        r = ngap_send_ng_setup_failure(gnb, group, cause);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
+        goto respond;
     }
 
     if (!SupportedTAList) {
         ogs_error("No SupportedTAList");
-        group = NGAP_Cause_PR_protocol;
-        cause = NGAP_CauseProtocol_semantic_error;
-        r = ngap_send_ng_setup_failure(gnb, group, cause);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
+        /* TS 38.413 10.3.5: report the missing "reject" IE */
+        diagnostics = ogs_ngap_build_criticality_diagnostics(
+                NULL, NGAP_ProtocolIE_ID_id_SupportedTAList);
+        goto respond;
     }
 
-    if (!gnb_id_length_from_global_gnb_id(globalGNB_ID, &gnb_id_length)) {
-        group = NGAP_Cause_PR_protocol;
-        cause = NGAP_CauseProtocol_semantic_error;
-        r = ngap_send_ng_setup_failure(gnb, group, cause);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
+    if (!gnb_id_length_from_global_gnb_id(globalGNB_ID, &gnb_id_length))
+        goto respond;
 
     ogs_ngap_GNB_ID_to_uint32(globalGNB_ID->gNB_ID, &gnb_id);
     ogs_debug("    IP[%s] GNB_ID[0x%x] GNB_ID_LENGTH[%d]",
             OGS_ADDR(gnb->sctp.addr, buf), gnb_id, gnb_id_length);
 
-    memcpy(&gnb->plmn_id,
-            globalGNB_ID->pLMNIdentity.buf, sizeof(gnb->plmn_id));
-    ogs_debug("    PLMN_ID[MCC:%d MNC:%d]",
-            ogs_plmn_id_mcc(&gnb->plmn_id), ogs_plmn_id_mnc(&gnb->plmn_id));
-
     if (PagingDRX)
         ogs_debug("    PagingDRX[%ld]", *PagingDRX);
 
-    /* Parse Supported TA */
-    for (i = 0, gnb->num_of_supported_ta_list = 0;
-            i < OGS_ASN_LIST_COUNT(SupportedTAList) &&
-            gnb->num_of_supported_ta_list < OGS_MAX_NUM_OF_SUPPORTED_TA;
-            i++) {
-        NGAP_SupportedTAItem_t *SupportedTAItem = NULL;
+    num_of_ta = ogs_min(OGS_ASN_LIST_COUNT(SupportedTAList),
+            (int)OGS_ARRAY_SIZE(gnb->supported_ta_list));
+    if (num_of_ta) {
+        ta_list = ogs_calloc(num_of_ta, sizeof(*ta_list));
+        if (!ta_list) {
+            ogs_error("Cannot allocate supported TA list");
+            failure_group = NGAP_Cause_PR_misc;
+            failure_cause = NGAP_CauseMisc_control_processing_overload;
+            goto respond;
+        }
+        if (!parse_supported_ta_list(SupportedTAList, ta_list, num_of_ta))
+            goto respond;
+    }
 
-        if (gnb->num_of_supported_ta_list >=
-                OGS_ARRAY_SIZE(gnb->supported_ta_list)) {
-            ogs_error("OVERFLOW GNB->num_of_supported_ta_list "
-                    "[%d:%d:%d]",
-                    gnb->num_of_supported_ta_list,
-                    OGS_MAX_NUM_OF_SUPPORTED_TA,
-                    (int)OGS_ARRAY_SIZE(gnb->supported_ta_list));
-            break;
+    if (amf_self()->num_of_setup_gnb >= ogs_global_conf()->max.peer) {
+        ogs_warn("NG-Setup failure: configured gNB limit reached");
+        failure_group = NGAP_Cause_PR_misc;
+        failure_cause = NGAP_CauseMisc_control_processing_overload;
+    } else if (gnb_plmn_id_is_foreign(ta_list, num_of_ta)) {
+        /* TS 38.413 8.7.1.4 */
+        ogs_warn("NG-Setup failure: no advertised PLMN is supported");
+        failure_group = NGAP_Cause_PR_misc;
+        failure_cause = NGAP_CauseMisc_unknown_PLMN_or_SNPN;
+    } else if (!gnb_has_served_tai(ta_list, num_of_ta)) {
+        ogs_warn("NG-Setup failure: no advertised TAI matches amf.tai");
+        failure_group = NGAP_Cause_PR_misc;
+        failure_cause = NGAP_CauseMisc_unknown_PLMN_or_SNPN;
+    } else if (!s_nssai_is_found(ta_list, num_of_ta)) {
+        ogs_warn("NG-Setup failure: "
+                "no advertised S-NSSAI matches amf.plmn_support");
+        failure_group = NGAP_Cause_PR_radioNetwork;
+        failure_cause = NGAP_CauseRadioNetwork_slice_not_supported;
+    } else {
+        /* Capture the optional RANNodeName IE (PrintableString) into the
+         * gNB context.  Truncated to fit ran_node_name[] less the NUL.
+         * Used by the /gnb-info JSON dumper so external monitors can show
+         * a friendly identifier alongside the SCTP peer address. */
+        gnb->ran_node_name[0] = '\0';
+        if (RANNodeName_ng && RANNodeName_ng->buf && RANNodeName_ng->size > 0) {
+            size_t copy_len = (size_t)RANNodeName_ng->size;
+            if (copy_len >= sizeof(gnb->ran_node_name))
+                copy_len = sizeof(gnb->ran_node_name) - 1;
+            memcpy(gnb->ran_node_name, RANNodeName_ng->buf, copy_len);
+            gnb->ran_node_name[copy_len] = '\0';
         }
 
-        SupportedTAItem = (NGAP_SupportedTAItem_t *)
-                OGS_ASN_LIST_GET(SupportedTAList, i);
-        if (!SupportedTAItem) {
-            ogs_error("No SupportedTAItem");
-            group = NGAP_Cause_PR_protocol;
-            cause = NGAP_CauseProtocol_semantic_error;
-            r = ngap_send_ng_setup_failure(gnb, group, cause);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
-            return;
-        }
-
-        if (!SupportedTAItem->broadcastPLMNList) {
-            ogs_error("No BroadcastPLMNList");
-            group = NGAP_Cause_PR_protocol;
-            cause = NGAP_CauseProtocol_semantic_error;
-            r = ngap_send_ng_setup_failure(gnb, group, cause);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
-            return;
-        }
-
-        ogs_asn_OCTET_STRING_to_uint24(&SupportedTAItem->tAC,
-            &gnb->supported_ta_list[i].tac);
-
-        ogs_debug("    TAC[%d]", gnb->supported_ta_list[i].tac.v);
-
-        for (j = 0, gnb->supported_ta_list[i].num_of_bplmn_list = 0;
-                j < OGS_ASN_LIST_COUNT(SupportedTAItem->broadcastPLMNList) &&
-                gnb->supported_ta_list[i].num_of_bplmn_list <
-                    OGS_MAX_NUM_OF_BPLMN;
-                        j++) {
-
-            NGAP_BroadcastPLMNItem_t *BroadcastPLMNItem = NULL;
-            NGAP_PLMNIdentity_t *pLMNIdentity = NULL;
-
-            if (gnb->supported_ta_list[i].num_of_bplmn_list >=
-                    OGS_ARRAY_SIZE(gnb->supported_ta_list[i].bplmn_list)) {
-                ogs_error("OVERFLOW GNB->supported_ta_list.num_of_bplmn_list "
-                        "[%d:%d:%d]",
-                        gnb->supported_ta_list[i].num_of_bplmn_list,
-                        OGS_MAX_NUM_OF_BPLMN,
-                        (int)OGS_ARRAY_SIZE(
-                            gnb->supported_ta_list[i].bplmn_list));
-                break;
-            }
-
-            BroadcastPLMNItem = (NGAP_BroadcastPLMNItem_t *)
-                    OGS_ASN_LIST_GET(SupportedTAItem->broadcastPLMNList, j);
-            if (!BroadcastPLMNItem) {
-                ogs_error("No BroadcastPLMNItem");
-                group = NGAP_Cause_PR_protocol;
-                cause = NGAP_CauseProtocol_semantic_error;
-                r = ngap_send_ng_setup_failure(gnb, group, cause);
-                ogs_expect(r == OGS_OK);
-                ogs_assert(r != OGS_ERROR);
-                return;
-            }
-
-            pLMNIdentity = (NGAP_PLMNIdentity_t *)
-                    &BroadcastPLMNItem->pLMNIdentity;
-            ogs_assert(pLMNIdentity);
-
-            if (pLMNIdentity->size != sizeof(ogs_plmn_id_t)) {
-                ogs_error("Invalid PLMNIdentity size = %d (expected %d)",
-                        (int)pLMNIdentity->size,
-                        (int)sizeof(ogs_plmn_id_t));
-                group = NGAP_Cause_PR_protocol;
-                cause = NGAP_CauseProtocol_semantic_error;
-                r = ngap_send_ng_setup_failure(gnb, group, cause);
-                ogs_expect(r == OGS_OK);
-                ogs_assert(r != OGS_ERROR);
-                return;
-            }
-
-            if (!BroadcastPLMNItem->tAISliceSupportList) {
-                ogs_error("No TAISliceSupportList");
-                group = NGAP_Cause_PR_protocol;
-                cause = NGAP_CauseProtocol_semantic_error;
-                r = ngap_send_ng_setup_failure(gnb, group, cause);
-                ogs_expect(r == OGS_OK);
-                ogs_assert(r != OGS_ERROR);
-                return;
-            }
-
-            memcpy(&gnb->supported_ta_list[i].bplmn_list[j].plmn_id,
-                    pLMNIdentity->buf, sizeof(ogs_plmn_id_t));
-            ogs_debug("    PLMN_ID[MCC:%d MNC:%d]",
-                ogs_plmn_id_mcc(&gnb->supported_ta_list[i].
-                    bplmn_list[j].plmn_id),
-                ogs_plmn_id_mnc(&gnb->supported_ta_list[i].
-                    bplmn_list[j].plmn_id));
-
-            for (k = 0, gnb->supported_ta_list[i].
-                            bplmn_list[j].num_of_s_nssai = 0;
-                    k < OGS_ASN_LIST_COUNT(BroadcastPLMNItem->tAISliceSupportList) &&
-                    gnb->supported_ta_list[i].bplmn_list[j].num_of_s_nssai <
-                        OGS_MAX_NUM_OF_SLICE_SUPPORT;
-                            k++) {
-                NGAP_SliceSupportItem_t *SliceSupportItem = NULL;
-                NGAP_S_NSSAI_t *s_NSSAI = NULL;
-
-                if (gnb->supported_ta_list[i].bplmn_list[j].num_of_s_nssai >=
-                        OGS_ARRAY_SIZE(
-                            gnb->supported_ta_list[i].bplmn_list[j].s_nssai)) {
-                    ogs_error("OVERFLOW GNB->supported_ta_list."
-                            "bplmn_list.num_of_s_nssai [%d:%d:%d]",
-                            gnb->supported_ta_list[i].bplmn_list[j].
-                                num_of_s_nssai,
-                            OGS_MAX_NUM_OF_SLICE_SUPPORT,
-                            (int)OGS_ARRAY_SIZE(gnb->
-                                supported_ta_list[i].bplmn_list[j].s_nssai));
-                    break;
-                }
-
-                SliceSupportItem = (NGAP_SliceSupportItem_t *)
-                        OGS_ASN_LIST_GET(BroadcastPLMNItem->tAISliceSupportList, k);
-                if (!SliceSupportItem) {
-                    ogs_error("No SliceSupportItem");
-                    group = NGAP_Cause_PR_protocol;
-                    cause = NGAP_CauseProtocol_semantic_error;
-                    r = ngap_send_ng_setup_failure(gnb, group, cause);
-                    ogs_expect(r == OGS_OK);
-                    ogs_assert(r != OGS_ERROR);
-                    return;
-                }
-
-                s_NSSAI = SliceSupportItem->s_NSSAI;
-                if (!s_NSSAI) {
-                    ogs_error("No S-NSSAI");
-                    group = NGAP_Cause_PR_protocol;
-                    cause = NGAP_CauseProtocol_semantic_error;
-                    r = ngap_send_ng_setup_failure(gnb, group, cause);
-                    ogs_expect(r == OGS_OK);
-                    ogs_assert(r != OGS_ERROR);
-                    return;
-                }
-
-                ogs_asn_OCTET_STRING_to_uint8(&s_NSSAI->sST,
-                    &gnb->supported_ta_list[i].bplmn_list[j].s_nssai[k].sst);
-                if (!s_NSSAI->sD) {
-                    gnb->supported_ta_list[i].bplmn_list[j].s_nssai[k].sd.v =
-                        OGS_S_NSSAI_NO_SD_VALUE;
-                } else {
-                    ogs_asn_OCTET_STRING_to_uint24(s_NSSAI->sD,
-                    &gnb->supported_ta_list[i].bplmn_list[j].s_nssai[k].sd);
-                }
-
-                ogs_debug("    S_NSSAI[SST:%d SD:0x%x]",
-                    gnb->supported_ta_list[i].bplmn_list[j].s_nssai[k].sst,
-                    gnb->supported_ta_list[i].bplmn_list[j].s_nssai[k].sd.v);
-
-                gnb->supported_ta_list[i].bplmn_list[j].num_of_s_nssai++;
-            }
-
-            gnb->supported_ta_list[i].num_of_bplmn_list++;
-        }
-
-        gnb->num_of_supported_ta_list++;
+        memcpy(gnb->supported_ta_list, ta_list, num_of_ta * sizeof(*ta_list));
+        gnb->num_of_supported_ta_list = num_of_ta;
+        /*
+         * The setter stores the PLMN together with the ID it indexes. It fails
+         * only if the length is not 22 to 32 bits. An invalid length or PLMN
+         * from the gNB was already rejected above, so this cannot fail.
+         */
+        ogs_assert(OGS_OK == amf_gnb_set_gnb_id(gnb,
+                    (ogs_plmn_id_t *)globalGNB_ID->pLMNIdentity.buf,
+                    gnb_id, gnb_id_length));
+        ogs_debug("    PLMN_ID[MCC:%d MNC:%d]",
+                ogs_plmn_id_mcc(&gnb->plmn_id), ogs_plmn_id_mnc(&gnb->plmn_id));
+        failure_group = NGAP_Cause_PR_NOTHING;
     }
 
-    if (maximum_number_of_gnbs_is_reached()) {
-        ogs_warn("NG-Setup failure:");
-        ogs_warn("    Maximum number of gNBs reached");
-        group = NGAP_Cause_PR_misc;
-        cause = NGAP_CauseMisc_control_processing_overload;
+respond:
+    if (ta_list)
+        ogs_free(ta_list);
+    if (failure_group == NGAP_Cause_PR_NOTHING) {
+        /*
+         * TS 38.413 8.7.1.1: NG Setup erases the existing UE contexts of
+         * the gNB, as NG Reset would. The AMF does not support UE retention.
+         */
+        amf_sbi_send_deactivate_all_ue_in_gnb(gnb);
 
-        r = ngap_send_ng_setup_failure(gnb, group, cause);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
+        amf_gnb_mark_setup_complete(gnb);
+        r = ngap_send_ng_setup_response(gnb);
+    } else {
+        r = ngap_send_ng_setup_failure(
+                gnb, failure_group, failure_cause, diagnostics);
     }
-
-    /*
-     * TS38.413
-     * Section 8.7.1.4 Abnormal Conditions
-     *
-     * If the AMF does not identify any of the PLMNs/SNPNs indicated
-     * in the NG SETUP REQUEST message, it shall reject the NG Setup
-     * procedure with an appropriate cause value.
-     */
-    if (gnb_plmn_id_is_foreign(gnb)) {
-        ogs_warn("NG-Setup failure:");
-        ogs_warn("    globalGNB_ID PLMN-ID is foreign");
-        group = NGAP_Cause_PR_misc;
-        cause = NGAP_CauseMisc_unknown_PLMN_or_SNPN;
-
-        r = ngap_send_ng_setup_failure(gnb, group, cause);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    if (!served_tai_is_found(gnb)) {
-        ogs_warn("NG-Setup failure:");
-        ogs_warn("    Cannot find Served TAI. Check 'amf.tai' configuration");
-        group = NGAP_Cause_PR_misc;
-        cause = NGAP_CauseMisc_unknown_PLMN_or_SNPN;
-
-        r = ngap_send_ng_setup_failure(gnb, group, cause);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    if (!s_nssai_is_found(gnb)) {
-        ogs_warn("NG-Setup failure:");
-        ogs_warn("    Cannot find S_NSSAI. "
-                    "Check 'amf.plmn_support.s_nssai' configuration");
-        group = NGAP_Cause_PR_radioNetwork;
-        cause = NGAP_CauseRadioNetwork_slice_not_supported;
-
-        r = ngap_send_ng_setup_failure(gnb, group, cause);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    ogs_assert(OGS_OK == amf_gnb_set_gnb_id(gnb, gnb_id, gnb_id_length));
-
-    gnb->state.ng_setup_success = true;
-    r = ngap_send_ng_setup_response(gnb);
     ogs_expect(r == OGS_OK);
     ogs_assert(r != OGS_ERROR);
 }
@@ -749,7 +627,12 @@ void ngap_handle_initial_ue_message(amf_gnb_t *gnb, ogs_ngap_message_t *message)
         return;
     }
 
-    /* Find AMF_UE if 5G-S_TMSI included */
+    /*
+     * Issue #5217
+     *
+     * The NGAP 5G-S-TMSI is only a lookup hint. Leave the serving NG
+     * connection in place until NAS decides whether to reuse the UE context.
+     */
     if (FiveG_S_TMSI) {
         ogs_nas_5gs_guti_t nas_guti;
         uint8_t region;
@@ -812,8 +695,12 @@ void ngap_handle_initial_ue_message(amf_gnb_t *gnb, ogs_ngap_message_t *message)
 
     if (!NAS_PDU) {
         ogs_error("No NAS_PDU");
-        r = ngap_send_error_indication(gnb, &ran_ue->ran_ue_ngap_id, NULL,
-                NGAP_Cause_PR_protocol, NGAP_CauseProtocol_semantic_error);
+        /* TS 38.413 10.3.5: report the missing "reject" IE */
+        r = ngap_send_error_indication_with_diagnostics(
+                gnb, &ran_ue->ran_ue_ngap_id, NULL,
+                NGAP_Cause_PR_protocol, NGAP_CauseProtocol_semantic_error,
+                ogs_ngap_build_criticality_diagnostics(
+                    initiatingMessage, NGAP_ProtocolIE_ID_id_NAS_PDU));
         ogs_expect(r == OGS_OK);
         ogs_assert(r != OGS_ERROR);
         ran_ue_remove(ran_ue);
@@ -833,48 +720,6 @@ void ngap_handle_initial_ue_message(amf_gnb_t *gnb, ogs_ngap_message_t *message)
         return;
     }
 
-    /*
-     * If the message is malformed, do not replace the old NG context
-     * or associate this RAN UE with the AMF UE.
-     */
-    if (amf_ue) {
-        /* If NAS(amf_ue_t) has already been associated with
-         * older NG(ran_ue_t) context */
-        if (CM_CONNECTED(amf_ue)) {
-/*
- * Issue #2786
- *
- * In cases where the UE sends an Integrity Un-Protected Registration
- * Request or Service Request, there is an issue of sending
- * a UEContextReleaseCommand for the OLD RAN Context.
- *
- * For example, if the UE switchs off and power-on after
- * the first connection, the 5G Core sends a UEContextReleaseCommand.
- *
- * However, since there is no RAN context for this on the gNB,
- * the gNB does not send a UEContextReleaseComplete,
- * so the deletion of the RAN Context does not function properly.
- *
- * To solve this problem, the 5G Core has been modified to implicitly
- * delete the RAN Context instead of sending a UEContextReleaseCommand.
- */
-            HOLDING_NG_CONTEXT(amf_ue);
-        }
-        amf_ue_associate_ran_ue(amf_ue, ran_ue);
-
-        /*
-         * TS 24.501
-         * 5.3.7 Handling of the periodic registration update timer
-         *
-         * The mobile reachable timer shall be stopped
-         * when a NAS signalling connection is established for the UE.
-         * The implicit de-registration timer shall be stopped
-         * when a NAS signalling connection is established for the UE.
-         */
-        CLEAR_AMF_UE_TIMER(amf_ue->mobile_reachable);
-        CLEAR_AMF_UE_TIMER(amf_ue->implicit_deregistration);
-    }
-
     ogs_ngap_ASN_to_nr_cgi(
             UserLocationInformationNR->nR_CGI, &ran_ue->saved.nr_cgi);
     ran_ue->saved.nr_cgi_gnb_id_length = gnb->gnb_id_length;
@@ -892,8 +737,11 @@ void ngap_handle_initial_ue_message(amf_gnb_t *gnb, ogs_ngap_message_t *message)
         }
     }
 
-    ogs_expect(OGS_OK == ngap_send_to_nas(
-                ran_ue, NGAP_ProcedureCode_id_InitialUEMessage, NAS_PDU));
+    if (ngap_send_to_nas(ran_ue,
+                NGAP_ProcedureCode_id_InitialUEMessage, NAS_PDU) != OGS_OK) {
+        /* Release the RAN-UE context allocated above */
+        ran_ue_remove(ran_ue);
+    }
 }
 
 void ngap_handle_uplink_nas_transport(
@@ -980,12 +828,9 @@ void ngap_handle_uplink_nas_transport(
         ogs_error("UplinkNASTransport on stale NG context "
                 "[AMF_UE_NGAP_ID:%lld] - sending UEContextReleaseCommand",
                 (long long)ran_ue->amf_ue_ngap_id);
-        r = ngap_send_ran_ue_context_release_command(ran_ue,
+        amf_enter_idle_and_send_release_command(ran_ue,
                 NGAP_Cause_PR_radioNetwork,
-                NGAP_CauseRadioNetwork_unspecified,
-                NGAP_UE_CTX_REL_NG_CONTEXT_REMOVE, 0);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
+                NGAP_CauseRadioNetwork_unspecified);
         return;
     }
 
@@ -1062,6 +907,7 @@ void ngap_handle_uplink_nas_transport(
     memcpy(&amf_ue->nr_tai, &ran_ue->saved.nr_tai, sizeof(ogs_5gs_tai_t));
     memcpy(&amf_ue->nr_cgi, &ran_ue->saved.nr_cgi, sizeof(ogs_nr_cgi_t));
     amf_ue->nr_cgi_gnb_id_length = ran_ue->saved.nr_cgi_gnb_id_length;
+    amf_ue->ue_location_timestamp = ogs_time_now();
 
     ogs_expect(OGS_OK == ngap_send_to_nas(
                 ran_ue, NGAP_ProcedureCode_id_UplinkNASTransport, NAS_PDU));
@@ -1071,7 +917,7 @@ void ngap_handle_ue_radio_capability_info_indication(
         amf_gnb_t *gnb, ogs_ngap_message_t *message)
 {
     char buf[OGS_ADDRSTRLEN];
-    int i, r;
+    int i;
 
     ran_ue_t *ran_ue = NULL;
     amf_ue_t *amf_ue = NULL;
@@ -1128,13 +974,12 @@ void ngap_handle_ue_radio_capability_info_indication(
             (long long)ran_ue->ran_ue_ngap_id,
             (long long)ran_ue->amf_ue_ngap_id);
 
+    /*
+     * TS 38.413 9.2.13.1 and 10.3.5: UE Radio Capability has assigned
+     * criticality "ignore"; ignore its absence without notifying the sender.
+     */
     if (!UERadioCapability) {
-        ogs_error("No UERadioCapability");
-        r = ngap_send_error_indication(
-                gnb, &ran_ue->ran_ue_ngap_id, &ran_ue->amf_ue_ngap_id,
-                NGAP_Cause_PR_protocol, NGAP_CauseProtocol_semantic_error);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
+        ogs_error("No UERadioCapability IE; ignoring the indication");
         return;
     }
 
@@ -1216,12 +1061,9 @@ void ngap_handle_initial_context_setup_response(
         ogs_error("InitialContextSetupResponse on stale NG context "
                 "[AMF_UE_NGAP_ID:%lld] - sending UEContextReleaseCommand",
                 (long long)ran_ue->amf_ue_ngap_id);
-        r = ngap_send_ran_ue_context_release_command(ran_ue,
+        amf_enter_idle_and_send_release_command(ran_ue,
                 NGAP_Cause_PR_radioNetwork,
-                NGAP_CauseRadioNetwork_unspecified,
-                NGAP_UE_CTX_REL_NG_CONTEXT_REMOVE, 0);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
+                NGAP_CauseRadioNetwork_unspecified);
         return;
     }
 
@@ -1265,7 +1107,7 @@ void ngap_handle_initial_context_setup_response(
         }
 
         if (PDUSessionItem->pDUSessionID ==
-                OGS_NAS_PDU_SESSION_IDENTITY_UNASSIGNED) {
+                OGS_PDU_SESSION_ID_UNASSIGNED) {
             ogs_error("PDU Session Identity is unassigned");
             r = ngap_send_error_indication2(ran_ue,
                     NGAP_Cause_PR_protocol, NGAP_CauseProtocol_semantic_error);
@@ -1312,10 +1154,11 @@ void ngap_handle_initial_context_setup_response(
                 OpenAPI_service_name_nsmf_pdusession, NULL,
                 amf_nsmf_pdusession_build_update_sm_context,
                 ran_ue, sess, AMF_UPDATE_SM_CONTEXT_ACTIVATED, &param);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-
         ogs_pkbuf_free(param.n2smbuf);
+        /* The other sessions and the UE's pending NAS work are independent. */
+        if (r != OGS_OK)
+            ogs_error("[%s:%d] Failed to send Initial Context Setup Response "
+                    "to SMF [%d]", amf_ue->supi, sess->psi, r);
     }
 
     /*
@@ -1348,14 +1191,13 @@ void ngap_handle_initial_context_setup_response(
             case OGS_NAS_5GS_PDU_SESSION_MODIFICATION_COMMAND:
                 r = nas_send_pdu_session_modification_command(sess,
                             sess->gsm_message.n1buf, sess->gsm_message.n2buf);
-                ogs_expect(r == OGS_OK);
-                ogs_assert(r != OGS_ERROR);
+                if (r != OGS_OK)
+                    ogs_error("nas_send_pdu_session_modification_command()"
+                            " failed [%d]", r);
 
-                /* n1buf is de-allocated
-                 * in gmm_build_dl_nas_transport() */
+                /* The sender consumes both buffers even on encoding failure.
+                 * Clear the pointers to avoid freeing the buffers twice. */
                 sess->gsm_message.n1buf = NULL;
-                /* n2buf is de-allocated
-                 * in ngap_build_pdu_session_resource_modify_request() */
                 sess->gsm_message.n2buf = NULL;
 
                 AMF_SESS_CLEAR_5GSM_MESSAGE(sess);
@@ -1364,14 +1206,13 @@ void ngap_handle_initial_context_setup_response(
             case OGS_NAS_5GS_PDU_SESSION_RELEASE_COMMAND:
                 r = nas_send_pdu_session_release_command(sess,
                             sess->gsm_message.n1buf, sess->gsm_message.n2buf);
-                ogs_expect(r == OGS_OK);
-                ogs_assert(r != OGS_ERROR);
+                if (r != OGS_OK)
+                    ogs_error("nas_send_pdu_session_release_command()"
+                            " failed [%d]", r);
 
-                /* n1buf is de-allocated
-                 * in gmm_build_dl_nas_transport() */
+                /* The sender consumes both buffers even on encoding failure.
+                 * Clear the pointers to avoid freeing the buffers twice. */
                 sess->gsm_message.n1buf = NULL;
-                /* n2buf is de-allocated
-                 * in ngap_build_pdu_session_resource_modify_request() */
                 sess->gsm_message.n2buf = NULL;
 
                 AMF_SESS_CLEAR_5GSM_MESSAGE(sess);
@@ -1424,10 +1265,9 @@ void ngap_handle_initial_context_setup_failure(
         amf_gnb_t *gnb, ogs_ngap_message_t *message)
 {
     char buf[OGS_ADDRSTRLEN];
-    int i, r, old_xact_count = 0, new_xact_count = 0;
+    int i, r;
 
     ran_ue_t *ran_ue = NULL;
-    amf_ue_t *amf_ue = NULL;
 
     NGAP_UnsuccessfulOutcome_t *unsuccessfulOutcome = NULL;
     NGAP_InitialContextSetupFailure_t *InitialContextSetupFailure = NULL;
@@ -1500,33 +1340,28 @@ void ngap_handle_initial_context_setup_failure(
      * explicit release (AMF-initiated UE Context Release procedure)
      * may in principle be adopted. The RAN should ensure
      * that no hanging resources remain at the RAN.
+     *
+     * If T3550 is running, Registration accept would be sent again.
+     * amf_enter_idle_and_send_release_command() stops all the NAS timers.
+     *
+     * The SMF keeps the cause for its later messages, so pass on the one
+     * given by the gNB.
      */
-    amf_ue = amf_ue_find_by_id(ran_ue->amf_ue_id);
-    if (amf_ue) {
-        /*
-         * if T3550 is running, Registration complete will be sent.
-         * So, we need to clear all the timer at this point.
-         */
-        CLEAR_AMF_UE_ALL_TIMERS(amf_ue);
-
-        old_xact_count = amf_sess_xact_count(amf_ue);
-
-        ran_ue->deactivation.group = NGAP_Cause_PR_nas;
-        ran_ue->deactivation.cause = NGAP_CauseNas_normal_release;
-
-        amf_sbi_send_deactivate_all_sessions(
-                ran_ue, amf_ue, AMF_UPDATE_SM_CONTEXT_DEACTIVATED,
+    switch (Cause->present) {
+    case NGAP_Cause_PR_radioNetwork:
+    case NGAP_Cause_PR_transport:
+    case NGAP_Cause_PR_nas:
+    case NGAP_Cause_PR_protocol:
+    case NGAP_Cause_PR_misc:
+        amf_enter_idle_and_send_release_command(ran_ue,
                 Cause->present, (int)Cause->choice.radioNetwork);
-
-        new_xact_count = amf_sess_xact_count(amf_ue);
-    }
-
-    if (old_xact_count == new_xact_count) {
-        r = ngap_send_ran_ue_context_release_command(ran_ue,
-                NGAP_Cause_PR_nas, NGAP_CauseNas_normal_release,
-                NGAP_UE_CTX_REL_NG_CONTEXT_REMOVE, 0);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
+        break;
+    default:
+        /* The value of another group is a pointer and cannot be sent again. */
+        ogs_error("Invalid cause group [%d]", Cause->present);
+        amf_enter_idle_and_send_release_command(ran_ue,
+                NGAP_Cause_PR_nas, NGAP_CauseNas_normal_release);
+        break;
     }
 }
 
@@ -1535,7 +1370,6 @@ void ngap_handle_ue_context_modification_response(
 {
     int i;
     char buf[OGS_ADDRSTRLEN];
-    uint64_t amf_ue_ngap_id;
 
     ran_ue_t *ran_ue = NULL;
 
@@ -1574,28 +1408,16 @@ void ngap_handle_ue_context_modification_response(
     ogs_debug("    IP[%s] RAN_ID[%d]",
             OGS_ADDR(gnb->sctp.addr, buf), gnb->gnb_id);
 
-    if (AMF_UE_NGAP_ID) {
-
-        if (asn_INTEGER2uint64(AMF_UE_NGAP_ID, &amf_ue_ngap_id) != 0) {
-            ogs_warn("Invalid AMF_UE_NGAP_ID");
-        }
-
-        if (amf_ue_ngap_id > MAX_AMF_UE_NGAP_ID) {
-            ogs_warn("Overflow AMF_UE_NGAP_ID(2^40-1, 0xffffffffff) "
-                    "[0x%llx]", (long long)amf_ue_ngap_id);
-        }
-
-        ran_ue = ran_ue_find_by_amf_ue_ngap_id(amf_ue_ngap_id);
-        if (!ran_ue)
-            ogs_warn("No RAN UE Context : AMF_UE_NGAP_ID[%lld]",
-                    (long long)amf_ue_ngap_id);
-
-    } else if (RAN_UE_NGAP_ID) {
-        ran_ue = ran_ue_find_by_ran_ue_ngap_id(gnb, *RAN_UE_NGAP_ID);
-        if (!ran_ue)
-            ogs_warn("No RAN UE Context : RAN_UE_NGAP_ID[%d]",
-                    (int)*RAN_UE_NGAP_ID);
+    ran_ue = ngap_find_ran_ue_by_message_ue_ids(
+            gnb, AMF_UE_NGAP_ID, RAN_UE_NGAP_ID);
+    if (!ran_ue) {
+        ogs_warn("%s: Failed to find RAN UE by NGAP UE IDs", __func__);
+        return;
     }
+
+    ogs_debug("    RAN_UE_NGAP_ID[%lld] AMF_UE_NGAP_ID[%lld]",
+            (long long)ran_ue->ran_ue_ngap_id,
+            (long long)ran_ue->amf_ue_ngap_id);
 }
 
 void ngap_handle_ue_context_modification_failure(
@@ -1603,7 +1425,6 @@ void ngap_handle_ue_context_modification_failure(
 {
     int i;
     char buf[OGS_ADDRSTRLEN];
-    uint64_t amf_ue_ngap_id;
 
     ran_ue_t *ran_ue = NULL;
 
@@ -1646,36 +1467,16 @@ void ngap_handle_ue_context_modification_failure(
     ogs_warn("    IP[%s] RAN_ID[%d]",
             OGS_ADDR(gnb->sctp.addr, buf), gnb->gnb_id);
 
-    if (AMF_UE_NGAP_ID) {
-
-        if (asn_INTEGER2uint64(AMF_UE_NGAP_ID, &amf_ue_ngap_id) != 0) {
-            ogs_warn("Invalid AMF_UE_NGAP_ID");
-        }
-
-        if (amf_ue_ngap_id > MAX_AMF_UE_NGAP_ID) {
-            ogs_warn("Overflow AMF_UE_NGAP_ID(2^40-1, 0xffffffffff) "
-                    "[0x%llx]", (long long)amf_ue_ngap_id);
-        }
-
-        ran_ue = ran_ue_find_by_amf_ue_ngap_id(amf_ue_ngap_id);
-        if (!ran_ue)
-            ogs_warn("No RAN UE Context : AMF_UE_NGAP_ID[%lld]",
-                    (long long)amf_ue_ngap_id);
-        else
-            ogs_warn("    RAN_UE_NGAP_ID[%lld] AMF_UE_NGAP_ID[%lld]",
-                    (long long)ran_ue->ran_ue_ngap_id,
-                    (long long)ran_ue->amf_ue_ngap_id);
-
-    } else if (RAN_UE_NGAP_ID) {
-        ran_ue = ran_ue_find_by_ran_ue_ngap_id(gnb, *RAN_UE_NGAP_ID);
-        if (!ran_ue)
-            ogs_warn("No RAN UE Context : RAN_UE_NGAP_ID[%d]",
-                    (int)*RAN_UE_NGAP_ID);
-        else
-            ogs_warn("    RAN_UE_NGAP_ID[%lld] AMF_UE_NGAP_ID[%lld]",
-                    (long long)ran_ue->ran_ue_ngap_id,
-                    (long long)ran_ue->amf_ue_ngap_id);
+    ran_ue = ngap_find_ran_ue_by_message_ue_ids(
+            gnb, AMF_UE_NGAP_ID, RAN_UE_NGAP_ID);
+    if (!ran_ue) {
+        ogs_warn("%s: Failed to find RAN UE by NGAP UE IDs", __func__);
+        return;
     }
+
+    ogs_warn("    RAN_UE_NGAP_ID[%lld] AMF_UE_NGAP_ID[%lld]",
+            (long long)ran_ue->ran_ue_ngap_id,
+            (long long)ran_ue->amf_ue_ngap_id);
 
     if (Cause) {
         ogs_warn("    Cause[Group:%d Cause:%d]",
@@ -1692,8 +1493,6 @@ void ngap_handle_ue_context_release_request(
     uint64_t amf_ue_ngap_id;
 
     ran_ue_t *ran_ue = NULL;
-    amf_ue_t *amf_ue = NULL;
-    amf_sess_t *sess = NULL;
 
     NGAP_InitiatingMessage_t *initiatingMessage = NULL;
     NGAP_UEContextReleaseRequest_t *UEContextReleaseRequest = NULL;
@@ -1701,8 +1500,6 @@ void ngap_handle_ue_context_release_request(
     NGAP_UEContextReleaseRequest_IEs_t *ie = NULL;
     NGAP_RAN_UE_NGAP_ID_t *RAN_UE_NGAP_ID = NULL;
     NGAP_AMF_UE_NGAP_ID_t *AMF_UE_NGAP_ID = NULL;
-    NGAP_PDUSessionResourceListCxtRelReq_t *PDUSessionList = NULL;
-    NGAP_PDUSessionResourceItemCxtRelReq_t *PDUSessionItem = NULL;
     NGAP_Cause_t *Cause = NULL;
 
     ogs_assert(gnb);
@@ -1724,9 +1521,6 @@ void ngap_handle_ue_context_release_request(
             break;
         case NGAP_ProtocolIE_ID_id_AMF_UE_NGAP_ID:
             AMF_UE_NGAP_ID = ie->value.choice.AMF_UE_NGAP_ID;
-            break;
-        case NGAP_ProtocolIE_ID_id_PDUSessionResourceListCxtRelReq:
-            PDUSessionList = ie->value.choice.PDUSessionResourceListCxtRelReq;
             break;
         case NGAP_ProtocolIE_ID_id_Cause:
             Cause = ie->value.choice.Cause;
@@ -1810,6 +1604,10 @@ void ngap_handle_ue_context_release_request(
         return;
     }
 
+    /*
+     * TS 38.413 10.6: the AMF UE NGAP ID is known, but the RAN UE NGAP ID
+     * differs from the stored one. Return the received IDs to the gNB.
+     */
     if (ran_ue->ran_ue_ngap_id != *RAN_UE_NGAP_ID) {
         ogs_error("Invalid RAN_UE_NGAP_ID[%lld] for "
                 "AMF_UE_NGAP_ID[%lld] [expected:%lld]",
@@ -1819,7 +1617,7 @@ void ngap_handle_ue_context_release_request(
         r = ngap_send_error_indication(
                 gnb, (uint64_t *)RAN_UE_NGAP_ID, &amf_ue_ngap_id,
                 NGAP_Cause_PR_radioNetwork,
-                NGAP_CauseRadioNetwork_unknown_local_UE_NGAP_ID);
+                NGAP_CauseRadioNetwork_inconsistent_remote_UE_NGAP_ID);
         ogs_expect(r == OGS_OK);
         ogs_assert(r != OGS_ERROR);
         return;
@@ -1861,69 +1659,14 @@ void ngap_handle_ue_context_release_request(
         return;
     }
 
-    amf_ue = amf_ue_find_by_id(ran_ue->amf_ue_id);
-    if (!amf_ue) {
-        ogs_error("Cannot find AMF-UE Context [%lld]",
-                (long long)amf_ue_ngap_id);
-        r = ngap_send_ran_ue_context_release_command(ran_ue,
-                Cause->present, (int)Cause->choice.radioNetwork,
-                NGAP_UE_CTX_REL_NG_CONTEXT_REMOVE, 0);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-    } else {
-        int xact_count = amf_sess_xact_count(amf_ue);
-
-        ran_ue->deactivation.group = Cause->present;
-        ran_ue->deactivation.cause = (int)Cause->choice.radioNetwork;
-
-        if (!PDUSessionList) {
-            amf_sbi_send_deactivate_all_sessions(
-                    ran_ue, amf_ue, AMF_UPDATE_SM_CONTEXT_DEACTIVATED,
-                    Cause->present, (int)Cause->choice.radioNetwork);
-        } else {
-            for (i = 0; i < OGS_ASN_LIST_COUNT(PDUSessionList); i++) {
-                PDUSessionItem = (NGAP_PDUSessionResourceItemCxtRelReq_t *)
-                    OGS_ASN_LIST_GET(PDUSessionList, i);
-
-                if (!PDUSessionItem) {
-                    ogs_error("No PDUSessionResourceSetupItemSURes");
-                    r = ngap_send_error_indication2(
-                            ran_ue, NGAP_Cause_PR_protocol,
-                            NGAP_CauseProtocol_semantic_error);
-                    ogs_expect(r == OGS_OK);
-                    ogs_assert(r != OGS_ERROR);
-                    return;
-                }
-
-                if (PDUSessionItem->pDUSessionID ==
-                        OGS_NAS_PDU_SESSION_IDENTITY_UNASSIGNED) {
-                    ogs_error("PDU Session Identity is unassigned");
-                    r = ngap_send_error_indication2(
-                            ran_ue, NGAP_Cause_PR_protocol,
-                            NGAP_CauseProtocol_semantic_error);
-                    ogs_expect(r == OGS_OK);
-                    ogs_assert(r != OGS_ERROR);
-                    return;
-                }
-
-                sess = amf_sess_find_by_psi(amf_ue,
-                        PDUSessionItem->pDUSessionID);
-                if (SESSION_CONTEXT_IN_SMF(sess)) {
-                    amf_sbi_send_deactivate_session(
-                            ran_ue, sess, AMF_UPDATE_SM_CONTEXT_DEACTIVATED,
-                            Cause->present, (int)Cause->choice.radioNetwork);
-                }
-            }
-        }
- 
-        if (amf_sess_xact_count(amf_ue) == xact_count) {
-            r = ngap_send_ran_ue_context_release_command(ran_ue,
-                    Cause->present, (int)Cause->choice.radioNetwork,
-                    NGAP_UE_CTX_REL_NG_REMOVE_AND_UNLINK, 0);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
-        }
-    }
+    /*
+     * TS 38.413 8.3.2: release the requested logical NG connection.
+     *
+     * The list of PDU sessions in the request is not used. The UE goes to
+     * CM-IDLE, so every session is deactivated.
+     */
+    amf_enter_idle_and_send_release_command(ran_ue,
+            Cause->present, (int)Cause->choice.radioNetwork);
 }
 
 void ngap_handle_ue_context_release_complete(
@@ -2066,20 +1809,17 @@ void ngap_handle_ue_context_release_action(ran_ue_t *ran_ue)
     if (amf_ue) {
         ogs_info("    SUCI[%s]", amf_ue->suci ? amf_ue->suci : "Unknown");
 
-        /*
-         * An assert occurs when a NAS message retransmission occurs.
-         *
-         * Because there is no `ran_ue` context.
-         *
-         * Therefore, before removing `ran_ue`, all Timers must be stopped
-         * to prevent retransmission of NAS messages.
-         */
-        CLEAR_AMF_UE_ALL_TIMERS(amf_ue);
+        /* Keep NAS timers on the serving connection when a target is removed. */
+        if (amf_ue->ran_ue_id == ran_ue->id)
+            CLEAR_AMF_UE_ALL_TIMERS(amf_ue);
     }
 
     switch (ran_ue->ue_ctx_rel_action) {
+    case NGAP_UE_CTX_REL_NG_HOLDING:
     case NGAP_UE_CTX_REL_NG_CONTEXT_REMOVE:
         ogs_debug("    Action: NG context remove");
+        amf_sbi_send_deactivate_stale_user_plane(ran_ue);
+        source_ue_deassociate_target_ue(ran_ue);
         ran_ue_remove(ran_ue);
         break;
     case NGAP_UE_CTX_REL_NG_REMOVE_AND_UNLINK:
@@ -2260,12 +2000,9 @@ void ngap_handle_pdu_session_resource_setup_response(
         ogs_error("PDUSessionResourceSetupResponse on stale NG context "
                 "[AMF_UE_NGAP_ID:%lld] - sending UEContextReleaseCommand",
                 (long long)ran_ue->amf_ue_ngap_id);
-        r = ngap_send_ran_ue_context_release_command(ran_ue,
+        amf_enter_idle_and_send_release_command(ran_ue,
                 NGAP_Cause_PR_radioNetwork,
-                NGAP_CauseRadioNetwork_unspecified,
-                NGAP_UE_CTX_REL_NG_CONTEXT_REMOVE, 0);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
+                NGAP_CauseRadioNetwork_unspecified);
         return;
     }
 
@@ -2313,7 +2050,7 @@ void ngap_handle_pdu_session_resource_setup_response(
             }
 
             if (PDUSessionItem->pDUSessionID ==
-                    OGS_NAS_PDU_SESSION_IDENTITY_UNASSIGNED) {
+                    OGS_PDU_SESSION_ID_UNASSIGNED) {
                 ogs_error("PDU Session Identity is unassigned");
                 r = ngap_send_error_indication2(
                         ran_ue,
@@ -2347,6 +2084,18 @@ void ngap_handle_pdu_session_resource_setup_response(
                 return;
             }
 
+            /*
+             * TS 38.413 8.2.1.2 and 10.4: the item answers a PDU SESSION
+             * RESOURCE SETUP REQUEST for this session. Without one,
+             * ignore it.
+             */
+            if (sess->pdu_session_resource_setup_request_pending == false) {
+                ogs_error("No PDUSessionResourceSetupRequest to answer "
+                        "[PSI:%d]", sess->psi);
+                continue;
+            }
+            sess->pdu_session_resource_setup_request_pending = false;
+
             ogs_debug("    SUPI[%s] PSI[%d] OLD ACTIVATED[0x%x]",
                     amf_ue->supi, sess->psi, ran_ue->psimask.activated);
             ran_ue->psimask.activated |= ((1 << sess->psi));
@@ -2362,10 +2111,10 @@ void ngap_handle_pdu_session_resource_setup_response(
                     OpenAPI_service_name_nsmf_pdusession, NULL,
                     amf_nsmf_pdusession_build_update_sm_context,
                     ran_ue, sess, AMF_UPDATE_SM_CONTEXT_ACTIVATED, &param);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
-
             ogs_pkbuf_free(param.n2smbuf);
+            if (r != OGS_OK)
+                ogs_error("[%s:%d] Failed to send PDU session setup response "
+                        "to SMF [%d]", amf_ue->supi, sess->psi, r);
         }
     } else if (PDUSessionFailedList) {
         for (i = 0; i < OGS_ASN_LIST_COUNT(PDUSessionFailedList); i++) {
@@ -2400,7 +2149,7 @@ void ngap_handle_pdu_session_resource_setup_response(
             }
 
             if (PDUSessionFailedItem->pDUSessionID ==
-                    OGS_NAS_PDU_SESSION_IDENTITY_UNASSIGNED) {
+                    OGS_PDU_SESSION_ID_UNASSIGNED) {
                 ogs_error("PDU Session Identity is unassigned");
                 r = ngap_send_error_indication2(
                         ran_ue,
@@ -2435,6 +2184,13 @@ void ngap_handle_pdu_session_resource_setup_response(
                 ogs_assert(r != OGS_ERROR);
                 return;
             }
+
+            if (sess->pdu_session_resource_setup_request_pending == false) {
+                ogs_error("No PDUSessionResourceSetupRequest to answer "
+                        "[PSI:%d]", sess->psi);
+                continue;
+            }
+            sess->pdu_session_resource_setup_request_pending = false;
 
             /*
              * TS23.502
@@ -2481,17 +2237,14 @@ void ngap_handle_pdu_session_resource_setup_response(
             param.n2SmInfoType = OpenAPI_n2_sm_info_type_PDU_RES_SETUP_FAIL;
             ogs_pkbuf_put_data(param.n2smbuf, transfer->buf, transfer->size);
 
-            ran_ue->deactivation.group = NGAP_Cause_PR_nas;
-            ran_ue->deactivation.cause = NGAP_CauseNas_normal_release;
-
             r = amf_sess_sbi_discover_and_send(
                     OpenAPI_service_name_nsmf_pdusession, NULL,
                     amf_nsmf_pdusession_build_update_sm_context,
                     ran_ue, sess, AMF_UPDATE_SM_CONTEXT_SETUP_FAIL, &param);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
-
             ogs_pkbuf_free(param.n2smbuf);
+            if (r != OGS_OK)
+                ogs_error("[%s:%d] Failed to send PDU session setup failure "
+                        "to SMF [%d]", amf_ue->supi, sess->psi, r);
         }
     } else {
         ogs_error("No PDUSessionResourceList");
@@ -2575,12 +2328,9 @@ void ngap_handle_pdu_session_resource_modify_response(
         ogs_error("PDUSessionResourceModifyResponse on stale NG context "
                 "[AMF_UE_NGAP_ID:%lld] - sending UEContextReleaseCommand",
                 (long long)ran_ue->amf_ue_ngap_id);
-        r = ngap_send_ran_ue_context_release_command(ran_ue,
+        amf_enter_idle_and_send_release_command(ran_ue,
                 NGAP_Cause_PR_radioNetwork,
-                NGAP_CauseRadioNetwork_unspecified,
-                NGAP_UE_CTX_REL_NG_CONTEXT_REMOVE, 0);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
+                NGAP_CauseRadioNetwork_unspecified);
         return;
     }
 
@@ -2618,7 +2368,7 @@ void ngap_handle_pdu_session_resource_modify_response(
         }
 
         if (PDUSessionItem->pDUSessionID ==
-                OGS_NAS_PDU_SESSION_IDENTITY_UNASSIGNED) {
+                OGS_PDU_SESSION_ID_UNASSIGNED) {
             ogs_error("PDU Session Identity is unassigned");
             r = ngap_send_error_indication2(ran_ue,
                     NGAP_Cause_PR_protocol, NGAP_CauseProtocol_semantic_error);
@@ -2660,10 +2410,10 @@ void ngap_handle_pdu_session_resource_modify_response(
                 OpenAPI_service_name_nsmf_pdusession, NULL,
                 amf_nsmf_pdusession_build_update_sm_context,
                 ran_ue, sess, AMF_UPDATE_SM_CONTEXT_MODIFIED, &param);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-
         ogs_pkbuf_free(param.n2smbuf);
+        if (r != OGS_OK)
+            ogs_error("[%s:%d] Failed to send PDU session modify response "
+                    "to SMF [%d]", amf_ue->supi, sess->psi, r);
     }
 }
 
@@ -2741,12 +2491,9 @@ void ngap_handle_pdu_session_resource_release_response(
         ogs_error("PDUSessionResourceReleaseResponse on stale NG context "
                 "[AMF_UE_NGAP_ID:%lld] - sending UEContextReleaseCommand",
                 (long long)ran_ue->amf_ue_ngap_id);
-        r = ngap_send_ran_ue_context_release_command(ran_ue,
+        amf_enter_idle_and_send_release_command(ran_ue,
                 NGAP_Cause_PR_radioNetwork,
-                NGAP_CauseRadioNetwork_unspecified,
-                NGAP_UE_CTX_REL_NG_CONTEXT_REMOVE, 0);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
+                NGAP_CauseRadioNetwork_unspecified);
         return;
     }
 
@@ -2784,7 +2531,7 @@ void ngap_handle_pdu_session_resource_release_response(
         }
 
         if (PDUSessionItem->pDUSessionID ==
-                OGS_NAS_PDU_SESSION_IDENTITY_UNASSIGNED) {
+                OGS_PDU_SESSION_ID_UNASSIGNED) {
             ogs_error("PDU Session Identity is unassigned");
             r = ngap_send_error_indication2(ran_ue,
                     NGAP_Cause_PR_protocol, NGAP_CauseProtocol_semantic_error);
@@ -2826,12 +2573,14 @@ void ngap_handle_pdu_session_resource_release_response(
                 OpenAPI_service_name_nsmf_pdusession, NULL,
                 amf_nsmf_pdusession_build_update_sm_context,
                 ran_ue, sess, AMF_UPDATE_SM_CONTEXT_N2_RELEASED, &param);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-
         ogs_pkbuf_free(param.n2smbuf);
+        if (r != OGS_OK) {
+            ogs_error("[%s:%d] Failed to send PDU session release response "
+                    "to SMF [%d]", amf_ue->supi, sess->psi, r);
+            continue;
+        }
 
-        sess->pdu_session_resource_release_response_received = true;
+        sess->pdu_session_resource_release_complete = true;
         if (sess->pdu_session_release_complete_received == true)
             CLEAR_SESSION_CONTEXT(sess);
     }
@@ -2886,6 +2635,8 @@ void ngap_handle_uplink_ran_configuration_transfer(
 
         amf_gnb_t *target_gnb = NULL;
         uint32_t target_gnb_id, source_gnb_id;
+        uint8_t source_gnb_id_length, target_gnb_id_length;
+        ogs_plmn_id_t target_plmn_id;
         ogs_5gs_tai_t target_tai, source_tai;
 
         targetRANNodeID = SONConfigurationTransfer->targetRANNodeID_SON;
@@ -2921,6 +2672,21 @@ void ngap_handle_uplink_ran_configuration_transfer(
             return;
         }
 
+        if (!gnb_id_length_from_global_gnb_id(
+                    targetGlobalGNB_ID, &target_gnb_id_length) ||
+                !targetGlobalGNB_ID->pLMNIdentity.buf ||
+                targetGlobalGNB_ID->pLMNIdentity.size !=
+                    sizeof(target_plmn_id)) {
+            ogs_error("Invalid targetGlobalGNB_ID");
+            r = ngap_send_error_indication(gnb, NULL, NULL,
+                    NGAP_Cause_PR_protocol, NGAP_CauseProtocol_semantic_error);
+            if (r != OGS_OK)
+                ogs_error("ngap_send_error_indication() failed [%d]", r);
+            return;
+        }
+        memcpy(&target_plmn_id, targetGlobalGNB_ID->pLMNIdentity.buf,
+                sizeof(target_plmn_id));
+
         ogs_ngap_GNB_ID_to_uint32(targetGlobalGNB_ID->gNB_ID, &target_gnb_id);
         ogs_ngap_ASN_to_5gs_tai(targetRANNodeID->selectedTAI, &target_tai);
 
@@ -2948,16 +2714,44 @@ void ngap_handle_uplink_ran_configuration_transfer(
         }
 
         sourceGlobalGNB_ID = sourceGlobalRANNodeID->choice.globalGNB_ID;
-        if (!sourceGlobalGNB_ID || !sourceGlobalGNB_ID->gNB_ID) {
-            ogs_error("No sourceGlobalGNB_ID");
+        if (!sourceGlobalGNB_ID || !sourceGlobalGNB_ID->gNB_ID ||
+                !gnb_id_length_from_global_gnb_id(
+                    sourceGlobalGNB_ID, &source_gnb_id_length)) {
+            ogs_error("Invalid sourceGlobalGNB_ID");
             r = ngap_send_error_indication(gnb, NULL, NULL,
                     NGAP_Cause_PR_protocol, NGAP_CauseProtocol_semantic_error);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
+            if (r != OGS_OK)
+                ogs_error("ngap_send_error_indication() failed [%d]", r);
             return;
         }
 
         ogs_ngap_GNB_ID_to_uint32(sourceGlobalGNB_ID->gNB_ID, &source_gnb_id);
+
+        /* TS 38.413 8.8.1.2: preserve the origin of the relayed SON
+         * information by binding its source ID to the sending association. */
+        if (!gnb->gnb_id_presence || source_gnb_id != gnb->gnb_id ||
+                source_gnb_id_length != gnb->gnb_id_length ||
+                !sourceGlobalGNB_ID->pLMNIdentity.buf ||
+                sourceGlobalGNB_ID->pLMNIdentity.size != sizeof(gnb->plmn_id) ||
+                memcmp(sourceGlobalGNB_ID->pLMNIdentity.buf,
+                    &gnb->plmn_id, sizeof(gnb->plmn_id)) != 0) {
+            ogs_error("Source Global gNB ID mismatch: "
+                    "received GNB_ID[0x%x:%d] PLMN[0x%06x] "
+                    "registered GNB_ID[0x%x:%d] PLMN[0x%06x]",
+                    source_gnb_id, source_gnb_id_length,
+                    sourceGlobalGNB_ID->pLMNIdentity.buf &&
+                    sourceGlobalGNB_ID->pLMNIdentity.size ==
+                        sizeof(gnb->plmn_id) ?
+                        ogs_plmn_id_hexdump(
+                            sourceGlobalGNB_ID->pLMNIdentity.buf) : 0,
+                    gnb->gnb_id, gnb->gnb_id_length,
+                    ogs_plmn_id_hexdump(&gnb->plmn_id));
+            r = ngap_send_error_indication(gnb, NULL, NULL,
+                    NGAP_Cause_PR_protocol, NGAP_CauseProtocol_semantic_error);
+            if (r != OGS_OK)
+                ogs_error("ngap_send_error_indication() failed [%d]", r);
+            return;
+        }
         ogs_ngap_ASN_to_5gs_tai(sourceRANNodeID->selectedTAI, &source_tai);
 
         ogs_debug("    Target : GNB_ID[0x%x], TAC[%d]",
@@ -2965,10 +2759,13 @@ void ngap_handle_uplink_ran_configuration_transfer(
         ogs_debug("    Source : GNB_ID[0x%x], TAC[%d]",
                 source_gnb_id, source_tai.tac.v);
 
-        target_gnb = amf_gnb_find_by_gnb_id(target_gnb_id);
+        target_gnb = amf_gnb_find_by_gnb_id(
+                &target_plmn_id, target_gnb_id, target_gnb_id_length);
         if (!target_gnb) {
             ogs_error("Uplink RAN configuration transfer : "
-                    "cannot find target gNB-id[0x%x]", target_gnb_id);
+                    "cannot find target gNB-id[0x%x:%d] PLMN[0x%06x]",
+                    target_gnb_id, target_gnb_id_length,
+                    ogs_plmn_id_hexdump(&target_plmn_id));
             r = ngap_send_error_indication(gnb, NULL, NULL,
                     NGAP_Cause_PR_protocol, NGAP_CauseProtocol_semantic_error);
             ogs_expect(r == OGS_OK);
@@ -2989,6 +2786,7 @@ void ngap_handle_path_switch_request(
 {
     char buf[OGS_ADDRSTRLEN];
     int i, r;
+    bool smf_update_sent = false;
 
     amf_ue_t *amf_ue = NULL;
     ran_ue_t *ran_ue = NULL;
@@ -3099,12 +2897,23 @@ void ngap_handle_path_switch_request(
         return;
     }
 
+    if (!PDUSessionResourceToBeSwitchedDLList) {
+        ogs_error("No PDUSessionResourceToBeSwitchedDLList");
+        r = ngap_send_error_indication(gnb,
+                (uint64_t *)RAN_UE_NGAP_ID, &amf_ue_ngap_id,
+                NGAP_Cause_PR_protocol, NGAP_CauseProtocol_semantic_error);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return;
+    }
+
     ran_ue = ran_ue_find_by_amf_ue_ngap_id(amf_ue_ngap_id);
     if (!ran_ue) {
         ogs_error("No RAN UE Context : AMF_UE_NGAP_ID[%lld]",
                 (long long)amf_ue_ngap_id);
-        r = ngap_send_error_indication(
-                gnb, (uint64_t *)RAN_UE_NGAP_ID, &amf_ue_ngap_id,
+        r = ngap_send_path_switch_failure(
+                gnb, *RAN_UE_NGAP_ID, amf_ue_ngap_id,
+                PDUSessionResourceToBeSwitchedDLList,
                 NGAP_Cause_PR_radioNetwork,
                 NGAP_CauseRadioNetwork_unknown_local_UE_NGAP_ID);
         ogs_expect(r == OGS_OK);
@@ -3116,10 +2925,46 @@ void ngap_handle_path_switch_request(
     if (!amf_ue) {
         ogs_error("Cannot find AMF-UE Context [%lld]",
                 (long long)amf_ue_ngap_id);
-        r = ngap_send_error_indication(
-                gnb, &ran_ue->ran_ue_ngap_id, &ran_ue->amf_ue_ngap_id,
+        r = ngap_send_path_switch_failure(
+                gnb, *RAN_UE_NGAP_ID, amf_ue_ngap_id,
+                PDUSessionResourceToBeSwitchedDLList,
                 NGAP_Cause_PR_radioNetwork,
                 NGAP_CauseRadioNetwork_unknown_local_UE_NGAP_ID);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return;
+    }
+
+    /* TS 38.413 10.4: only the UE's serving NG context is switched */
+    if (amf_ue->ran_ue_id != ran_ue->id) {
+        ogs_error("Inactive NG context for path switch "
+                "[AMF_UE_NGAP_ID:%lld]", (long long)amf_ue_ngap_id);
+        r = ngap_send_path_switch_failure(
+                gnb, *RAN_UE_NGAP_ID, amf_ue_ngap_id,
+                PDUSessionResourceToBeSwitchedDLList,
+                NGAP_Cause_PR_protocol,
+                NGAP_CauseProtocol_message_not_compatible_with_receiver_state);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return;
+    }
+
+    /*
+     * amf_sbi_send_deactivate_all_ue_in_gnb() removes every RAN UE before
+     * its gNB is freed, so this is not expected. Check it anyway, because
+     * ran_ue_switch_to_gnb() requires the source gNB.
+     */
+    if (!amf_gnb_find_by_id(ran_ue->gnb_id)) {
+        ogs_error("[%d] gNB has already been removed : "
+                "RAN_UE_NGAP_ID[%lld] AMF_UE_NGAP_ID[%lld]",
+                ran_ue->gnb_id,
+                (long long)ran_ue->ran_ue_ngap_id,
+                (long long)ran_ue->amf_ue_ngap_id);
+        r = ngap_send_path_switch_failure(
+                gnb, *RAN_UE_NGAP_ID, amf_ue_ngap_id,
+                PDUSessionResourceToBeSwitchedDLList,
+                NGAP_Cause_PR_protocol,
+                NGAP_CauseProtocol_message_not_compatible_with_receiver_state);
         ogs_expect(r == OGS_OK);
         ogs_assert(r != OGS_ERROR);
         return;
@@ -3165,20 +3010,11 @@ void ngap_handle_path_switch_request(
         return;
     }
 
-    if (!PDUSessionResourceToBeSwitchedDLList) {
-        ogs_error("No PDUSessionResourceToBeSwitchedDLList");
-        r = ngap_send_error_indication(gnb,
-                (uint64_t *)RAN_UE_NGAP_ID, &amf_ue_ngap_id,
-                NGAP_Cause_PR_protocol, NGAP_CauseProtocol_semantic_error);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
     if (!SECURITY_CONTEXT_IS_VALID(amf_ue)) {
         ogs_error("No Security Context");
-        r = ngap_send_error_indication(gnb,
-                (uint64_t *)RAN_UE_NGAP_ID, &amf_ue_ngap_id,
+        r = ngap_send_path_switch_failure(
+                gnb, *RAN_UE_NGAP_ID, amf_ue_ngap_id,
+                PDUSessionResourceToBeSwitchedDLList,
                 NGAP_Cause_PR_nas, NGAP_CauseNas_authentication_failure);
         ogs_expect(r == OGS_OK);
         ogs_assert(r != OGS_ERROR);
@@ -3330,6 +3166,7 @@ void ngap_handle_path_switch_request(
     memcpy(&amf_ue->nr_tai, &ran_ue->saved.nr_tai, sizeof(ogs_5gs_tai_t));
     memcpy(&amf_ue->nr_cgi, &ran_ue->saved.nr_cgi, sizeof(ogs_nr_cgi_t));
     amf_ue->nr_cgi_gnb_id_length = ran_ue->saved.nr_cgi_gnb_id_length;
+    amf_ue->ue_location_timestamp = ogs_time_now();
 
     ogs_info("    [NEW] TAC[%d] CellID[0x%llx]",
         amf_ue->nr_tai.tac.v, (long long)amf_ue->nr_cgi.cell_id);
@@ -3377,7 +3214,7 @@ void ngap_handle_path_switch_request(
         }
 
         if (PDUSessionItem->pDUSessionID ==
-                OGS_NAS_PDU_SESSION_IDENTITY_UNASSIGNED) {
+                OGS_PDU_SESSION_ID_UNASSIGNED) {
             ogs_error("PDU Session Identity is unassigned");
             r = ngap_send_error_indication2(ran_ue,
                     NGAP_Cause_PR_protocol, NGAP_CauseProtocol_semantic_error);
@@ -3413,6 +3250,11 @@ void ngap_handle_path_switch_request(
         param.n2smbuf = ogs_pkbuf_alloc(NULL, OGS_MAX_SDU_LEN);
         ogs_assert(param.n2smbuf);
         param.n2SmInfoType = OpenAPI_n2_sm_info_type_PATH_SWITCH_REQ;
+        /* 3GPP TS 23.502 Figure 4.9.1.2.2-1 step 2:
+         * Report the cell the UE has arrived on. amf_ue->nr_cgi was copied
+         * from the Path Switch Request's User Location Information above, so
+         * this is the target cell and not the one the UE has just left. */
+        param.ue_location = true;
         ogs_pkbuf_put_data(param.n2smbuf, transfer->buf, transfer->size);
 
         r = amf_sess_sbi_discover_and_send(
@@ -3420,11 +3262,17 @@ void ngap_handle_path_switch_request(
                 amf_nsmf_pdusession_build_update_sm_context,
                 ran_ue, sess,
                 AMF_UPDATE_SM_CONTEXT_PATH_SWITCH_REQUEST, &param);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-
         ogs_pkbuf_free(param.n2smbuf);
+        if (r == OGS_OK)
+            smf_update_sent = true;
+        else
+            ogs_error("[%s:%d] Failed to send Path Switch Request "
+                    "to SMF [%d]", amf_ue->supi, sess->psi, r);
     }
+
+    /* Advance the Next Hop only if an SMF reply can continue this procedure. */
+    if (!smf_update_sent)
+        return;
 
     /*
      * Update Security Context (NextHop)
@@ -3444,13 +3292,15 @@ void ngap_handle_handover_required(
 {
     char buf[OGS_ADDRSTRLEN];
     int i, r;
+    bool smf_update_sent = false;
 
     amf_ue_t *amf_ue = NULL;
     ran_ue_t *source_ue = NULL, *target_ue = NULL;
-    uint64_t amf_ue_ngap_id;
 
     amf_gnb_t *target_gnb = NULL;
     uint32_t target_gnb_id;
+    uint8_t target_gnb_id_length;
+    ogs_plmn_id_t target_plmn_id;
 
     NGAP_InitiatingMessage_t *initiatingMessage = NULL;
     NGAP_HandoverRequired_t *HandoverRequired = NULL;
@@ -3516,59 +3366,10 @@ void ngap_handle_handover_required(
     ogs_debug("    IP[%s] RAN_ID[%d]",
             OGS_ADDR(gnb->sctp.addr, buf), gnb->gnb_id);
 
-    if (!AMF_UE_NGAP_ID) {
-        ogs_error("No AMF_UE_NGAP_ID");
-        r = ngap_send_error_indication(gnb, (uint64_t *)RAN_UE_NGAP_ID, NULL,
-                NGAP_Cause_PR_protocol, NGAP_CauseProtocol_semantic_error);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    if (asn_INTEGER2uint64(AMF_UE_NGAP_ID, &amf_ue_ngap_id) != 0) {
-        ogs_error("Invalid AMF_UE_NGAP_ID");
-        r = ngap_send_error_indication(gnb, (uint64_t *)RAN_UE_NGAP_ID, NULL,
-                NGAP_Cause_PR_protocol, NGAP_CauseProtocol_semantic_error);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    if (amf_ue_ngap_id > MAX_AMF_UE_NGAP_ID) {
-        ogs_error("Overflow AMF_UE_NGAP_ID(2^40-1, 0xffffffffff) [0x%llx]",
-                (long long)amf_ue_ngap_id);
-        r = ngap_send_error_indication(gnb, (uint64_t *)RAN_UE_NGAP_ID, NULL,
-                NGAP_Cause_PR_protocol, NGAP_CauseProtocol_semantic_error);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    source_ue = ran_ue_find_by_amf_ue_ngap_id(amf_ue_ngap_id);
+    source_ue = ngap_find_ran_ue_by_message_ue_ids(
+            gnb, AMF_UE_NGAP_ID, RAN_UE_NGAP_ID);
     if (!source_ue) {
-        ogs_error("No RAN UE Context : AMF_UE_NGAP_ID[%lld]",
-                (long long)amf_ue_ngap_id);
-        r = ngap_send_error_indication(
-                gnb, (uint64_t *)RAN_UE_NGAP_ID, &amf_ue_ngap_id,
-                NGAP_Cause_PR_radioNetwork,
-                NGAP_CauseRadioNetwork_unknown_local_UE_NGAP_ID);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    if (source_ue->gnb_id != gnb->id) {
-        ogs_error("AMF_UE_NGAP_ID[%lld] does not belong to this gNB "
-                "[UE:gNB-ID:%llu, Message:gNB-ID:%llu]",
-                (long long)amf_ue_ngap_id,
-                (unsigned long long)source_ue->gnb_id,
-                (unsigned long long)gnb->id);
-        r = ngap_send_error_indication(
-                gnb, (uint64_t *)RAN_UE_NGAP_ID, &amf_ue_ngap_id,
-                NGAP_Cause_PR_radioNetwork,
-                NGAP_CauseRadioNetwork_unknown_local_UE_NGAP_ID);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
+        ogs_warn("%s: Failed to find RAN UE by NGAP UE IDs", __func__);
         return;
     }
 
@@ -3579,7 +3380,7 @@ void ngap_handle_handover_required(
     amf_ue = amf_ue_find_by_id(source_ue->amf_ue_id);
     if (!amf_ue) {
         ogs_error("Cannot find AMF-UE Context [%lld]",
-                (long long)amf_ue_ngap_id);
+                (long long)source_ue->amf_ue_ngap_id);
         r = ngap_send_error_indication(
                 gnb, &source_ue->ran_ue_ngap_id, &source_ue->amf_ue_ngap_id,
                 NGAP_Cause_PR_radioNetwork,
@@ -3664,11 +3465,28 @@ void ngap_handle_handover_required(
         return;
     }
 
+    if (!gnb_id_length_from_global_gnb_id(
+                globalGNB_ID, &target_gnb_id_length) ||
+            !globalGNB_ID->pLMNIdentity.buf ||
+            globalGNB_ID->pLMNIdentity.size != sizeof(target_plmn_id)) {
+        ogs_error("Invalid target Global gNB ID");
+        r = ngap_send_error_indication2(source_ue,
+                NGAP_Cause_PR_protocol, NGAP_CauseProtocol_semantic_error);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return;
+    }
+    memcpy(&target_plmn_id, globalGNB_ID->pLMNIdentity.buf,
+            sizeof(target_plmn_id));
+
     ogs_ngap_GNB_ID_to_uint32(globalGNB_ID->gNB_ID, &target_gnb_id);
-    target_gnb = amf_gnb_find_by_gnb_id(target_gnb_id);
+    target_gnb = amf_gnb_find_by_gnb_id(
+            &target_plmn_id, target_gnb_id, target_gnb_id_length);
     if (!target_gnb) {
-        ogs_error("Handover required : cannot find target gNB-id[0x%x]",
-                target_gnb_id);
+        ogs_error("Handover required : cannot find target "
+                "gNB-id[0x%x:%d] PLMN[0x%06x]",
+                target_gnb_id, target_gnb_id_length,
+                ogs_plmn_id_hexdump(&target_plmn_id));
         r = ngap_send_error_indication2(source_ue,
                 NGAP_Cause_PR_protocol, NGAP_CauseProtocol_semantic_error);
         ogs_expect(r == OGS_OK);
@@ -3701,6 +3519,53 @@ void ngap_handle_handover_required(
         ogs_expect(r == OGS_OK);
         ogs_assert(r != OGS_ERROR);
         return;
+    }
+
+    amf_ue->ho_attempted++;
+
+    /*
+     * Check every PSI before creating the target or sending PREPARING.
+     * Rejecting a later PSI after sending the first request would leave
+     * the SMF preparing a handover with no target left to cancel it.
+     */
+    for (i = 0; i < OGS_ASN_LIST_COUNT(PDUSessionList); i++) {
+        PDUSessionItem = (NGAP_PDUSessionResourceItemHORqd_t *)
+            OGS_ASN_LIST_GET(PDUSessionList, i);
+
+        if (!PDUSessionItem) {
+            ogs_error("No PDUSessionResourceItemHORqd");
+            r = ngap_send_error_indication2(source_ue,
+                    NGAP_Cause_PR_protocol, NGAP_CauseProtocol_semantic_error);
+            ogs_expect(r == OGS_OK);
+            ogs_assert(r != OGS_ERROR);
+            return;
+        }
+
+        /*
+         * [Issue #5333]
+         *
+         * TS 24.007 Table 11.2.3.1c.1: a UE assigns PDU session identities
+         * 1 to 15 in 5GS NAS. 16 to 255 are reserved or used only inside
+         * the core network (TS 29.571 PduSessionId).
+         *
+         * The PSI of every session sent PREPARING below is recorded in the
+         * 16-bit target_ue->psimask.handover_requested, so that a later
+         * HANDOVER FAILURE cancels exactly these sessions in the SMF. A PSI
+         * above 15 cannot be represented there, so it is rejected here
+         * together with the unassigned value 0.
+         */
+        if (ogs_pdu_session_id_is_valid(
+                PDUSessionItem->pDUSessionID) == false) {
+            ogs_error("[%s] Invalid PDU Session Identity [%ld] "
+                    "in Handover Required (allowed 1-%d)",
+                    amf_ue->supi, (long)PDUSessionItem->pDUSessionID,
+                    OGS_PDU_SESSION_ID_MAX);
+            r = ngap_send_error_indication2(source_ue,
+                    NGAP_Cause_PR_protocol, NGAP_CauseProtocol_semantic_error);
+            ogs_expect(r == OGS_OK);
+            ogs_assert(r != OGS_ERROR);
+            return;
+        }
     }
 
     target_ue = ran_ue_find_by_id(source_ue->target_ue_id);
@@ -3785,32 +3650,9 @@ void ngap_handle_handover_required(
         PDUSessionItem = (NGAP_PDUSessionResourceItemHORqd_t *)
             OGS_ASN_LIST_GET(PDUSessionList, i);
 
-        if (!PDUSessionItem) {
-            ogs_error("No PDUSessionResourceItemHORqd");
-            r = ngap_send_error_indication2(source_ue,
-                    NGAP_Cause_PR_protocol, NGAP_CauseProtocol_semantic_error);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
-            source_ue_deassociate_target_ue(target_ue);
-            ran_ue_remove(target_ue);
-            return;
-        }
-
         transfer = &PDUSessionItem->handoverRequiredTransfer;
         if (!transfer) {
             ogs_error("No handoverRequiredTransfer");
-            r = ngap_send_error_indication2(source_ue,
-                    NGAP_Cause_PR_protocol, NGAP_CauseProtocol_semantic_error);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
-            source_ue_deassociate_target_ue(target_ue);
-            ran_ue_remove(target_ue);
-            return;
-        }
-
-        if (PDUSessionItem->pDUSessionID ==
-                OGS_NAS_PDU_SESSION_IDENTITY_UNASSIGNED) {
-            ogs_error("PDU Session Identity is unassigned");
             r = ngap_send_error_indication2(source_ue,
                     NGAP_Cause_PR_protocol, NGAP_CauseProtocol_semantic_error);
             ogs_expect(r == OGS_OK);
@@ -3861,10 +3703,37 @@ void ngap_handle_handover_required(
                 amf_nsmf_pdusession_build_update_sm_context,
                 source_ue, sess,
                 AMF_UPDATE_SM_CONTEXT_HANDOVER_REQUIRED, &param);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-
         ogs_pkbuf_free(param.n2smbuf);
+        if (r == OGS_OK) {
+            smf_update_sent = true;
+            /*
+             * [Issue #5333]
+             *
+             * The source NG-RAN may hand over only some of the UE's PDU
+             * sessions. Remember the ones whose PREPARING was actually sent
+             * for this attempt; ngap_handle_handover_failure() cancels only
+             * these in the SMF.
+             *
+             * The mask lives in target_ue, which is created for each
+             * handover attempt and freed with it, so no reset is needed on
+             * success, cancel or a new HANDOVER REQUIRED.
+             *
+             * sess->psi is 1 to 15 here (checked above).
+             */
+            target_ue->psimask.handover_requested |= (1U << sess->psi);
+        } else {
+            ogs_error("[%s:%d] Failed to send Handover Required "
+                    "to SMF [%d]", amf_ue->supi, sess->psi, r);
+        }
+    }
+
+    /* Advance the Next Hop only if an SMF reply can continue this procedure. */
+    if (!smf_update_sent) {
+        /* No request reached the target gNB. Drop its provisional context. */
+        source_ue_deassociate_target_ue(target_ue);
+        ran_ue_remove(target_ue);
+        OGS_ASN_CLEAR_DATA(&amf_ue->handover.container);
+        return;
     }
 
     /*
@@ -4029,23 +3898,26 @@ void ngap_handle_handover_request_ack(
         return;
     }
 
-    /*
-     * The RAN UE NGAP ID assigned by the target gNB is stored only after
-     * the sender is confirmed to own the Target-UE context and the
-     * Source-UE/AMF-UE contexts have been resolved.
-     */
-    target_ue->ran_ue_ngap_id = *RAN_UE_NGAP_ID;
+    /* TS 38.413 10.4: a second acknowledge answers no request; ignore it */
+    if (target_ue->ran_ue_ngap_id != INVALID_UE_NGAP_ID) {
+        ogs_error("Handover already acknowledged "
+                "[RAN_UE_NGAP_ID:%lld, AMF_UE_NGAP_ID:%lld]",
+                (long long)target_ue->ran_ue_ngap_id,
+                (long long)target_ue->amf_ue_ngap_id);
+        return;
+    }
 
     ogs_debug("    Source : RAN_UE_NGAP_ID[%lld] AMF_UE_NGAP_ID[%lld] ",
         (long long)source_ue->ran_ue_ngap_id,
         (long long)source_ue->amf_ue_ngap_id);
     ogs_debug("    Target : RAN_UE_NGAP_ID[%lld] AMF_UE_NGAP_ID[%lld] ",
-        (long long)target_ue->ran_ue_ngap_id,
+        (long long)*RAN_UE_NGAP_ID,
         (long long)target_ue->amf_ue_ngap_id);
 
     if (!PDUSessionList) {
         ogs_error("No PDUSessionList");
-        r = ngap_send_error_indication2(target_ue,
+        r = ngap_send_error_indication(gnb,
+                    (uint64_t *)RAN_UE_NGAP_ID, &amf_ue_ngap_id,
                 NGAP_Cause_PR_protocol, NGAP_CauseProtocol_semantic_error);
         ogs_expect(r == OGS_OK);
         ogs_assert(r != OGS_ERROR);
@@ -4054,17 +3926,15 @@ void ngap_handle_handover_request_ack(
 
     if (!TargetToSource_TransparentContainer) {
         ogs_error("No TargetToSource_TransparentContainer");
-        r = ngap_send_error_indication2(target_ue,
+        r = ngap_send_error_indication(gnb,
+                    (uint64_t *)RAN_UE_NGAP_ID, &amf_ue_ngap_id,
                 NGAP_Cause_PR_protocol, NGAP_CauseProtocol_semantic_error);
         ogs_expect(r == OGS_OK);
         ogs_assert(r != OGS_ERROR);
         return;
     }
 
-    /* Store Container */
-    OGS_ASN_STORE_DATA(&amf_ue->handover.container,
-            TargetToSource_TransparentContainer);
-
+    /* Check the entire list before sending any session update to the SMF. */
     for (i = 0; i < OGS_ASN_LIST_COUNT(PDUSessionList); i++) {
         amf_sess_t *sess = NULL;
         PDUSessionItem = (NGAP_PDUSessionResourceAdmittedItem_t *)
@@ -4072,7 +3942,8 @@ void ngap_handle_handover_request_ack(
 
         if (!PDUSessionItem) {
             ogs_error("No PDUSessionResourceAdmittedItem");
-            r = ngap_send_error_indication2(target_ue,
+            r = ngap_send_error_indication(gnb,
+                    (uint64_t *)RAN_UE_NGAP_ID, &amf_ue_ngap_id,
                     NGAP_Cause_PR_protocol, NGAP_CauseProtocol_semantic_error);
             ogs_expect(r == OGS_OK);
             ogs_assert(r != OGS_ERROR);
@@ -4082,7 +3953,8 @@ void ngap_handle_handover_request_ack(
         transfer = &PDUSessionItem->handoverRequestAcknowledgeTransfer;
         if (!transfer) {
             ogs_error("No handoverRequestAcknowledgeTransfer");
-            r = ngap_send_error_indication2(target_ue,
+            r = ngap_send_error_indication(gnb,
+                    (uint64_t *)RAN_UE_NGAP_ID, &amf_ue_ngap_id,
                     NGAP_Cause_PR_protocol, NGAP_CauseProtocol_semantic_error);
             ogs_expect(r == OGS_OK);
             ogs_assert(r != OGS_ERROR);
@@ -4090,9 +3962,10 @@ void ngap_handle_handover_request_ack(
         }
 
         if (PDUSessionItem->pDUSessionID ==
-                OGS_NAS_PDU_SESSION_IDENTITY_UNASSIGNED) {
+                OGS_PDU_SESSION_ID_UNASSIGNED) {
             ogs_error("PDU Session Identity is unassigned");
-            r = ngap_send_error_indication2(target_ue,
+            r = ngap_send_error_indication(gnb,
+                    (uint64_t *)RAN_UE_NGAP_ID, &amf_ue_ngap_id,
                     NGAP_Cause_PR_protocol, NGAP_CauseProtocol_semantic_error);
             ogs_expect(r == OGS_OK);
             ogs_assert(r != OGS_ERROR);
@@ -4103,7 +3976,8 @@ void ngap_handle_handover_request_ack(
         if (!sess) {
             ogs_error("Cannot find PDU Session ID [%d]",
                     (int)PDUSessionItem->pDUSessionID);
-            r = ngap_send_error_indication2(target_ue,
+            r = ngap_send_error_indication(gnb,
+                    (uint64_t *)RAN_UE_NGAP_ID, &amf_ue_ngap_id,
                     NGAP_Cause_PR_radioNetwork,
                     NGAP_CauseRadioNetwork_unknown_PDU_session_ID);
             ogs_expect(r == OGS_OK);
@@ -4114,13 +3988,34 @@ void ngap_handle_handover_request_ack(
         if (!SESSION_CONTEXT_IN_SMF(sess)) {
             ogs_error("Session Context is not in SMF [%d]",
                     (int)PDUSessionItem->pDUSessionID);
-            r = ngap_send_error_indication2(target_ue,
+            r = ngap_send_error_indication(gnb,
+                    (uint64_t *)RAN_UE_NGAP_ID, &amf_ue_ngap_id,
                     NGAP_Cause_PR_radioNetwork,
                     NGAP_CauseRadioNetwork_unknown_PDU_session_ID);
             ogs_expect(r == OGS_OK);
             ogs_assert(r != OGS_ERROR);
             return;
         }
+    }
+
+    /*
+     * A valid RAN_UE_NGAP_ID marks this request as acknowledged.
+     * Keep it unset until validation succeeds so a rejected ACK does
+     * not cause a subsequent ACK to be discarded as a duplicate.
+     */
+    target_ue->ran_ue_ngap_id = *RAN_UE_NGAP_ID;
+    /* Store Container */
+    OGS_ASN_STORE_DATA(&amf_ue->handover.container,
+            TargetToSource_TransparentContainer);
+
+    /* Forward each admitted session's ACK transfer to the SMF. */
+    for (i = 0; i < OGS_ASN_LIST_COUNT(PDUSessionList); i++) {
+        amf_sess_t *sess;
+
+        PDUSessionItem = (NGAP_PDUSessionResourceAdmittedItem_t *)
+            OGS_ASN_LIST_GET(PDUSessionList, i);
+        sess = amf_sess_find_by_psi(amf_ue, PDUSessionItem->pDUSessionID);
+        transfer = &PDUSessionItem->handoverRequestAcknowledgeTransfer;
 
         memset(&param, 0, sizeof(param));
         param.n2smbuf = ogs_pkbuf_alloc(NULL, OGS_MAX_SDU_LEN);
@@ -4135,10 +4030,10 @@ void ngap_handle_handover_request_ack(
                 amf_nsmf_pdusession_build_update_sm_context,
                 target_ue, sess,
                 AMF_UPDATE_SM_CONTEXT_HANDOVER_REQ_ACK, &param);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-
         ogs_pkbuf_free(param.n2smbuf);
+        if (r != OGS_OK)
+            ogs_error("[%s:%d] Failed to send Handover Request Acknowledge "
+                    "to SMF [%d]", amf_ue->supi, sess->psi, r);
     }
 }
 
@@ -4148,8 +4043,12 @@ void ngap_handle_handover_failure(
     char buf[OGS_ADDRSTRLEN];
     int i, r;
 
+    amf_ue_t *amf_ue = NULL;
+    amf_sess_t *sess = NULL;
     ran_ue_t *source_ue = NULL, *target_ue = NULL;
     uint64_t amf_ue_ngap_id;
+    uint16_t requested_psi_mask;
+    amf_nsmf_pdusession_sm_context_param_t param;
 
     NGAP_UnsuccessfulOutcome_t *unsuccessfulOutcome = NULL;
     NGAP_HandoverFailure_t *HandoverFailure = NULL;
@@ -4242,6 +4141,18 @@ void ngap_handle_handover_failure(
         return;
     }
 
+    /*
+     * TS 38.413 8.4.2.2, 10.4: the acknowledge ended the Handover Resource
+     * Allocation; a HANDOVER FAILURE after it answers no request
+     */
+    if (target_ue->ran_ue_ngap_id != INVALID_UE_NGAP_ID) {
+        ogs_error("Handover already acknowledged "
+                "[RAN_UE_NGAP_ID:%lld, AMF_UE_NGAP_ID:%lld]",
+                (long long)target_ue->ran_ue_ngap_id,
+                (long long)target_ue->amf_ue_ngap_id);
+        return;
+    }
+
     source_ue = ran_ue_find_by_id(target_ue->source_ue_id);
     if (!source_ue) {
         ogs_error("Cannot find Source-UE Context [%lld]",
@@ -4274,6 +4185,22 @@ void ngap_handle_handover_failure(
     ogs_debug("    Cause[Group:%d Cause:%d]",
             Cause->present, (int)Cause->choice.radioNetwork);
 
+    if (source_ue->amf_ue_id != OGS_INVALID_POOL_ID)
+        amf_ue = amf_ue_find_by_id(source_ue->amf_ue_id);
+    if (amf_ue) amf_ue->ho_rejected++;
+
+    /*
+     * [Issue #5333]
+     *
+     * Take the sessions sent PREPARING for this target and clear the mask.
+     * target_ue stays until UEContextReleaseComplete (or the holding timer),
+     * and its RAN_UE_NGAP_ID is still unset, so a duplicated HANDOVER
+     * FAILURE passes the checks above again. Clearing the mask keeps the
+     * SMF from receiving the same cancel twice.
+     */
+    requested_psi_mask = target_ue->psimask.handover_requested;
+    target_ue->psimask.handover_requested = 0;
+
     r = ngap_send_handover_preparation_failure(source_ue, Cause);
     ogs_expect(r == OGS_OK);
     ogs_assert(r != OGS_ERROR);
@@ -4283,6 +4210,72 @@ void ngap_handle_handover_failure(
             NGAP_UE_CTX_REL_NG_HANDOVER_FAILURE, 0);
     ogs_expect(r == OGS_OK);
     ogs_assert(r != OGS_ERROR);
+
+    /*
+     * [Issue #5333]
+     *
+     * TS 29.502 5.2.2.3.4.2: if the handover preparation fails completely
+     * on the target NG-RAN (NGAP HANDOVER FAILURE), the AMF requests the
+     * SMF to cancel the handover as in 5.2.2.3.4.4, i.e. hoState CANCELLED
+     * with the cause, so that the SMF can release what it reserved for the
+     * target during the preparation.
+     *
+     * The NGAP side is complete above. AMF_UPDATE_SM_CONTEXT_HANDOVER_CANCEL
+     * is not reused because its response releases the target again and
+     * then answers the source with HANDOVER CANCEL ACKNOWLEDGE, while the
+     * source has already received HANDOVER PREPARATION FAILURE.
+     */
+    if (!amf_ue) {
+        ogs_error("Cannot find AMF-UE Context [%lld]; "
+                "SMF handover cancel not sent [PSI mask:0x%x]",
+                (long long)amf_ue_ngap_id, requested_psi_mask);
+        return;
+    }
+
+    if (!requested_psi_mask)
+        ogs_warn("[%s] No PDU session left to cancel in SMF for this "
+                "target (none sent PREPARING, or duplicated HANDOVER "
+                "FAILURE)", amf_ue->supi);
+
+    ogs_list_for_each(&amf_ue->sess_list, sess) {
+        if (!(requested_psi_mask & (1U << sess->psi))) {
+            /*
+             * Not part of this handover: CANCELLED would clear its
+             * handover state in the SMF (see psimask.handover_requested).
+             */
+            ogs_info("[%s:%d] Not in this handover; skip cancel",
+                    amf_ue->supi, sess->psi);
+            continue;
+        }
+
+        /*
+         * PREPARING was sent, but the SM context has since gone (e.g. the
+         * session was released meanwhile). There is nothing to cancel.
+         */
+        if (!SESSION_CONTEXT_IN_SMF(sess)) {
+            ogs_warn("[%s:%d] Session Context is not in SMF; "
+                    "skip handover cancel", amf_ue->supi, sess->psi);
+            continue;
+        }
+
+        ogs_info("[%s:%d] Request SMF to cancel handover after "
+                "HANDOVER FAILURE [Cause:%d:%d]", amf_ue->supi, sess->psi,
+                Cause->present, (int)Cause->choice.radioNetwork);
+
+        memset(&param, 0, sizeof(param));
+        param.hoState = OpenAPI_ho_state_CANCELLED;
+        param.ngApCause.group = Cause->present;
+        param.ngApCause.value = (int)Cause->choice.radioNetwork;
+
+        r = amf_sess_sbi_discover_and_send(
+                OpenAPI_service_name_nsmf_pdusession, NULL,
+                amf_nsmf_pdusession_build_update_sm_context,
+                source_ue, sess, AMF_UPDATE_SM_CONTEXT_HANDOVER_FAILURE, &param);
+        if (r != OGS_OK)
+            ogs_error("[%s:%d] Failed to send handover cancel to SMF "
+                    "after HANDOVER FAILURE [%d]; SMF may keep resources "
+                    "prepared for the target", amf_ue->supi, sess->psi, r);
+    }
 }
 
 void ngap_handle_handover_cancel(
@@ -4294,7 +4287,6 @@ void ngap_handle_handover_cancel(
     amf_ue_t *amf_ue = NULL;
     amf_sess_t *sess = NULL;
     ran_ue_t *source_ue = NULL, *target_ue = NULL;
-    uint64_t amf_ue_ngap_id;
     amf_nsmf_pdusession_sm_context_param_t param;
 
     NGAP_InitiatingMessage_t *initiatingMessage = NULL;
@@ -4336,66 +4328,17 @@ void ngap_handle_handover_cancel(
     ogs_debug("    IP[%s] RAN_ID[%d]",
             OGS_ADDR(gnb->sctp.addr, buf), gnb->gnb_id);
 
-    if (!AMF_UE_NGAP_ID) {
-        ogs_error("No AMF_UE_NGAP_ID");
-        r = ngap_send_error_indication(gnb, (uint64_t *)RAN_UE_NGAP_ID, NULL,
-                NGAP_Cause_PR_protocol, NGAP_CauseProtocol_semantic_error);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    if (asn_INTEGER2uint64(AMF_UE_NGAP_ID, &amf_ue_ngap_id) != 0) {
-        ogs_error("Invalid AMF_UE_NGAP_ID");
-        r = ngap_send_error_indication(gnb, (uint64_t *)RAN_UE_NGAP_ID, NULL,
-                NGAP_Cause_PR_protocol, NGAP_CauseProtocol_semantic_error);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    if (amf_ue_ngap_id > MAX_AMF_UE_NGAP_ID) {
-        ogs_error("Overflow AMF_UE_NGAP_ID(2^40-1, 0xffffffffff) [0x%llx]",
-                (long long)amf_ue_ngap_id);
-        r = ngap_send_error_indication(gnb, (uint64_t *)RAN_UE_NGAP_ID, NULL,
-                NGAP_Cause_PR_protocol, NGAP_CauseProtocol_semantic_error);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    source_ue = ran_ue_find_by_amf_ue_ngap_id(amf_ue_ngap_id);
+    source_ue = ngap_find_ran_ue_by_message_ue_ids(
+            gnb, AMF_UE_NGAP_ID, RAN_UE_NGAP_ID);
     if (!source_ue) {
-        ogs_error("No RAN UE Context : AMF_UE_NGAP_ID[%lld]",
-                (long long)amf_ue_ngap_id);
-        r = ngap_send_error_indication(
-                gnb, (uint64_t *)RAN_UE_NGAP_ID, &amf_ue_ngap_id,
-                NGAP_Cause_PR_radioNetwork,
-                NGAP_CauseRadioNetwork_unknown_local_UE_NGAP_ID);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    if (source_ue->gnb_id != gnb->id) {
-        ogs_error("AMF_UE_NGAP_ID[%lld] does not belong to this gNB "
-                "[UE:gNB-ID:%llu, Message:gNB-ID:%llu]",
-                (long long)amf_ue_ngap_id,
-                (unsigned long long)source_ue->gnb_id,
-                (unsigned long long)gnb->id);
-        r = ngap_send_error_indication(
-                gnb, (uint64_t *)RAN_UE_NGAP_ID, &amf_ue_ngap_id,
-                NGAP_Cause_PR_radioNetwork,
-                NGAP_CauseRadioNetwork_unknown_local_UE_NGAP_ID);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
+        ogs_warn("%s: Failed to find RAN UE by NGAP UE IDs", __func__);
         return;
     }
 
     target_ue = ran_ue_find_by_id(source_ue->target_ue_id);
     if (!target_ue) {
         ogs_error("Cannot find Source-UE Context [%lld]",
-                (long long)amf_ue_ngap_id);
+                (long long)source_ue->amf_ue_ngap_id);
         r = ngap_send_error_indication(
                 gnb, &source_ue->ran_ue_ngap_id, &source_ue->amf_ue_ngap_id,
                 NGAP_Cause_PR_radioNetwork,
@@ -4405,9 +4348,10 @@ void ngap_handle_handover_cancel(
         return;
     }
     amf_ue = amf_ue_find_by_id(source_ue->amf_ue_id);
+    if (amf_ue) amf_ue->ho_rejected++;
     if (!amf_ue) {
         ogs_error("Cannot find AMF-UE Context [%lld]",
-                (long long)amf_ue_ngap_id);
+                (long long)source_ue->amf_ue_ngap_id);
         r = ngap_send_error_indication(
                 gnb, &source_ue->ran_ue_ngap_id, &source_ue->amf_ue_ngap_id,
                 NGAP_Cause_PR_radioNetwork,
@@ -4456,8 +4400,9 @@ void ngap_handle_handover_cancel(
                 OpenAPI_service_name_nsmf_pdusession, NULL,
                 amf_nsmf_pdusession_build_update_sm_context,
                 source_ue, sess, AMF_UPDATE_SM_CONTEXT_HANDOVER_CANCEL, &param);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
+        if (r != OGS_OK)
+            ogs_error("[%s:%d] Failed to send Handover Cancel "
+                    "to SMF [%d]", amf_ue->supi, sess->psi, r);
     }
 }
 
@@ -4469,7 +4414,6 @@ void ngap_handle_uplink_ran_status_transfer(
 
     amf_ue_t *amf_ue = NULL;
     ran_ue_t *source_ue = NULL, *target_ue = NULL;
-    uint64_t amf_ue_ngap_id;
 
     NGAP_InitiatingMessage_t *initiatingMessage = NULL;
     NGAP_UplinkRANStatusTransfer_t *UplinkRANStatusTransfer = NULL;
@@ -4511,66 +4455,17 @@ void ngap_handle_uplink_ran_status_transfer(
     ogs_debug("    IP[%s] RAN_ID[%d]",
             OGS_ADDR(gnb->sctp.addr, buf), gnb->gnb_id);
 
-    if (!AMF_UE_NGAP_ID) {
-        ogs_error("No AMF_UE_NGAP_ID");
-        r = ngap_send_error_indication(gnb, (uint64_t *)RAN_UE_NGAP_ID, NULL,
-                NGAP_Cause_PR_protocol, NGAP_CauseProtocol_semantic_error);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    if (asn_INTEGER2uint64(AMF_UE_NGAP_ID, &amf_ue_ngap_id) != 0) {
-        ogs_error("Invalid AMF_UE_NGAP_ID");
-        r = ngap_send_error_indication(gnb, (uint64_t *)RAN_UE_NGAP_ID, NULL,
-                NGAP_Cause_PR_protocol, NGAP_CauseProtocol_semantic_error);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    if (amf_ue_ngap_id > MAX_AMF_UE_NGAP_ID) {
-        ogs_error("Overflow AMF_UE_NGAP_ID(2^40-1, 0xffffffffff) [0x%llx]",
-                (long long)amf_ue_ngap_id);
-        r = ngap_send_error_indication(gnb, (uint64_t *)RAN_UE_NGAP_ID, NULL,
-                NGAP_Cause_PR_protocol, NGAP_CauseProtocol_semantic_error);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    source_ue = ran_ue_find_by_amf_ue_ngap_id(amf_ue_ngap_id);
+    source_ue = ngap_find_ran_ue_by_message_ue_ids(
+            gnb, AMF_UE_NGAP_ID, RAN_UE_NGAP_ID);
     if (!source_ue) {
-        ogs_error("No RAN UE Context : AMF_UE_NGAP_ID[%lld]",
-                (long long)amf_ue_ngap_id);
-        r = ngap_send_error_indication(
-                gnb, (uint64_t *)RAN_UE_NGAP_ID, &amf_ue_ngap_id,
-                NGAP_Cause_PR_radioNetwork,
-                NGAP_CauseRadioNetwork_unknown_local_UE_NGAP_ID);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    if (source_ue->gnb_id != gnb->id) {
-        ogs_error("AMF_UE_NGAP_ID[%lld] does not belong to this gNB "
-                "[UE:gNB-ID:%llu, Message:gNB-ID:%llu]",
-                (long long)amf_ue_ngap_id,
-                (unsigned long long)source_ue->gnb_id,
-                (unsigned long long)gnb->id);
-        r = ngap_send_error_indication(
-                gnb, (uint64_t *)RAN_UE_NGAP_ID, &amf_ue_ngap_id,
-                NGAP_Cause_PR_radioNetwork,
-                NGAP_CauseRadioNetwork_unknown_local_UE_NGAP_ID);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
+        ogs_warn("%s: Failed to find RAN UE by NGAP UE IDs", __func__);
         return;
     }
 
     target_ue = ran_ue_find_by_id(source_ue->target_ue_id);
     if (!target_ue) {
         ogs_error("Cannot find Source-UE Context [%lld]",
-                (long long)amf_ue_ngap_id);
+                (long long)source_ue->amf_ue_ngap_id);
         r = ngap_send_error_indication(
                 gnb, &source_ue->ran_ue_ngap_id, &source_ue->amf_ue_ngap_id,
                 NGAP_Cause_PR_radioNetwork,
@@ -4582,7 +4477,7 @@ void ngap_handle_uplink_ran_status_transfer(
     amf_ue = amf_ue_find_by_id(source_ue->amf_ue_id);
     if (!amf_ue) {
         ogs_error("Cannot find AMF-UE Context [%lld]",
-                (long long)amf_ue_ngap_id);
+                (long long)source_ue->amf_ue_ngap_id);
         r = ngap_send_error_indication(
                 gnb, &source_ue->ran_ue_ngap_id, &source_ue->amf_ue_ngap_id,
                 NGAP_Cause_PR_radioNetwork,
@@ -4626,7 +4521,6 @@ void ngap_handle_handover_notification(
     amf_ue_t *amf_ue = NULL;
     amf_sess_t *sess = NULL;
     ran_ue_t *source_ue = NULL, *target_ue = NULL;
-    uint64_t amf_ue_ngap_id;
     amf_nsmf_pdusession_sm_context_param_t param;
 
     NGAP_InitiatingMessage_t *initiatingMessage = NULL;
@@ -4669,70 +4563,24 @@ void ngap_handle_handover_notification(
     ogs_debug("    IP[%s] RAN_ID[%d]",
             OGS_ADDR(gnb->sctp.addr, buf), gnb->gnb_id);
 
-    if (!AMF_UE_NGAP_ID) {
-        ogs_error("No AMF_UE_NGAP_ID");
-        r = ngap_send_error_indication(gnb, (uint64_t *)RAN_UE_NGAP_ID, NULL,
-                NGAP_Cause_PR_protocol, NGAP_CauseProtocol_semantic_error);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    if (asn_INTEGER2uint64(AMF_UE_NGAP_ID, &amf_ue_ngap_id) != 0) {
-        ogs_error("Invalid AMF_UE_NGAP_ID");
-        r = ngap_send_error_indication(gnb, (uint64_t *)RAN_UE_NGAP_ID, NULL,
-                NGAP_Cause_PR_protocol, NGAP_CauseProtocol_semantic_error);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    if (amf_ue_ngap_id > MAX_AMF_UE_NGAP_ID) {
-        ogs_error("Overflow AMF_UE_NGAP_ID(2^40-1, 0xffffffffff) [0x%llx]",
-                (long long)amf_ue_ngap_id);
-        r = ngap_send_error_indication(gnb, (uint64_t *)RAN_UE_NGAP_ID, NULL,
-                NGAP_Cause_PR_protocol, NGAP_CauseProtocol_semantic_error);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    target_ue = ran_ue_find_by_amf_ue_ngap_id(amf_ue_ngap_id);
+    /* This also rejects a target that has not acknowledged the handover */
+    target_ue = ngap_find_ran_ue_by_message_ue_ids(
+            gnb, AMF_UE_NGAP_ID, RAN_UE_NGAP_ID);
     if (!target_ue) {
-        ogs_error("No RAN UE Context : AMF_UE_NGAP_ID[%lld]",
-                (long long)amf_ue_ngap_id);
-        r = ngap_send_error_indication(
-                gnb, (uint64_t *)RAN_UE_NGAP_ID, &amf_ue_ngap_id,
-                NGAP_Cause_PR_radioNetwork,
-                NGAP_CauseRadioNetwork_unknown_local_UE_NGAP_ID);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-        return;
-    }
-
-    if (target_ue->gnb_id != gnb->id) {
-        ogs_error("AMF_UE_NGAP_ID[%lld] does not belong to this gNB "
-                "[UE:gNB-ID:%llu, Message:gNB-ID:%llu]",
-                (long long)amf_ue_ngap_id,
-                (unsigned long long)target_ue->gnb_id,
-                (unsigned long long)gnb->id);
-        r = ngap_send_error_indication(
-                gnb, (uint64_t *)RAN_UE_NGAP_ID, &amf_ue_ngap_id,
-                NGAP_Cause_PR_radioNetwork,
-                NGAP_CauseRadioNetwork_unknown_local_UE_NGAP_ID);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
+        ogs_warn("%s: Failed to find RAN UE by NGAP UE IDs", __func__);
         return;
     }
 
     source_ue = ran_ue_find_by_id(target_ue->source_ue_id);
     if (!source_ue) {
         ogs_error("Cannot find Source-UE Context [%lld]",
-                (long long)amf_ue_ngap_id);
-        r = ngap_send_error_indication(
+                (long long)target_ue->amf_ue_ngap_id);
+        /* TS 38.413 10.4: name the procedure of the logical error */
+        r = ngap_send_error_indication_with_diagnostics(
                 gnb, &target_ue->ran_ue_ngap_id, &target_ue->amf_ue_ngap_id,
                 NGAP_Cause_PR_radioNetwork,
-                NGAP_CauseRadioNetwork_inconsistent_remote_UE_NGAP_ID);
+                NGAP_CauseRadioNetwork_inconsistent_remote_UE_NGAP_ID,
+                ogs_ngap_build_criticality_diagnostics(initiatingMessage, -1));
         ogs_expect(r == OGS_OK);
         ogs_assert(r != OGS_ERROR);
         return;
@@ -4740,13 +4588,32 @@ void ngap_handle_handover_notification(
     amf_ue = amf_ue_find_by_id(target_ue->amf_ue_id);
     if (!amf_ue) {
         ogs_error("Cannot find AMF-UE Context [%lld]",
-                (long long)amf_ue_ngap_id);
+                (long long)target_ue->amf_ue_ngap_id);
         r = ngap_send_error_indication(
                 gnb, &target_ue->ran_ue_ngap_id, &target_ue->amf_ue_ngap_id,
                 NGAP_Cause_PR_radioNetwork,
                 NGAP_CauseRadioNetwork_unknown_local_UE_NGAP_ID);
         ogs_expect(r == OGS_OK);
         ogs_assert(r != OGS_ERROR);
+        return;
+    }
+
+    /*
+     * TS 38.413 10.4: once the target is being released (e.g. after
+     * HandoverCancel), a late HandoverNotify must not complete the handover
+     * and release the source UE context.
+     */
+    if (target_ue->ue_ctx_rel_action != NGAP_UE_CTX_REL_INVALID_ACTION) {
+        ogs_warn("Target is being released [AMF_UE_NGAP_ID:%lld, "
+                "Action:%d]", (long long)target_ue->amf_ue_ngap_id,
+                target_ue->ue_ctx_rel_action);
+        r = ngap_send_error_indication_with_diagnostics(
+                gnb, &target_ue->ran_ue_ngap_id, &target_ue->amf_ue_ngap_id,
+                NGAP_Cause_PR_protocol,
+                NGAP_CauseProtocol_message_not_compatible_with_receiver_state,
+                ogs_ngap_build_criticality_diagnostics(initiatingMessage, -1));
+        if (r != OGS_OK)
+            ogs_error("Failed to send Error Indication [%d]", r);
         return;
     }
 
@@ -4802,11 +4669,14 @@ void ngap_handle_handover_notification(
         target_ue->saved.nr_tai.tac.v,
         (long long)target_ue->saved.nr_cgi.cell_id);
 
+    amf_ue->ho_completed++;
+
     /* Copy Stream-No/TAI/ECGI from ran_ue */
     amf_ue->gnb_ostream_id = target_ue->gnb_ostream_id;
     memcpy(&amf_ue->nr_tai, &target_ue->saved.nr_tai, sizeof(ogs_5gs_tai_t));
     memcpy(&amf_ue->nr_cgi, &target_ue->saved.nr_cgi, sizeof(ogs_nr_cgi_t));
     amf_ue->nr_cgi_gnb_id_length = target_ue->saved.nr_cgi_gnb_id_length;
+    amf_ue->ue_location_timestamp = ogs_time_now();
 
     r = ngap_send_ran_ue_context_release_command(source_ue,
             NGAP_Cause_PR_radioNetwork,
@@ -4828,13 +4698,20 @@ void ngap_handle_handover_notification(
 
         memset(&param, 0, sizeof(param));
         param.hoState = OpenAPI_ho_state_COMPLETED;
+        /* 3GPP TS 23.502 Figure 4.9.1.3.3-1 step 5:
+         * Handover Notify: Handover is by this message considered as successful in T-RAN.
+         * amf_ue->nr_cgi has just been copied from target_ue->saved.nr_cgi,
+         * so the UE is reported on the cell it has moved to.
+         * Report the new location to the SMF when updating the SM context. */
+        param.ue_location = true;
 
         r = amf_sess_sbi_discover_and_send(
                 OpenAPI_service_name_nsmf_pdusession, NULL,
                 amf_nsmf_pdusession_build_update_sm_context,
                 source_ue, sess, AMF_UPDATE_SM_CONTEXT_HANDOVER_NOTIFY, &param);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
+        if (r != OGS_OK)
+            ogs_error("[%s:%d] Failed to send Handover Notify "
+                    "to SMF [%d]", amf_ue->supi, sess->psi, r);
     }
 
     /*
@@ -4855,7 +4732,9 @@ void ngap_handle_ran_configuration_update(
         amf_gnb_t *gnb, ogs_ngap_message_t *message)
 {
     char buf[OGS_ADDRSTRLEN];
-    int i, j, k, r;
+    int i, r;
+    amf_supported_ta_t *ta_list = NULL;
+    int num_of_ta = 0;
 
     NGAP_InitiatingMessage_t *initiatingMessage = NULL;
     NGAP_RANConfigurationUpdate_t *RANConfigurationUpdate = NULL;
@@ -4866,8 +4745,8 @@ void ngap_handle_ran_configuration_update(
     NGAP_SupportedTAList_t *SupportedTAList = NULL;
     NGAP_PagingDRX_t *PagingDRX = NULL;
 
-    NGAP_Cause_PR group = NGAP_Cause_PR_NOTHING;
-    long cause = 0;
+    NGAP_Cause_PR group = NGAP_Cause_PR_protocol;
+    long cause = NGAP_CauseProtocol_semantic_error;
 
     uint32_t gnb_id;
     uint8_t gnb_id_length = 0;
@@ -4904,281 +4783,214 @@ void ngap_handle_ran_configuration_update(
         globalGNB_ID = GlobalRANNodeID->choice.globalGNB_ID;
         if (!globalGNB_ID) {
             ogs_error("No globalGNB_ID");
-            group = NGAP_Cause_PR_protocol;
-            cause = NGAP_CauseProtocol_semantic_error;
-            r = ngap_send_ran_configuration_update_failure(gnb, group, cause);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
-            return;
+            goto reject;
         }
 
         if (!globalGNB_ID->gNB_ID) {
             ogs_error("No globalGNB_ID");
-            group = NGAP_Cause_PR_protocol;
-            cause = NGAP_CauseProtocol_semantic_error;
-            r = ngap_send_ran_configuration_update_failure(gnb, group, cause);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
-            return;
+            goto reject;
         }
 
-        if (!gnb_id_length_from_global_gnb_id(globalGNB_ID, &gnb_id_length)) {
-            group = NGAP_Cause_PR_protocol;
-            cause = NGAP_CauseProtocol_semantic_error;
-            r = ngap_send_ran_configuration_update_failure(gnb, group, cause);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
-            return;
+        if (!gnb_id_length_from_global_gnb_id(globalGNB_ID, &gnb_id_length))
+            goto reject;
+
+        if (!globalGNB_ID->pLMNIdentity.buf ||
+                globalGNB_ID->pLMNIdentity.size != sizeof(gnb->plmn_id)) {
+            ogs_error("Invalid Global gNB ID PLMN Identity");
+            goto reject;
         }
 
         ogs_ngap_GNB_ID_to_uint32(globalGNB_ID->gNB_ID, &gnb_id);
         ogs_debug("    IP[%s] GNB_ID[0x%x] GNB_ID_LENGTH[%d]",
                 OGS_ADDR(gnb->sctp.addr, buf), gnb_id, gnb_id_length);
-
-        ogs_assert(OGS_OK == amf_gnb_set_gnb_id(gnb, gnb_id, gnb_id_length));
     }
 
     if (SupportedTAList) {
-        /* Parse Supported TA */
-        for (i = 0, gnb->num_of_supported_ta_list = 0;
-                i < OGS_ASN_LIST_COUNT(SupportedTAList) &&
-                gnb->num_of_supported_ta_list < OGS_MAX_NUM_OF_SUPPORTED_TA;
-                    i++) {
-            NGAP_SupportedTAItem_t *SupportedTAItem = NULL;
-
-            if (gnb->num_of_supported_ta_list >=
-                    OGS_ARRAY_SIZE(gnb->supported_ta_list)) {
-                ogs_error("OVERFLOW GNB->num_of_supported_ta_list "
-                        "[%d:%d:%d]",
-                        gnb->num_of_supported_ta_list,
-                        OGS_MAX_NUM_OF_SUPPORTED_TA,
-                        (int)OGS_ARRAY_SIZE(gnb->supported_ta_list));
-                break;
-            }
-
-            SupportedTAItem = (NGAP_SupportedTAItem_t *)
-                    OGS_ASN_LIST_GET(SupportedTAList, i);
-            if (!SupportedTAItem) {
-                ogs_error("No SupportedTAItem");
-                group = NGAP_Cause_PR_protocol;
-                cause = NGAP_CauseProtocol_semantic_error;
-                r = ngap_send_ran_configuration_update_failure(
-                        gnb, group, cause);
-                ogs_expect(r == OGS_OK);
-                ogs_assert(r != OGS_ERROR);
-                return;
-            }
-
-            if (!SupportedTAItem->broadcastPLMNList) {
-                ogs_error("No BroadcastPLMNList");
-                group = NGAP_Cause_PR_protocol;
-                cause = NGAP_CauseProtocol_semantic_error;
-                r = ngap_send_ran_configuration_update_failure(
-                        gnb, group, cause);
-                ogs_expect(r == OGS_OK);
-                ogs_assert(r != OGS_ERROR);
-                return;
-            }
-
-            ogs_asn_OCTET_STRING_to_uint24(&SupportedTAItem->tAC,
-                &gnb->supported_ta_list[i].tac);
-
-            ogs_debug("    TAC[%d]", gnb->supported_ta_list[i].tac.v);
-
-            for (j = 0, gnb->supported_ta_list[i].num_of_bplmn_list = 0;
-                    j < OGS_ASN_LIST_COUNT(SupportedTAItem->broadcastPLMNList) &&
-                    gnb->supported_ta_list[i].num_of_bplmn_list <
-                        OGS_MAX_NUM_OF_BPLMN;
-                            j++) {
-
-                NGAP_BroadcastPLMNItem_t *BroadcastPLMNItem = NULL;
-                NGAP_PLMNIdentity_t *pLMNIdentity = NULL;
-
-                if (gnb->supported_ta_list[i].num_of_bplmn_list >=
-                        OGS_ARRAY_SIZE(gnb->supported_ta_list[i].bplmn_list)) {
-                    ogs_error("OVERFLOW GNB->supported_ta_list."
-                            "num_of_bplm_list [%d:%d:%d]",
-                            gnb->supported_ta_list[i].num_of_bplmn_list,
-                            OGS_MAX_NUM_OF_BPLMN,
-                            (int)OGS_ARRAY_SIZE(
-                                gnb->supported_ta_list[i].bplmn_list));
-                    break;
-                }
-
-                BroadcastPLMNItem = (NGAP_BroadcastPLMNItem_t *)
-                        OGS_ASN_LIST_GET(SupportedTAItem->broadcastPLMNList, j);
-                if (!BroadcastPLMNItem) {
-                    ogs_error("No BroadcastPLMNItem");
-                    group = NGAP_Cause_PR_protocol;
-                    cause = NGAP_CauseProtocol_semantic_error;
-                    r = ngap_send_ran_configuration_update_failure(
-                            gnb, group, cause);
-                    ogs_expect(r == OGS_OK);
-                    ogs_assert(r != OGS_ERROR);
-                    return;
-                }
-
-                pLMNIdentity = (NGAP_PLMNIdentity_t *)
-                        &BroadcastPLMNItem->pLMNIdentity;
-                ogs_assert(pLMNIdentity);
-
-                if (pLMNIdentity->size != sizeof(ogs_plmn_id_t)) {
-                    ogs_error("Invalid PLMNIdentity size = %d (expected %d)",
-                            (int)pLMNIdentity->size,
-                            (int)sizeof(ogs_plmn_id_t));
-                    group = NGAP_Cause_PR_protocol;
-                    cause = NGAP_CauseProtocol_semantic_error;
-                    r = ngap_send_ran_configuration_update_failure(
-                            gnb, group, cause);
-                    ogs_expect(r == OGS_OK);
-                    ogs_assert(r != OGS_ERROR);
-                    return;
-                }
-
-                if (!BroadcastPLMNItem->tAISliceSupportList) {
-                    ogs_error("No TAISliceSupportList");
-                    group = NGAP_Cause_PR_protocol;
-                    cause = NGAP_CauseProtocol_semantic_error;
-                    r = ngap_send_ran_configuration_update_failure(
-                            gnb, group, cause);
-                    ogs_expect(r == OGS_OK);
-                    ogs_assert(r != OGS_ERROR);
-                    return;
-                }
-
-                memcpy(&gnb->supported_ta_list[i].bplmn_list[j].plmn_id,
-                        pLMNIdentity->buf, sizeof(ogs_plmn_id_t));
-                ogs_debug("    PLMN_ID[MCC:%d MNC:%d]",
-                    ogs_plmn_id_mcc(&gnb->supported_ta_list[i].
-                        bplmn_list[j].plmn_id),
-                    ogs_plmn_id_mnc(&gnb->supported_ta_list[i].
-                        bplmn_list[j].plmn_id));
-
-                for (k = 0, gnb->supported_ta_list[i].
-                                bplmn_list[j].num_of_s_nssai = 0;
-                        k < OGS_ASN_LIST_COUNT(BroadcastPLMNItem->tAISliceSupportList) &&
-                        gnb->supported_ta_list[i].bplmn_list[j].num_of_s_nssai <
-                            OGS_MAX_NUM_OF_SLICE_SUPPORT;
-                                k++) {
-                    NGAP_SliceSupportItem_t *SliceSupportItem = NULL;
-                    NGAP_S_NSSAI_t *s_NSSAI = NULL;
-
-                    if (gnb->supported_ta_list[i].
-                            bplmn_list[j].num_of_s_nssai >=
-                            OGS_ARRAY_SIZE(gnb->supported_ta_list[i].
-                                bplmn_list[j].s_nssai)) {
-                        ogs_error("OVERFLOW GNB->num_of_supported_ta_list."
-                                "bplmn_list.num_of_s_nssai"
-                                "[%d:%d:%d]",
-                                gnb->supported_ta_list[i].bplmn_list[j].
-                                    num_of_s_nssai,
-                                OGS_MAX_NUM_OF_SLICE_SUPPORT,
-                                (int)OGS_ARRAY_SIZE(gnb->supported_ta_list[i].
-                                    bplmn_list[j].s_nssai));
-                        break;
-                    }
-
-                    SliceSupportItem = (NGAP_SliceSupportItem_t *)
-                        OGS_ASN_LIST_GET(BroadcastPLMNItem->tAISliceSupportList, k);
-                    if (!SliceSupportItem) {
-                        ogs_error("No SliceSupportItem");
-                        group = NGAP_Cause_PR_protocol;
-                        cause = NGAP_CauseProtocol_semantic_error;
-                        r = ngap_send_ran_configuration_update_failure(
-                                gnb, group, cause);
-                        ogs_expect(r == OGS_OK);
-                        ogs_assert(r != OGS_ERROR);
-                        return;
-                    }
-
-                    s_NSSAI = SliceSupportItem->s_NSSAI;
-                    if (!s_NSSAI) {
-                        ogs_error("No S-NSSAI");
-                        group = NGAP_Cause_PR_protocol;
-                        cause = NGAP_CauseProtocol_semantic_error;
-                        r = ngap_send_ran_configuration_update_failure(
-                                gnb, group, cause);
-                        ogs_expect(r == OGS_OK);
-                        ogs_assert(r != OGS_ERROR);
-                        return;
-                    }
-
-                    ogs_asn_OCTET_STRING_to_uint8(&s_NSSAI->sST,
-                        &gnb->supported_ta_list[i].
-                            bplmn_list[j].s_nssai[k].sst);
-                    if (!s_NSSAI->sD) {
-                        gnb->supported_ta_list[i].bplmn_list[j].
-                            s_nssai[k].sd.v = OGS_S_NSSAI_NO_SD_VALUE;
-                    } else {
-                        ogs_asn_OCTET_STRING_to_uint24(s_NSSAI->sD,
-                        &gnb->supported_ta_list[i].bplmn_list[j].s_nssai[k].sd);
-                    }
-
-                    ogs_debug("    S_NSSAI[SST:%d SD:0x%x]",
-                        gnb->supported_ta_list[i].bplmn_list[j].s_nssai[k].sst,
-                        gnb->supported_ta_list[i].bplmn_list[j].
-                            s_nssai[k].sd.v);
-
-                    gnb->supported_ta_list[i].bplmn_list[j].num_of_s_nssai++;
-                }
-
-                gnb->supported_ta_list[i].num_of_bplmn_list++;
-            }
-
-            gnb->num_of_supported_ta_list++;
-        }
-
-        if (gnb->num_of_supported_ta_list == 0) {
-            ogs_warn("RANConfigurationUpdate failure:");
-            ogs_warn("    No supported TA exist in request");
+        num_of_ta = ogs_min(OGS_ASN_LIST_COUNT(SupportedTAList),
+                (int)OGS_ARRAY_SIZE(gnb->supported_ta_list));
+        if (num_of_ta == 0) {
+            ogs_warn("RANConfigurationUpdate failure: no supported TA");
             group = NGAP_Cause_PR_protocol;
             cause =
                 NGAP_CauseProtocol_message_not_compatible_with_receiver_state;
-
-            r = ngap_send_ran_configuration_update_failure(gnb, group, cause);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
-            return;
+            goto reject;
         }
 
-        if (!served_tai_is_found(gnb)) {
-            ogs_warn("RANConfigurationUpdate failure:");
-            ogs_warn("    Cannot find Served TAI. "
-                        "Check 'amf.tai' configuration");
+        ta_list = ogs_calloc(num_of_ta, sizeof(*ta_list));
+        if (!ta_list) {
+            ogs_error("Cannot allocate supported TA list");
+            group = NGAP_Cause_PR_misc;
+            cause = NGAP_CauseMisc_control_processing_overload;
+            goto reject;
+        }
+        if (!parse_supported_ta_list(SupportedTAList, ta_list, num_of_ta))
+            goto reject;
+
+        if (!gnb_has_served_tai(ta_list, num_of_ta)) {
+            ogs_warn("RANConfigurationUpdate failure: "
+                    "no advertised TAI matches amf.tai");
             group = NGAP_Cause_PR_misc;
             cause = NGAP_CauseMisc_unknown_PLMN_or_SNPN;
-
-            r = ngap_send_ran_configuration_update_failure(gnb, group, cause);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
-            return;
+            goto reject;
         }
 
-        if (!s_nssai_is_found(gnb)) {
-            ogs_warn("RANConfigurationUpdate failure:");
-            ogs_warn("    Cannot find S_NSSAI. "
-                        "Check 'amf.plmn_support.s_nssai' configuration");
+        if (!s_nssai_is_found(ta_list, num_of_ta)) {
+            ogs_warn("RANConfigurationUpdate failure: "
+                    "no advertised S-NSSAI matches amf.plmn_support");
             group = NGAP_Cause_PR_radioNetwork;
             cause = NGAP_CauseRadioNetwork_slice_not_supported;
-
-            r = ngap_send_ran_configuration_update_failure(gnb, group, cause);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
-            return;
+            goto reject;
         }
+
+        memcpy(gnb->supported_ta_list, ta_list, num_of_ta * sizeof(*ta_list));
+        gnb->num_of_supported_ta_list = num_of_ta;
+        ogs_free(ta_list);
+    }
+
+    if (GlobalRANNodeID) {
+        /*
+         * The PLMN and gNB ID are re-indexed together as one identity. An
+         * invalid length or PLMN from the gNB was already rejected above, so
+         * this cannot fail.
+         */
+        ogs_assert(OGS_OK == amf_gnb_set_gnb_id(gnb,
+                    (ogs_plmn_id_t *)globalGNB_ID->pLMNIdentity.buf,
+                    gnb_id, gnb_id_length));
     }
 
     if (PagingDRX)
         ogs_debug("    PagingDRX[%ld]", *PagingDRX);
 
     ogs_expect(OGS_OK == ngap_send_ran_configuration_update_ack(gnb));
+    return;
+
+reject:
+    if (ta_list)
+        ogs_free(ta_list);
+    r = ngap_send_ran_configuration_update_failure(gnb, group, cause);
+    ogs_expect(r == OGS_OK);
+    ogs_assert(r != OGS_ERROR);
+}
+
+void ngap_handle_amf_configuration_update_ack(
+        amf_gnb_t *gnb, ogs_ngap_message_t *message)
+{
+    char buf[OGS_ADDRSTRLEN];
+
+    NGAP_SuccessfulOutcome_t *SuccessfulOutcome = NULL;
+    NGAP_AMFConfigurationUpdateAcknowledge_t
+        *AMFConfigurationUpdateAcknowledge = NULL;
+
+    ogs_assert(gnb);
+    ogs_assert(gnb->sctp.sock);
+
+    ogs_assert(message);
+    SuccessfulOutcome = message->choice.successfulOutcome;
+    ogs_assert(SuccessfulOutcome);
+    AMFConfigurationUpdateAcknowledge =
+        SuccessfulOutcome->value.choice.AMFConfigurationUpdateAcknowledge;
+    ogs_assert(AMFConfigurationUpdateAcknowledge);
+
+    ogs_info("AMFConfigurationUpdateAcknowledge : IP[%s] GNB_ID[0x%x]",
+            OGS_ADDR(gnb->sctp.addr, buf), gnb->gnb_id);
+}
+
+void ngap_handle_amf_configuration_update_failure(
+        amf_gnb_t *gnb, ogs_ngap_message_t *message)
+{
+    char buf[OGS_ADDRSTRLEN];
+    int i;
+    long wait_sec = 0;
+
+    NGAP_UnsuccessfulOutcome_t *UnsuccessfulOutcome = NULL;
+    NGAP_AMFConfigurationUpdateFailure_t *AMFConfigurationUpdateFailure = NULL;
+
+    NGAP_AMFConfigurationUpdateFailureIEs_t *ie = NULL;
+    NGAP_Cause_t *Cause = NULL;
+    NGAP_TimeToWait_t *TimeToWait = NULL;
+
+    ogs_assert(gnb);
+    ogs_assert(gnb->sctp.sock);
+
+    ogs_assert(message);
+    UnsuccessfulOutcome = message->choice.unsuccessfulOutcome;
+    ogs_assert(UnsuccessfulOutcome);
+    AMFConfigurationUpdateFailure =
+        UnsuccessfulOutcome->value.choice.AMFConfigurationUpdateFailure;
+    ogs_assert(AMFConfigurationUpdateFailure);
+
+    ogs_warn("AMFConfigurationUpdateFailure");
+
+    for (i = 0; i < OGS_ASN_LIST_COUNT(
+                AMFConfigurationUpdateFailure->protocolIEs); i++) {
+        ie = OGS_ASN_LIST_GET(AMFConfigurationUpdateFailure->protocolIEs, i);
+        switch (ie->id) {
+        case NGAP_ProtocolIE_ID_id_Cause:
+            Cause = ie->value.choice.Cause;
+            break;
+        case NGAP_ProtocolIE_ID_id_TimeToWait:
+            TimeToWait = ie->value.choice.TimeToWait;
+            break;
+        default:
+            break;
+        }
+    }
+
+    ogs_warn("    IP[%s] GNB_ID[0x%x]",
+            OGS_ADDR(gnb->sctp.addr, buf), gnb->gnb_id);
+
+    if (!Cause) {
+        ogs_error("No Cause");
+        return;
+    }
+
+    ogs_warn("    Cause[Group:%d Cause:%d]",
+            Cause->present, (int)Cause->choice.radioNetwork);
+
+    if (TimeToWait) {
+        switch (*TimeToWait) {
+        case NGAP_TimeToWait_v1s:
+            wait_sec = 1;
+            break;
+        case NGAP_TimeToWait_v2s:
+            wait_sec = 2;
+            break;
+        case NGAP_TimeToWait_v5s:
+            wait_sec = 5;
+            break;
+        case NGAP_TimeToWait_v10s:
+            wait_sec = 10;
+            break;
+        case NGAP_TimeToWait_v20s:
+            wait_sec = 20;
+            break;
+        case NGAP_TimeToWait_v60s:
+            wait_sec = 60;
+            break;
+        default:
+            ogs_error("Invalid TimeToWait[%ld]", (long)*TimeToWait);
+            break;
+        }
+
+        if (wait_sec > 0) {
+            /* TS 38.413 8.7.3.3: if the Time to Wait IE is included,
+             * the AMF shall wait at least for the indicated time before
+             * reinitiating the AMF Configuration Update procedure
+             * towards the same NG-RAN node. ngap_send_amf_configuration_
+             * update() defers re-initiation until this deadline. */
+            gnb->amf_config_update_wait_until =
+                ogs_get_monotonic_time() + ogs_time_from_sec(wait_sec);
+            ogs_warn("    TimeToWait[%ld] : re-initiation deferred "
+                    "for %ld seconds", (long)*TimeToWait, wait_sec);
+        }
+    }
 }
 
 void ngap_handle_ng_reset(
         amf_gnb_t *gnb, ogs_ngap_message_t *message)
 {
     char buf[OGS_ADDRSTRLEN];
-    int i, r, old_xact_count = 0, new_xact_count = 0;
+    int i, r;
 
     NGAP_InitiatingMessage_t *initiatingMessage = NULL;
     NGAP_NGReset_t *NGReset = NULL;
@@ -5187,8 +4999,6 @@ void ngap_handle_ng_reset(
     NGAP_Cause_t *Cause = NULL;
     NGAP_ResetType_t *ResetType = NULL;
     NGAP_UE_associatedLogicalNG_connectionList_t *partOfNG_Interface = NULL;
-
-    ran_ue_t *iter = NULL;
 
     ogs_assert(gnb);
     ogs_assert(gnb->sctp.sock);
@@ -5243,8 +5053,7 @@ void ngap_handle_ng_reset(
     case NGAP_ResetType_PR_nG_Interface:
         ogs_warn("    NGAP_ResetType_PR_nG_Interface");
 
-        amf_sbi_send_deactivate_all_ue_in_gnb(
-                gnb, AMF_REMOVE_S1_CONTEXT_BY_RESET_ALL);
+        amf_sbi_send_deactivate_all_ue_in_gnb(gnb);
 
     /*
      * TS38.413
@@ -5275,11 +5084,9 @@ void ngap_handle_ng_reset(
      * for new UE-associated logical NG-connections over the NG interface,
      * the AMF shall respond with the NG RESET ACKNOWLEDGE message.
      */
-        if (ogs_list_count(&gnb->ran_ue_list) == 0) {
-            r = ngap_send_ng_reset_ack(gnb, NULL);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
-        }
+        r = ngap_send_ng_reset_ack(gnb, NULL);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
 
         break;
 
@@ -5289,24 +5096,11 @@ void ngap_handle_ng_reset(
         partOfNG_Interface = ResetType->choice.partOfNG_Interface;
         ogs_assert(partOfNG_Interface);
 
-        if (gnb->ng_reset_ack)
-            ogs_pkbuf_free(gnb->ng_reset_ack);
-
-        gnb->ng_reset_ack = ogs_ngap_build_ng_reset_ack(partOfNG_Interface);
-        if (!gnb->ng_reset_ack) {
-            ogs_error("ogs_ngap_build_ng_reset_ack() failed");
-            return;
-        }
-
         for (i = 0; i < OGS_ASN_LIST_COUNT(partOfNG_Interface); i++) {
             NGAP_UE_associatedLogicalNG_connectionItem_t *item = NULL;
             uint64_t amf_ue_ngap_id;
 
             ran_ue_t *ran_ue = NULL;
-            amf_ue_t *amf_ue = NULL;
-
-            old_xact_count = 0;
-            new_xact_count = 0;
 
             item = (NGAP_UE_associatedLogicalNG_connectionItem_t *)
                         OGS_ASN_LIST_GET(partOfNG_Interface, i);
@@ -5372,57 +5166,17 @@ void ngap_handle_ng_reset(
                 continue;
             }
 
-            /* RAN_UE Context where PartOfNG_interface was requested */
-            ran_ue->part_of_ng_reset_requested = true;
-
-            amf_ue = amf_ue_find_by_id(ran_ue->amf_ue_id);
-            /*
-             * Issues #1928
-             *
-             * By ran_ue_deassociate(amf_ue->ran_ue),
-             * 'ran_ue->amf_ue' could be NULL.
-             *
-             * As such, we should not use the ogs_assert() like the following.
-             * ogs_assert(ran_ue->amf_ue);
-             */
-            if (amf_ue) {
-                old_xact_count = amf_sess_xact_count(amf_ue);
-
-                amf_sbi_send_deactivate_all_sessions(
-                    ran_ue, amf_ue, AMF_REMOVE_S1_CONTEXT_BY_RESET_PARTIAL,
-                    NGAP_Cause_PR_radioNetwork,
+            amf_cleanup_lost_ng_connection(ran_ue, NGAP_Cause_PR_radioNetwork,
                     NGAP_CauseRadioNetwork_failure_in_radio_interface_procedure);
-
-                new_xact_count = amf_sess_xact_count(amf_ue);
-            } else {
-                ogs_warn("UE(amf-ue) context has already been removed");
-                ogs_warn("   AMF_UE_NGAP_ID[%lld] RAN_UE_NGAP_ID[%lld]",
-                            (long long)ran_ue->amf_ue_ngap_id,
-                            (long long)ran_ue->ran_ue_ngap_id);
-            }
-
-            if (old_xact_count == new_xact_count) ran_ue_remove(ran_ue);
         }
 
-        ogs_list_for_each(&gnb->ran_ue_list, iter) {
-            if (iter->part_of_ng_reset_requested == true) {
-                /* The GNB_UE context
-                 * where PartOfNG_interface was requested
-                 * still remains */
-                return;
-            }
-        }
-
-        /* All GNB_UE context
-         * where PartOfNG_interface was requested
-         * REMOVED */
-        ogs_assert(gnb->ng_reset_ack);
-        r = ngap_send_to_gnb(gnb, gnb->ng_reset_ack, NGAP_NON_UE_SIGNALLING);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
-
-        /* Clear NG-Reset Ack Buffer */
-        gnb->ng_reset_ack = NULL;
+        /*
+         * [Issue #5337] Every listed RAN UE is removed now, so each partial
+         * NG Reset is acknowledged at once, with its own list.
+         */
+        r = ngap_send_ng_reset_ack(gnb, partOfNG_Interface);
+        if (r != OGS_OK)
+            ogs_error("ngap_send_ng_reset_ack() failed [%d]", r);
         break;
     default:
         ogs_warn("Invalid ResetType[%d]", ResetType->present);
@@ -5432,11 +5186,11 @@ void ngap_handle_ng_reset(
 
 void ngap_handle_error_indication(amf_gnb_t *gnb, ogs_ngap_message_t *message)
 {
-    int i;
+    int i, r;
     char buf[OGS_ADDRSTRLEN];
     uint64_t amf_ue_ngap_id;
 
-    ran_ue_t *ran_ue = NULL;
+    ran_ue_t *ran_ue = NULL, *source_ue = NULL;
 
     NGAP_InitiatingMessage_t *initiatingMessage = NULL;
     NGAP_ErrorIndication_t *ErrorIndication = NULL;
@@ -5492,7 +5246,18 @@ void ngap_handle_error_indication(amf_gnb_t *gnb, ogs_ngap_message_t *message)
         if (!ran_ue)
             ogs_warn("No RAN UE Context : AMF_UE_NGAP_ID[%lld]",
                     (long long)amf_ue_ngap_id);
-        else
+        else if (ran_ue->gnb_id != gnb->id) {
+            /*
+             * TS 38.413 10.6: the local release is of a connection of
+             * the same NG interface; a UE of another gNB is unknown here
+             */
+            ogs_warn("AMF_UE_NGAP_ID[%lld] does not belong to this gNB "
+                    "[UE:gNB-ID:%llu, Message:gNB-ID:%llu]",
+                    (long long)amf_ue_ngap_id,
+                    (unsigned long long)ran_ue->gnb_id,
+                    (unsigned long long)gnb->id);
+            ran_ue = NULL;
+        } else
             ogs_warn("    RAN_UE_NGAP_ID[%lld] AMF_UE_NGAP_ID[%lld]",
                     (long long)ran_ue->ran_ue_ngap_id,
                     (long long)ran_ue->amf_ue_ngap_id);
@@ -5513,9 +5278,41 @@ void ngap_handle_error_indication(amf_gnb_t *gnb, ogs_ngap_message_t *message)
                 Cause->present, (int)Cause->choice.radioNetwork);
     }
 
+    /*
+     * TS 38.413 8.4.1.3: an ERROR INDICATION from a target that has not
+     * acknowledged fails the Handover Preparation
+     */
+    if (ran_ue && ran_ue->gnb_id == gnb->id &&
+        ran_ue->ran_ue_ngap_id == INVALID_UE_NGAP_ID &&
+        (source_ue = ran_ue_find_by_id(ran_ue->source_ue_id))) {
+        amf_ue_t *amf_ue = amf_ue_find_by_id(ran_ue->amf_ue_id);
+        NGAP_Cause_t ho_cause;
+
+        /* TS 38.413 10.6: the target answered its release; release it */
+        if (ran_ue->ue_ctx_rel_action != NGAP_UE_CTX_REL_INVALID_ACTION) {
+            ngap_handle_ue_context_release_action(ran_ue);
+            return;
+        }
+
+        ogs_warn("    Handover preparation failed in target "
+                "[AMF_UE_NGAP_ID:%lld]", (long long)ran_ue->amf_ue_ngap_id);
+
+        source_ue_deassociate_target_ue(ran_ue);
+        ran_ue_remove(ran_ue);
+        if (amf_ue) amf_ue->ho_rejected++;
+
+        memset(&ho_cause, 0, sizeof(ho_cause));
+        ho_cause.present = NGAP_Cause_PR_radioNetwork;
+        ho_cause.choice.radioNetwork =
+            NGAP_CauseRadioNetwork_ho_failure_in_target_5GC_ngran_node_or_target_system;
+        r = ngap_send_handover_preparation_failure(source_ue, &ho_cause);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return;
+    }
+
     if (ran_ue) {
         amf_ue_t *amf_ue = NULL;
-        int xact_count = 0;
         NGAP_Cause_PR group = NGAP_Cause_PR_protocol;
         long cause = NGAP_CauseProtocol_unspecified;
 
@@ -5553,27 +5350,11 @@ void ngap_handle_error_indication(amf_gnb_t *gnb, ogs_ngap_message_t *message)
             break;
         }
 
+        /* Keep the NAS timers if another NG connection serves the UE */
         amf_ue = amf_ue_find_by_id(ran_ue->amf_ue_id);
-        if (amf_ue) {
+        if (amf_ue && amf_ue->ran_ue_id == ran_ue->id)
             CLEAR_AMF_UE_ALL_TIMERS(amf_ue);
 
-            xact_count = amf_sess_xact_count(amf_ue);
-
-            amf_sbi_send_deactivate_all_sessions(
-                    ran_ue, amf_ue,
-                    AMF_REMOVE_N2_CONTEXT_BY_ERROR_INDICATION,
-                    group, cause);
-
-            if (amf_sess_xact_count(amf_ue) == xact_count) {
-                ogs_debug("    SUPI[%s]", amf_ue->supi);
-                amf_ue_deassociate_ran_ue(amf_ue, ran_ue);
-                ran_ue_remove(ran_ue);
-                ogs_timer_start(amf_ue->mobile_reachable.timer,
-                        ogs_time_from_sec(
-                            amf_self()->time.t3512.value + 240));
-            }
-        } else {
-            ran_ue_remove(ran_ue);
-        }
+        amf_cleanup_lost_ng_connection(ran_ue, group, cause);
     }
 }

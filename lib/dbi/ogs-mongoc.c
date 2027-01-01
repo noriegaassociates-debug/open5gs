@@ -66,7 +66,8 @@ static char *masked_db_uri(const char *db_uri)
         masked = ogs_msprintf("mongodb://*****:*****@%s", array[1]);
         ogs_assert(masked);
     } else {
-        masked = ogs_strdup(array[0]);
+        /* There is no token if db_uri has only the delimiter */
+        masked = ogs_strdup(array[0] ? array[0] : "");
         ogs_assert(masked);
     }
 
@@ -110,7 +111,10 @@ int ogs_mongoc_init(const char *db_uri)
     ogs_assert(uri);
 
     self.name = mongoc_uri_get_database(uri);
-    ogs_assert(self.name);
+    if (!self.name) {
+        ogs_error("No database name in DB URI [%s]", self.masked_db_uri);
+        return OGS_ERROR;
+    }
 
     self.database = mongoc_client_get_database(self.client, self.name);
     ogs_assert(self.database);
@@ -156,65 +160,48 @@ ogs_mongoc_t *ogs_mongoc(void)
     return &self;
 }
 
-int ogs_dbi_init(const char *db_uri)
+int ogs_dbi_mongodb_init(const char *db_uri)
 {
     int rv;
 
-    ogs_assert(db_uri);
+    if (!db_uri)
+        return OGS_OK;
+
+    /* From db_uri without a value, or an empty DB_URI in the environment */
+    if (!db_uri[0]) {
+        ogs_error("Empty db_uri");
+        return OGS_ERROR;
+    }
 
     rv = ogs_mongoc_init(db_uri);
-    if (rv != OGS_OK) return rv;
+    if (rv != OGS_OK) {
+        ogs_error("ogs_mongoc_init() failed");
+        return rv;
+    }
 
     if (ogs_mongoc()->client && ogs_mongoc()->name) {
         self.collection.subscriber = mongoc_client_get_collection(
             ogs_mongoc()->client, ogs_mongoc()->name, "subscribers");
         ogs_assert(self.collection.subscriber);
+
+        self.collection.eir = mongoc_client_get_collection(
+            ogs_mongoc()->client, ogs_mongoc()->name, "eir");
+        ogs_assert(self.collection.eir);
     }
 
     return OGS_OK;
 }
 
-void ogs_dbi_final(void)
+void ogs_dbi_mongodb_final(void)
 {
     if (self.collection.subscriber) {
         mongoc_collection_destroy(self.collection.subscriber);
+        self.collection.subscriber = NULL;
     }
-
-#if MONGOC_CHECK_VERSION(1, 9, 0)
-    if (self.stream) {
-        mongoc_change_stream_destroy(self.stream);
+    if (self.collection.eir) {
+        mongoc_collection_destroy(self.collection.eir);
+        self.collection.eir = NULL;
     }
-#endif
 
     ogs_mongoc_final();
-}
-
-int ogs_dbi_collection_watch_init(void)
-{
-#if MONGOC_CHECK_VERSION(1, 9, 0)
-    bson_t empty = BSON_INITIALIZER;    
-    const bson_t *err_doc;
-    bson_error_t error;
-    bson_t *options = BCON_NEW("fullDocument", "updateLookup");
-   
-    ogs_mongoc()->stream = mongoc_collection_watch(self.collection.subscriber,
-        &empty, options);
-
-    if (mongoc_change_stream_error_document(ogs_mongoc()->stream, &error,
-            &err_doc)) {
-        if (!bson_empty (err_doc)) {
-            ogs_error("Change Stream Error.  Enable replica sets to "
-                "enable database updates to be sent to MME.");
-        } else {
-            ogs_error("Client Error: %s\n", error.message);
-        }
-        return OGS_ERROR;
-    } else {
-        ogs_info("Change Streams are Enabled.");
-    }
-
-    return OGS_OK;
-# else
-    return OGS_ERROR;
-#endif
 }

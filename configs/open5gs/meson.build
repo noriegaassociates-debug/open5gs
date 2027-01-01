@@ -36,8 +36,12 @@ open5gs_conf = '''
     udm.yaml
     udr.yaml
     pcf.yaml
+    policy.yaml
+    subscriber.yaml
     nssf.yaml
     bsf.yaml
+    eir.yaml
+    equipment.yaml
 '''.split()
 
 foreach file : open5gs_conf

@@ -299,6 +299,7 @@ typedef struct test_ue_s {
     char *imsi;
     char *suci; /* TS33.501 : SUCI */
     char *supi; /* TS33.501 : SUPI */
+    char *eir_fixture_id; /* Owned common-test equipment record, if any */
 
     uint8_t imsi_buf[OGS_MAX_IMSI_LEN];
     int imsi_len;
@@ -405,11 +406,20 @@ typedef struct test_ue_s {
     /* 5GC: Last received message */
     S1AP_ProcedureCode_t ngap_procedure_code;
     uint8_t gmm_message_type;
+    ogs_nas_5gmm_cause_t registration_reject_cause;
+    ogs_nas_5gmm_cause_t dl_nas_transport_cause; /* 0 without 5GMM cause */
+    uint8_t dl_nas_transport_psi;
     uint8_t gsm_message_type;
+    uint8_t gsm_status_cause;
+    uint8_t gsm_reject_cause;
+    uint8_t gsm_psi; /* PSI of the 5GSM header */
 
     /* EPC: Last received message */
     S1AP_ProcedureCode_t s1ap_procedure_code;
+    S1AP_CauseNas_t s1ap_release_nas_cause; /* -1 for a non-NAS release */
     uint8_t emm_message_type;
+    ogs_nas_emm_cause_t attach_reject_cause;
+    ogs_nas_emm_cause_t tau_reject_cause;
     uint8_t esm_message_type;
 
     test_sess_t *sess;
@@ -450,6 +460,7 @@ typedef struct test_sess_s {
 
     struct {
         bool data_forwarding_not_possible;
+        bool indirect_data_forwarding;
 
         /* Indirect DL Forwarding */
         uint32_t upf_dl_teid;
@@ -477,6 +488,8 @@ typedef struct test_bearer_s {
 
     uint8_t         qfi;            /* 5GC */
     uint8_t         ebi;            /* EPC */
+
+    ogs_qos_t       qos;            /* NGAP QoS flow or S1AP E-RAB parameters */
 
     uint32_t        sgw_s1u_teid;   /* SGW-S1U TEID */
     ogs_ip_t        sgw_s1u_ip;     /* SGW-S1U IPv4/IPv6 */
@@ -529,14 +542,38 @@ test_bearer_t *test_bearer_find_by_ue_ebi(test_ue_t *test_ue, uint8_t ebi);
 
 test_bearer_t *test_qos_flow_find_by_qfi(test_sess_t *sess, uint8_t qfi);
 
+/* Open subscriber_file, equipment_file and MongoDB, as they are set in the
+ * configuration. The tests need at least subscriber_file or MongoDB. */
+void test_db_init(void);
+void test_db_final(void);
+
+/*
+ * Make sure that the network functions can find the subscriber. If it is in
+ * subscriber_file, do nothing. They use the file before MongoDB, and read it
+ * only when they start. The subscription in the file must be the same as in
+ * the document. Otherwise, insert the document into MongoDB.
+ *
+ * If the configuration has an EIR, do the same for the equipment of the UE with
+ * equipment_file. The equipment in the file must be WHITELISTED.
+ *
+ * test_db_remove_ue() does not remove a subscriber in subscriber_file.
+ */
 int test_db_insert_ue(test_ue_t *test_ue, bson_t *doc);
 int test_db_remove_ue(test_ue_t *test_ue);
+/* The same, but without the equipment. EIR verdict tests manage equipment
+ * records independently. */
+int test_db_insert_subscriber(test_ue_t *test_ue, bson_t *doc);
+int test_db_remove_subscriber(test_ue_t *test_ue);
+/* test_db_final() calls this, including after an early test failure. */
+int test_db_cleanup_eir(void);
 
 bson_t *test_db_new_simple(test_ue_t *test_ue);
 bson_t *test_db_new_qos_flow(test_ue_t *test_ue);
+bson_t *test_db_new_qos_flow_non_gbr(test_ue_t *test_ue);
 bson_t *test_db_new_qos_flow_bi_directional(test_ue_t *test_ue);
 bson_t *test_db_new_session(test_ue_t *test_ue);
 bson_t *test_db_new_ims(test_ue_t *test_ue);
+bson_t *test_db_new_ims_non_gbr(test_ue_t *test_ue);
 bson_t *test_db_new_slice_with_same_dnn(test_ue_t *test_ue);
 bson_t *test_db_new_slice_with_different_dnn(test_ue_t *test_ue);
 bson_t *test_db_new_non3gpp(test_ue_t *test_ue);

@@ -84,7 +84,11 @@ typedef struct ogs_pfcp_context_s {
 typedef struct ogs_pfcp_node_s {
     ogs_lnode_t     lnode;          /* A node of list_t */
 
-    ogs_sockaddr_t  *config_addr; /* Configured addresses */
+    /*
+     * Addresses of the peer in the configuration file.
+     * NULL if the peer is not there, and we learned it from its packet.
+     */
+    ogs_sockaddr_t  *config_addr;
     ogs_pfcp_node_id_t node_id;     /* PFCP node ID */
 
     /* List of addresses:: final merged address list */
@@ -154,8 +158,9 @@ typedef struct ogs_pfcp_pdr_s {
 
     struct {
         struct {
-            int len;
+            bool registered; /* This PDR owns the hash entry */
             uint32_t key;
+            ogs_pfcp_object_type_e type;
         } teid;
     } hash;
 
@@ -230,7 +235,7 @@ typedef struct ogs_pfcp_far_s {
 
     struct {
         struct {
-            int len;
+            int len; /* Non-zero when this FAR owns the hash entry */
             ogs_pfcp_far_hash_f_teid_t key;
         } f_teid;
 
@@ -339,6 +344,23 @@ typedef struct ogs_pfcp_sess_s {
     OGS_POOL(bar_id_pool, uint8_t);
 } ogs_pfcp_sess_t;
 
+/*
+ * Rule IDs held by a session before processing a modification.
+ * Fields and hash entries are not snapshotted; cleanup removes new IDs only.
+ * has_bar records presence because a session has at most one BAR.
+ */
+typedef struct ogs_pfcp_sess_mark_s {
+    uint32_t            pdr_id[OGS_MAX_NUM_OF_PDR];
+    uint32_t            far_id[OGS_MAX_NUM_OF_FAR];
+    uint32_t            urr_id[OGS_MAX_NUM_OF_URR];
+    uint32_t            qer_id[OGS_MAX_NUM_OF_QER];
+    int                 num_of_pdr;
+    int                 num_of_far;
+    int                 num_of_urr;
+    int                 num_of_qer;
+    bool                has_bar;
+} ogs_pfcp_sess_mark_t;
+
 typedef struct ogs_pfcp_subnet_s ogs_pfcp_subnet_t;
 typedef struct ogs_pfcp_ue_ip_s {
     uint32_t        addr[4];
@@ -416,17 +438,22 @@ ogs_pfcp_node_t *ogs_pfcp_node_find(ogs_list_t *list,
     ogs_pfcp_node_id_t *node_id, ogs_sockaddr_t *from);
 int ogs_pfcp_node_merge(ogs_pfcp_node_t *node,
     ogs_pfcp_node_id_t *node_id, ogs_sockaddr_t *from);
+ogs_sockaddr_t *ogs_pfcp_node_next_addr(ogs_pfcp_node_t *node);
 void ogs_pfcp_node_remove(ogs_list_t *list, ogs_pfcp_node_t *node);
 void ogs_pfcp_node_remove_all(ogs_list_t *list);
 bool ogs_pfcp_node_id_compare(
         const ogs_pfcp_node_id_t *id1, const ogs_pfcp_node_id_t *id2);
 
 ogs_gtpu_resource_t *ogs_pfcp_find_gtpu_resource(ogs_list_t *list,
-        char *dnn, ogs_pfcp_interface_t source_interface);
+        const char *dnn, ogs_pfcp_interface_t pfcp_interface,
+        ogs_pfcp_3gpp_interface_type_t interface_type, bool ipv4, bool ipv6);
 int ogs_pfcp_setup_far_gtpu_node(ogs_pfcp_far_t *far);
 int ogs_pfcp_setup_pdr_gtpu_node(ogs_pfcp_pdr_t *pdr);
 
 void ogs_pfcp_sess_clear(ogs_pfcp_sess_t *sess);
+void ogs_pfcp_sess_mark(ogs_pfcp_sess_t *sess, ogs_pfcp_sess_mark_t *mark);
+void ogs_pfcp_sess_clear_since_mark(
+        ogs_pfcp_sess_t *sess, const ogs_pfcp_sess_mark_t *mark);
 
 ogs_pfcp_pdr_t *ogs_pfcp_pdr_add(ogs_pfcp_sess_t *sess);
 ogs_pfcp_pdr_t *ogs_pfcp_pdr_find(
@@ -437,10 +464,8 @@ ogs_pfcp_pdr_t *ogs_pfcp_pdr_find_or_add(
 int ogs_pfcp_pdr_swap_teid(ogs_pfcp_pdr_t *pdr);
 
 uint8_t ogs_pfcp_object_teid_hash_set(
-        ogs_pfcp_object_type_e type, ogs_pfcp_pdr_t *pdr,
-        bool restoration_indication);
+        ogs_pfcp_object_type_e type, ogs_pfcp_pdr_t *pdr);
 ogs_pfcp_object_t *ogs_pfcp_object_find_by_teid(uint32_t teid);
-int ogs_pfcp_object_count_by_teid(ogs_pfcp_sess_t *sess, uint32_t teid);
 
 ogs_pfcp_pdr_t *ogs_pfcp_pdr_find_by_choose_id(
         ogs_pfcp_sess_t *sess, uint8_t choose_id);
@@ -450,6 +475,8 @@ void ogs_pfcp_pdr_reorder_by_precedence(
 void ogs_pfcp_pdr_associate_far(ogs_pfcp_pdr_t *pdr, ogs_pfcp_far_t *far);
 void ogs_pfcp_pdr_associate_urr(ogs_pfcp_pdr_t *pdr, ogs_pfcp_urr_t *urr);
 void ogs_pfcp_pdr_associate_qer(ogs_pfcp_pdr_t *pdr, ogs_pfcp_qer_t *qer);
+void ogs_pfcp_pdr_deassociate_all_urrs(ogs_pfcp_pdr_t *pdr);
+void ogs_pfcp_pdr_deassociate_qer(ogs_pfcp_pdr_t *pdr);
 void ogs_pfcp_pdr_remove(ogs_pfcp_pdr_t *pdr);
 void ogs_pfcp_pdr_remove_all(ogs_pfcp_sess_t *sess);
 

@@ -37,8 +37,8 @@ void nssf_context_init(void)
 
     ogs_log_install_domain(&__nssf_log_domain, "nssf", ogs_core()->log.level);
 
-    ogs_pool_init(&nssf_nsi_pool, ogs_app()->pool.nf);
-    ogs_pool_init(&nssf_home_pool, ogs_app()->pool.nf);
+    ogs_pool_init(&nssf_nsi_pool, ogs_runtime()->pool.nf);
+    ogs_pool_init(&nssf_home_pool, ogs_runtime()->pool.nf);
 
     context_initialized = 1;
 }
@@ -69,7 +69,7 @@ static int nssf_context_prepare(void)
 static int nssf_context_validation(void)
 {
     if (ogs_list_first(&self.nsi_list) == NULL) {
-        ogs_error("No nssf.nsi in '%s'", ogs_app()->file);
+        ogs_error("No nssf.nsi in '%s'", ogs_config()->file);
         return OGS_ERROR;
     }
 
@@ -83,7 +83,7 @@ int nssf_context_parse_config(void)
     ogs_yaml_iter_t root_iter;
     int idx = 0;
 
-    document = ogs_app()->document;
+    document = ogs_config()->document;
     ogs_assert(document);
 
     rv = nssf_context_prepare();
@@ -92,14 +92,20 @@ int nssf_context_parse_config(void)
     ogs_yaml_iter_init(&root_iter, document);
     while (ogs_yaml_iter_next(&root_iter)) {
         const char *root_key = ogs_yaml_iter_key(&root_iter);
-        ogs_assert(root_key);
+        if (!root_key) {
+            ogs_error("Invalid top-level configuration key");
+            return OGS_ERROR;
+        }
         if ((!strcmp(root_key, "nssf")) &&
-            (idx++ == ogs_app()->config_section_id)) {
+            (idx++ == ogs_config()->section_id)) {
             ogs_yaml_iter_t nssf_iter;
             ogs_yaml_iter_recurse(&root_iter, &nssf_iter);
             while (ogs_yaml_iter_next(&nssf_iter)) {
                 const char *nssf_key = ogs_yaml_iter_key(&nssf_iter);
-                ogs_assert(nssf_key);
+                if (!nssf_key) {
+                    ogs_error("Invalid key in nssf");
+                    return OGS_ERROR;
+                }
                 if (!strcmp(nssf_key, "default")) {
                     /* handle config in sbi library */
                 } else if (!strcmp(nssf_key, "sbi")) {
@@ -108,7 +114,10 @@ int nssf_context_parse_config(void)
                     ogs_yaml_iter_recurse(&nssf_iter, &sbi_iter);
                     while (ogs_yaml_iter_next(&sbi_iter)) {
                         const char *sbi_key = ogs_yaml_iter_key(&sbi_iter);
-                        ogs_assert(sbi_key);
+                        if (!sbi_key) {
+                            ogs_error("Invalid key in nssf.sbi");
+                            return OGS_ERROR;
+                        }
                         if (!strcmp(sbi_key, "server")) {
                         } else if (!strcmp(sbi_key, "client")) {
                             ogs_yaml_iter_t client_iter;
@@ -116,7 +125,10 @@ int nssf_context_parse_config(void)
                             while (ogs_yaml_iter_next(&client_iter)) {
                                 const char *client_key =
                                     ogs_yaml_iter_key(&client_iter);
-                                ogs_assert(client_key);
+                                if (!client_key) {
+                                    ogs_error("Invalid key in nssf.sbi.client");
+                                    return OGS_ERROR;
+                                }
                                 if (!strcmp(client_key, "nsi")) {
                                     ogs_yaml_iter_t nsi_array, nsi_iter;
                                     ogs_yaml_iter_recurse(&client_iter,
@@ -146,10 +158,19 @@ int nssf_context_parse_config(void)
                                         while (ogs_yaml_iter_next(&nsi_iter)) {
                                             const char *nsi_key =
                                                 ogs_yaml_iter_key(&nsi_iter);
-                                            ogs_assert(nsi_key);
+                                            if (!nsi_key) {
+                                                ogs_error("Invalid key in "
+                                                        "nssf.sbi.client.nsi");
+                                                return OGS_ERROR;
+                                            }
                                             if (!strcmp(nsi_key, "uri")) {
                                                 uri = ogs_yaml_iter_value(
                                                         &nsi_iter);
+                                                if (!uri) {
+                                                    ogs_error("Cannot read "
+                                                            "nssf.sbi.client.nsi.uri");
+                                                    return OGS_ERROR;
+                                                }
                                             } else if (!strcmp(nsi_key,
                                                         "s_nssai")) {
                                                 ogs_yaml_iter_t s_nssai_iter;
@@ -161,19 +182,35 @@ int nssf_context_parse_config(void)
                                                     const char *s_nssai_key =
                                                         ogs_yaml_iter_key(
                                                                 &s_nssai_iter);
-                                                    ogs_assert(s_nssai_key);
+                                                    if (!s_nssai_key) {
+                                                        ogs_error("Invalid key in "
+                                                                "nssf.sbi.client.nsi.s_nssai");
+                                                        return OGS_ERROR;
+                                                    }
 
                                                     if (!strcmp(s_nssai_key,
                                                                 "sst")) {
                                                         sst =
                                                             ogs_yaml_iter_value(
                                                                 &s_nssai_iter);
+                                                        if (!sst) {
+                                                            ogs_error("Cannot read "
+                                                                    "nssf.sbi.client.nsi."
+                                                                    "s_nssai.sst");
+                                                            return OGS_ERROR;
+                                                        }
                                                     } else if (!strcmp(
                                                                 s_nssai_key,
                                                                 "sd")) {
                                                         sd =
                                                             ogs_yaml_iter_value(
                                                                 &s_nssai_iter);
+                                                        if (!sd) {
+                                                            ogs_error("Cannot read "
+                                                                    "nssf.sbi.client.nsi."
+                                                                    "s_nssai.sd");
+                                                            return OGS_ERROR;
+                                                        }
                                                     } else
                                                         ogs_warn(
                                                             "unknown key `%s`",

@@ -46,11 +46,19 @@ static int sess_fill_mm_context_decoded(mme_sess_t *sess, ogs_gtp1_mm_context_de
 
     ogs_kdf_ck_ik_idle_mobility(mme_ue->ul_count.i32, mme_ue->kasme, &mmctx_dec->ck[0], &mmctx_dec->ik[0]);
 
-    mmctx_dec->imeisv_len = sizeof(mme_ue->nas_mobile_identity_imeisv);
-    memcpy(&mmctx_dec->imeisv[0], &mme_ue->nas_mobile_identity_imeisv, sizeof(mme_ue->nas_mobile_identity_imeisv));
+    /* All zero if the UE sent no valid IMEISV. Omit the container then. */
+    if (mme_ue->nas_mobile_identity_imeisv.type ==
+            OGS_NAS_MOBILE_IDENTITY_IMEISV) {
+        mmctx_dec->imeisv_len = sizeof(mme_ue->nas_mobile_identity_imeisv);
+        memcpy(&mmctx_dec->imeisv[0], &mme_ue->nas_mobile_identity_imeisv,
+                sizeof(mme_ue->nas_mobile_identity_imeisv));
+    }
 
-    mmctx_dec->ms_network_capability_len = mme_ue->ms_network_capability.length;
-    memcpy(&mmctx_dec->ms_network_capability[0], ((uint8_t*)&mme_ue->ms_network_capability)+1, sizeof(mme_ue->ms_network_capability) - 1);
+    mmctx_dec->ms_network_capability_len =
+        ogs_min(mme_ue->ms_network_capability.length,
+                sizeof(mmctx_dec->ms_network_capability));
+    memcpy(&mmctx_dec->ms_network_capability[0], ((uint8_t*)&mme_ue->ms_network_capability)+1,
+           mmctx_dec->ms_network_capability_len);
 
     return OGS_OK;
 }
@@ -214,7 +222,7 @@ ogs_pkbuf_t *mme_gn_build_sgsn_context_request(
     req = &gtp1_message.sgsn_context_request;
     memset(&gtp1_message, 0, sizeof(ogs_gtp1_message_t));
 
-    guti_to_rai_ptmsi(&mme_ue->next.guti, &rai, &ptmsi);
+    guti_to_rai_ptmsi(&mme_ue->old_guti, &rai, &ptmsi);
 
     req->imsi.presence = 0;
 
@@ -301,6 +309,7 @@ ogs_pkbuf_t *mme_gn_build_sgsn_context_response(
 {
     ogs_gtp1_message_t gtp1_message;
     ogs_gtp1_sgsn_context_response_t *rsp = NULL;
+    uint8_t imsi[OGS_MAX_IMSI_LEN];
     mme_sess_t *sess = NULL;
     ogs_gtp1_gsn_addr_t mme_gnc_gsnaddr;
     int gsn_len;
@@ -321,10 +330,14 @@ ogs_pkbuf_t *mme_gn_build_sgsn_context_response(
     rsp->cause.u8 = cause;
 
     /* 3GPP TS 29.060 7.7.2 IMSI, Conditional */
-    rsp->imsi.presence = !!mme_ue;
+    rsp->imsi.presence = MME_UE_HAVE_IMSI(mme_ue);
     if (rsp->imsi.presence) {
-        rsp->imsi.data = mme_ue->imsi;
-        rsp->imsi.len = mme_ue->imsi_len;
+        /* The IE is always 8 octets. Pad an IMSI of fewer digits with 0xf,
+         * see ogs_gtp1_parse_imsi(). */
+        memset(imsi, 0xff, sizeof(imsi));
+        memcpy(imsi, mme_ue->imsi, mme_ue->imsi_len);
+        rsp->imsi.data = imsi;
+        rsp->imsi.len = sizeof(imsi);
     }
 
     if (cause != OGS_GTP1_CAUSE_REQUEST_ACCEPTED)

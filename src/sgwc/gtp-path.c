@@ -98,7 +98,7 @@ static void _gtpv2_c_recv_cb(short when, ogs_socket_t fd, void *data)
 
     e->pkbuf = pkbuf;
 
-    rv = ogs_queue_push(ogs_app()->queue, e);
+    rv = ogs_queue_push(ogs_runtime()->queue, e);
     if (rv != OGS_OK) {
         ogs_error("ogs_queue_push() failed:%d", (int)rv);
         ogs_pkbuf_free(e->pkbuf);
@@ -115,7 +115,7 @@ int sgwc_gtp_open(void)
         sock = ogs_gtp_server(node);
         if (!sock) return OGS_ERROR;
 
-        node->poll = ogs_pollset_add(ogs_app()->pollset,
+        node->poll = ogs_pollset_add(ogs_runtime()->pollset,
                 OGS_POLLIN, sock->fd, _gtpv2_c_recv_cb, sock);
         ogs_assert(node->poll);
     }
@@ -123,7 +123,7 @@ int sgwc_gtp_open(void)
         sock = ogs_gtp_server(node);
         if (!sock) return OGS_ERROR;
 
-        node->poll = ogs_pollset_add(ogs_app()->pollset,
+        node->poll = ogs_pollset_add(ogs_runtime()->pollset,
                 OGS_POLLIN, sock->fd, _gtpv2_c_recv_cb, sock);
         ogs_assert(node->poll);
     }
@@ -139,6 +139,35 @@ void sgwc_gtp_close(void)
 {
     ogs_socknode_remove_all(&ogs_gtp_self()->gtpc_list);
     ogs_socknode_remove_all(&ogs_gtp_self()->gtpc_list6);
+}
+
+ogs_gtp_node_t *sgwc_gtp_find_or_add_pgw(ogs_gtp2_f_teid_t *f_teid)
+{
+    ogs_list_t *list = &sgwc_self()->pgw_s5c_list;
+    ogs_gtp_node_t *pgw = NULL;
+
+    pgw = ogs_gtp_node_find_by_f_teid(list, f_teid);
+    if (pgw)
+        return pgw;
+
+    pgw = ogs_gtp_node_add_by_f_teid(list, f_teid, ogs_gtp_self()->gtpc_port);
+    if (!pgw) {
+        ogs_error("Cannot add PGW S5/S8-C peer");
+        return NULL;
+    }
+
+    /*
+     * A valid F-TEID can have no matching local GTP-C socket. Remove
+     * the new node before another session can reuse it without a socket.
+     */
+    if (ogs_gtp_connect(ogs_gtp_self()->gtpc_sock,
+                ogs_gtp_self()->gtpc_sock6, pgw) != OGS_OK) {
+        ogs_error("No local GTP-C socket for PGW S5/S8-C peer");
+        ogs_gtp_node_remove(list, pgw);
+        return NULL;
+    }
+
+    return pgw;
 }
 
 static void bearer_timeout(ogs_gtp_xact_t *xact, void *data)

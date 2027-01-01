@@ -29,6 +29,48 @@
 #define OGS_LOG_DOMAIN __esm_log_domain
 
 /*
+ * Get the PDN type that the UE requested from the received value
+ * (TS 24.301 Table 9.9.4.10.1).
+ *
+ * Returns 0 and sets pdn_type to IPv4, IPv6 or IPv4v6, otherwise returns
+ * the ESM cause to be used in PDN CONNECTIVITY REJECT.
+ */
+static ogs_nas_esm_cause_t esm_get_requested_pdn_type(
+        uint8_t received, uint8_t *pdn_type)
+{
+    ogs_assert(pdn_type);
+
+    /* The PDN type value has 3 bits. Bit 4 is spare. */
+    received &= 0x7;
+
+    switch (received) {
+    case OGS_NAS_EPS_PDN_TYPE_IPV4:
+    case OGS_NAS_EPS_PDN_TYPE_IPV6:
+    case OGS_NAS_EPS_PDN_TYPE_IPV4V6:
+        *pdn_type = received;
+        return 0;
+    case 4:
+        /* Unused. The network shall interpret it as IPv6. */
+        *pdn_type = OGS_NAS_EPS_PDN_TYPE_IPV6;
+        return 0;
+    case 0:
+    case 7:
+        /*
+         * TS 24.007 11.4.2: an IE with a reserved value is syntactically
+         * incorrect.
+         * TS 24.301 7.5.3 e): the PDN type is a mandatory IE, so reject the
+         * request with cause #96.
+         */
+        ogs_error("Reserved PDN type [%d]", received);
+        return OGS_NAS_ESM_CAUSE_INVALID_MANDATORY_INFORMATION;
+    default:
+        /* Non-IP(5) and Ethernet(6) */
+        ogs_error("PDN type [%d] is not supported", received);
+        return OGS_NAS_ESM_CAUSE_UNKNOWN_PDN_TYPE;
+    }
+}
+
+/*
  * Check whether the PDN Type requested by the UE is compatible with
  * the PDN Type provided by the subscription (HSS).
  *
@@ -79,6 +121,7 @@ int esm_handle_pdn_connectivity_request(
     mme_ue_t *mme_ue = NULL;
     mme_sess_t *sess = NULL;
     ogs_nas_esm_cause_t esm_cause;
+    uint8_t requested_pdn_type = 0;
     uint8_t security_protected_required = 0;
     const char *emergency_dnn = mme_self()->emergency.dnn;
     bool emergency;
@@ -112,15 +155,13 @@ int esm_handle_pdn_connectivity_request(
         return OGS_ERROR;
     }
 
-    if (req->request_type.type == OGS_NAS_EPS_PDN_TYPE_IPV4 ||
-        req->request_type.type == OGS_NAS_EPS_PDN_TYPE_IPV6 ||
-        req->request_type.type == OGS_NAS_EPS_PDN_TYPE_IPV4V6) {
-        /* OK */
-    } else {
-        /* NOT-allowed PDN Type */
+    esm_cause = esm_get_requested_pdn_type(
+            req->request_type.type, &requested_pdn_type);
+    if (esm_cause) {
+        ogs_error("Reject PDN connectivity [PTI:%d, ESM cause:%d]",
+                sess->pti, esm_cause);
         r = nas_eps_send_pdn_connectivity_reject(
-                sess, OGS_NAS_ESM_CAUSE_UNKNOWN_PDN_TYPE,
-                create_action);
+                sess, esm_cause, create_action);
         ogs_expect(r == OGS_OK);
         ogs_assert(r != OGS_ERROR);
         return OGS_ERROR;
@@ -128,10 +169,17 @@ int esm_handle_pdn_connectivity_request(
 
     memcpy(&sess->ue_request_type,
             &req->request_type, sizeof(sess->ue_request_type));
+    sess->ue_request_type.type = requested_pdn_type;
 
     security_protected_required = 0;
-    if (req->presencemask &
-        OGS_NAS_EPS_PDN_CONNECTIVITY_REQUEST_ESM_INFORMATION_TRANSFER_FLAG_PRESENT) {
+    /*
+     * TS 24.301 6.6.1.2.1 and 8.3.20.2: the ESM information request
+     * procedure is used during the attach procedure only, so ignore
+     * the ESM information transfer flag in a standalone request.
+     */
+    if (create_action == OGS_GTP_CREATE_IN_ATTACH_REQUEST &&
+        (req->presencemask &
+        OGS_NAS_EPS_PDN_CONNECTIVITY_REQUEST_ESM_INFORMATION_TRANSFER_FLAG_PRESENT)) {
         ogs_nas_esm_information_transfer_flag_t *esm_information_transfer_flag =
             &req->esm_information_transfer_flag;
         security_protected_required = 
@@ -160,7 +208,7 @@ int esm_handle_pdn_connectivity_request(
         } else {
             apn = req->access_point_name.apn;
         }
-        sess->session = mme_session_find_by_apn(mme_ue, apn);
+        mme_sess_set_session(sess, mme_session_find_by_apn(mme_ue, apn));
         if (!sess->session) {
             /* Invalid APN */
             r = nas_eps_send_pdn_connectivity_reject(
@@ -212,7 +260,7 @@ int esm_handle_pdn_connectivity_request(
 
     if (!sess->session) {
         /* Default APN */
-        sess->session = mme_default_session(mme_ue);
+        mme_sess_set_session(sess, mme_default_session(mme_ue));
     }
 
     if (sess->session) {
@@ -288,8 +336,8 @@ int esm_handle_information_response(
 
     if (rsp->presencemask &
             OGS_NAS_EPS_ESM_INFORMATION_RESPONSE_ACCESS_POINT_NAME_PRESENT) {
-        sess->session = mme_session_find_by_apn(
-                            mme_ue, rsp->access_point_name.apn);
+        mme_sess_set_session(sess, mme_session_find_by_apn(
+                            mme_ue, rsp->access_point_name.apn));
     }
 
     if (rsp->presencemask &
@@ -322,20 +370,20 @@ int esm_handle_information_response(
         }
 
         if (SESSION_CONTEXT_IS_AVAILABLE(mme_ue)) {
-            mme_csmap_t *csmap = mme_csmap_find_by_tai(&mme_ue->tai);
-            mme_ue->csmap = csmap;
+            mme_ue->csmap = mme_csmap_find_by_tai(&mme_ue->tai);
 
-            if (!csmap ||
-                mme_ue->network_access_mode ==
-                    OGS_NETWORK_ACCESS_MODE_ONLY_PACKET ||
-                mme_ue->nas_eps.attach.value ==
-                    OGS_NAS_ATTACH_TYPE_EPS_ATTACH) {
-                r = nas_eps_send_attach_accept(mme_ue);
-                ogs_expect(r == OGS_OK);
-                ogs_assert(r != OGS_ERROR);
-            } else {
-                ogs_assert(OGS_OK ==
+            if (mme_ue_needs_location_update(mme_ue)) {
+                ogs_expect(OGS_OK ==
                     sgsap_send_location_update_request(mme_ue));
+            } else {
+                r = nas_eps_send_attach_accept(mme_ue);
+                /*
+                 * The session already exists in the SGW. Do not return
+                 * an error here: the ESM exception path removes only
+                 * the MME session and would leave the SGW session behind.
+                 */
+                if (r != OGS_OK)
+                    ogs_error("nas_eps_send_attach_accept() failed [%d]", r);
             }
         } else {
             ogs_assert(OGS_OK ==
@@ -365,6 +413,8 @@ int esm_handle_bearer_resource_allocation_request(
     int r;
     mme_ue_t *mme_ue = NULL;
     mme_sess_t *sess = NULL;
+    uint8_t pti;
+    ogs_nas_esm_cause_t esm_cause;
 
     if (!bearer) {
         ogs_error("No bearer context");
@@ -381,8 +431,32 @@ int esm_handle_bearer_resource_allocation_request(
         return OGS_NOTFOUND;
     }
 
-    r = nas_eps_send_bearer_resource_allocation_reject(
-            mme_ue, sess->pti, OGS_NAS_ESM_CAUSE_NETWORK_FAILURE);
+    /*
+     * Use the PTI of the request, not sess->pti. A bearer procedure started
+     * by the network clears sess->pti, and the PTI of a request with an EPS
+     * bearer identity in the ESM header is not stored there.
+     *
+     * The UE ignores a reject with an unassigned PTI (TS 24.301 7.3.1),
+     * so such a request is only dropped.
+     */
+    pti = message->esm.h.procedure_transaction_identity;
+    if (pti == OGS_NAS_PROCEDURE_TRANSACTION_IDENTITY_UNASSIGNED) {
+        ogs_error("Bearer resource allocation request without a PTI");
+        return OGS_ERROR;
+    }
+
+    /* TS 24.301 7.3.2 c): the ESM header must have no EPS bearer identity */
+    if (message->esm.h.eps_bearer_identity !=
+            OGS_NAS_EPS_BEARER_IDENTITY_UNASSIGNED) {
+        ogs_warn("Bearer resource allocation request with EBI[%d] "
+                "in the ESM header", message->esm.h.eps_bearer_identity);
+        esm_cause = OGS_NAS_ESM_CAUSE_INVALID_EPS_BEARER_IDENTITY;
+    } else {
+        /* The MME does not support this procedure */
+        esm_cause = OGS_NAS_ESM_CAUSE_NETWORK_FAILURE;
+    }
+
+    r = nas_eps_send_bearer_resource_allocation_reject(mme_ue, pti, esm_cause);
     ogs_expect(r == OGS_OK);
     ogs_assert(r != OGS_ERROR);
 
@@ -392,7 +466,9 @@ int esm_handle_bearer_resource_allocation_request(
 int esm_handle_bearer_resource_modification_request(
         enb_ue_t *enb_ue, mme_bearer_t *bearer, ogs_nas_eps_message_t *message)
 {
+    int r;
     mme_ue_t *mme_ue = NULL;
+    uint8_t pti;
 
     if (!bearer) {
         ogs_error("No bearer context");
@@ -402,6 +478,45 @@ int esm_handle_bearer_resource_modification_request(
     if (!mme_ue) {
         ogs_warn("UE(mme-ue) context has already been removed");
         return OGS_NOTFOUND;
+    }
+
+    /*
+     * The UE ignores a reject with an unassigned PTI (TS 24.301 7.3.1),
+     * so such a request is only dropped.
+     */
+    pti = message->esm.h.procedure_transaction_identity;
+    if (pti == OGS_NAS_PROCEDURE_TRANSACTION_IDENTITY_UNASSIGNED) {
+        ogs_error("Bearer resource modification request without a PTI");
+        return OGS_ERROR;
+    }
+
+    /* TS 24.301 7.3.2 d): the ESM header must have no EPS bearer identity */
+    if (message->esm.h.eps_bearer_identity !=
+            OGS_NAS_EPS_BEARER_IDENTITY_UNASSIGNED) {
+        ogs_error("Bearer resource modification request with EBI[%d] "
+                "in the ESM header", message->esm.h.eps_bearer_identity);
+        r = nas_eps_send_bearer_resource_modification_reject(
+                mme_ue, pti, OGS_NAS_ESM_CAUSE_INVALID_EPS_BEARER_IDENTITY);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return OGS_ERROR;
+    }
+
+    /*
+     * TS 24.301 9.9.4.15: the Traffic flow aggregate description is
+     * M LV 2-256, so it cannot be empty, and an empty TAD cannot be
+     * encoded in the Bearer Resource Command.
+     * Reject it with ESM cause #96 as in TS 24.301 7.5.3 h.
+     */
+    if (message->esm.bearer_resource_modification_request.
+            traffic_flow_aggregate.length == 0) {
+        ogs_error("[%s] Empty Traffic flow aggregate description",
+                mme_ue->imsi_bcd);
+        r = nas_eps_send_bearer_resource_modification_reject(
+                mme_ue, pti, OGS_NAS_ESM_CAUSE_INVALID_MANDATORY_INFORMATION);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return OGS_ERROR;
     }
 
     ogs_assert(OGS_OK ==

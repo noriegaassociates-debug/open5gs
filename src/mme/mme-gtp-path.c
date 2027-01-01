@@ -25,8 +25,8 @@
 #include "mme-path.h"
 #include "s1ap-path.h"
 #include "mme-s11-build.h"
+#include "mme-s11-handler.h"
 #include "mme-sm.h"
-#include "mme-dns.h"
 
 static void _gtpv1v2_c_recv_cb(short when, ogs_socket_t fd, void *data)
 {
@@ -91,7 +91,7 @@ static void _gtpv1v2_c_recv_cb(short when, ogs_socket_t fd, void *data)
 
     e->pkbuf = pkbuf;
 
-    rv = ogs_queue_push(ogs_app()->queue, e);
+    rv = ogs_queue_push(ogs_runtime()->queue, e);
     if (rv != OGS_OK) {
         ogs_error("ogs_queue_push() failed:%d", (int)rv);
         ogs_pkbuf_free(e->pkbuf);
@@ -166,12 +166,24 @@ static void timeout(ogs_gtp_xact_t *xact, void *data)
     ogs_assert(mme_ue);
     enb_ue = enb_ue_find_by_id(mme_ue->enb_ue_id);
 
-    if (type == OGS_GTP2_CREATE_SESSION_REQUEST_TYPE &&
-        mme_dns_retry_on_gtp_timeout(sess))
-        return;
-
     switch (type) {
     case OGS_GTP2_DELETE_SESSION_REQUEST_TYPE:
+        if (xact->delete_action ==
+                OGS_GTP_DELETE_SEND_UPDATE_LOCATION_REQUEST ||
+            xact->delete_action ==
+                OGS_GTP_DELETE_HANDLE_PDN_CONNECTIVITY_REQUEST) {
+            /* Do not resume this Attach on a later deletion response. */
+            mme_ue->attach_session_delete_pending = false;
+        } else if (xact->delete_action == OGS_GTP_DELETE_SEND_DETACH_ACCEPT) {
+            /* Without a final response, a retry would stay blocked. */
+            mme_ue->detach_session_delete_pending = false;
+            /*
+             * The release below removes the UE context. A late SGs ACK
+             * must not send Detach Accept and overwrite UE_CONTEXT_REMOVE
+             * with S1_REMOVE_AND_UNLINK.
+             */
+            mme_ue->sgs_detach_ack_pending = false;
+        }
         /*
          * If SESSION_CONTEXT_WILL_DELETED(MME_UE) is not cleared,
          * The MME cannot send Delete-Session-Request to the SGW-C.
@@ -195,6 +207,14 @@ static void timeout(ogs_gtp_xact_t *xact, void *data)
         break;
     case OGS_GTP2_BEARER_RESOURCE_COMMAND_TYPE:
         /* Nothing to do */
+        break;
+    case OGS_GTP2_RELEASE_ACCESS_BEARERS_REQUEST_TYPE:
+        /*
+         * The UE left the S1 connection when this request was sent.
+         * 'enb_ue' is a newer connection, if any, so keep its sessions.
+         */
+        ogs_error("[%s] No SGW-C answer for a released S1 connection",
+                mme_ue->imsi_bcd);
         break;
     default:
         if (enb_ue)
@@ -220,7 +240,7 @@ int mme_gtp_open(void)
         sock = ogs_gtp_server(node);
         if (!sock) return OGS_ERROR;
 
-        node->poll = ogs_pollset_add(ogs_app()->pollset,
+        node->poll = ogs_pollset_add(ogs_runtime()->pollset,
                 OGS_POLLIN, sock->fd, _gtpv1v2_c_recv_cb, sock);
         ogs_assert(node->poll);
     }
@@ -228,7 +248,7 @@ int mme_gtp_open(void)
         sock = ogs_gtp_server(node);
         if (!sock) return OGS_ERROR;
 
-        node->poll = ogs_pollset_add(ogs_app()->pollset,
+        node->poll = ogs_pollset_add(ogs_runtime()->pollset,
                 OGS_POLLIN, sock->fd, _gtpv1v2_c_recv_cb, sock);
         ogs_assert(node->poll);
     }
@@ -243,21 +263,52 @@ int mme_gtp_open(void)
             &mme_self()->pgw_list, AF_INET6, NULL);
     ogs_assert(mme_self()->pgw_addr || mme_self()->pgw_addr6);
 
+    /*
+     * Every configured GTP-C peer must have a usable local socket
+     * before the MME starts selecting peers for signalling.
+     */
     ogs_list_for_each(&mme_self()->sgw_list, sgw) {
         rv = ogs_gtp_connect(
                 ogs_gtp_self()->gtpc_sock, ogs_gtp_self()->gtpc_sock6,
                 &sgw->gnode);
-        ogs_assert(rv == OGS_OK);
+        if (rv != OGS_OK) {
+            ogs_error("No matching GTP-C socket for SGW-C [%s]. "
+                    "Check mme.gtpc.server and mme.gtpc.client.sgwc",
+                    ogs_sockaddr_to_string_static(sgw->gnode.sa_list));
+            goto cleanup;
+        }
     }
 
     ogs_list_for_each(&mme_self()->sgsn_list, sgsn) {
         rv = ogs_gtp_connect(
                 ogs_gtp_self()->gtpc_sock, ogs_gtp_self()->gtpc_sock6,
                 &sgsn->gnode);
-        ogs_assert(rv == OGS_OK);
+        if (rv != OGS_OK) {
+            ogs_error("No matching GTP-C socket for SGSN [%s]. "
+                    "Check mme.gtpc.server and mme.gtpc.client.sgsn",
+                    ogs_sockaddr_to_string_static(sgsn->gnode.sa_list));
+            goto cleanup;
+        }
     }
 
     return OGS_OK;
+
+cleanup:
+    /*
+     * mme_terminate() skips cleanup until initialization succeeds.
+     * Drop references held by previously connected peers and the GTP
+     * context before closing the sockets that own the local addresses.
+     */
+    ogs_list_for_each(&mme_self()->sgw_list, sgw)
+        sgw->gnode.sock = NULL;
+    ogs_list_for_each(&mme_self()->sgsn_list, sgsn)
+        sgsn->gnode.sock = NULL;
+    ogs_gtp_self()->gtpc_sock = NULL;
+    ogs_gtp_self()->gtpc_sock6 = NULL;
+    ogs_gtp_self()->gtpc_addr = NULL;
+    ogs_gtp_self()->gtpc_addr6 = NULL;
+    mme_gtp_close();
+    return OGS_ERROR;
 }
 
 void mme_gtp_close(void)
@@ -266,26 +317,7 @@ void mme_gtp_close(void)
     ogs_socknode_remove_all(&ogs_gtp_self()->gtpc_list6);
 }
 
-/*
- * NOTE: OGS_OK does not guarantee that the CSR has been sent.
- * With DNS-based selection enabled the request may be deferred until
- * MME_EVENT_DNS_RESOLVED; callers asserting on OGS_OK (e.g. inside
- * ogs_assert(OGS_OK == ...)) rely on this and MUST NOT expect a GTP
- * transaction to exist on return.
- */
 int mme_gtp_send_create_session_request(
-        enb_ue_t *enb_ue, mme_sess_t *sess, int create_action)
-{
-    if (mme_dns_enabled()) {
-        int rc = mme_dns_prepare(enb_ue, sess, create_action);
-        if (rc == MME_DNS_DEFERRED)
-            return OGS_OK;  /* CSR is sent on MME_EVENT_DNS_RESOLVED */
-    }
-    return mme_gtp_send_create_session_request_now(
-            enb_ue, sess, create_action);
-}
-
-int mme_gtp_send_create_session_request_now(
         enb_ue_t *enb_ue, mme_sess_t *sess, int create_action)
 {
     int rv;
@@ -496,11 +528,10 @@ int mme_gtp_send_create_bearer_response(
 }
 
 int mme_gtp_send_update_bearer_response(
-        mme_bearer_t *bearer, uint8_t cause_value)
+        mme_bearer_t *bearer, ogs_gtp_xact_t *xact, uint8_t cause_value)
 {
     int rv;
 
-    ogs_gtp_xact_t *xact = NULL, *next_xact = NULL;
     mme_ue_t *mme_ue = NULL;
     sgw_ue_t *sgw_ue = NULL;
 
@@ -513,36 +544,12 @@ int mme_gtp_send_update_bearer_response(
     sgw_ue = sgw_ue_find_by_id(mme_ue->sgw_ue_id);
     ogs_assert(sgw_ue);
 
-    /*
-     * Issues #3240
-     *
-     * SMF->SGW-C->MME: First Update Bearer Request
-     * MME->UE:         First Modify EPS bearer context request
-     * SMF->SGW-C->MME: Second Update Bearer Request
-     * MME->UE:         Second Modify EPS bearer context request
-     * UE->MME:         First Modify EPS bearer context accept
-     * MME->SGW-C->SMF: First Update Bearer Response
-     * UE->MME:         Second Modify EPS bearer context accept
-     * MME->SGW-C->SMF: Second Update Bearer Response
-     *
-     * After sending the Update Bearer Response, remove the corresponding
-     * Transaction Node from the list managed by the Bearer Context.
-     */
-    ogs_list_for_each_entry_safe(
-            &bearer->update.xact_list, next_xact, xact, to_update_node) {
-        ogs_list_remove(&bearer->update.xact_list, &xact->to_update_node);
-        break;
-    }
     if (!xact) {
         ogs_warn("GTP transaction(UPDATE) has already been removed");
         return OGS_OK;
     }
 
-    /*
-     * eNB sends Modify EPS Bearer Accept to the MME
-     * MME can send Update Bearer Response to the SGW-C,
-     * so stop the peer waiting timer
-     */
+    ogs_list_remove(&bearer->update.xact_list, &xact->to_update_node);
     ogs_timer_stop(xact->tm_peer);
 
     memset(&h, 0, sizeof(ogs_gtp2_header_t));
@@ -616,7 +623,7 @@ int mme_gtp_send_delete_bearer_response(
 }
 
 int mme_gtp_send_release_access_bearers_request(
-        enb_ue_t *enb_ue, mme_ue_t *mme_ue, int action)
+        enb_ue_t *enb_ue, mme_ue_t *mme_ue)
 {
     int rv;
     ogs_gtp2_header_t h;
@@ -625,7 +632,6 @@ int mme_gtp_send_release_access_bearers_request(
     sgw_ue_t *sgw_ue = NULL;
 
     ogs_assert(enb_ue);
-    ogs_assert(action);
     ogs_assert(mme_ue);
     sgw_ue = sgw_ue_find_by_id(mme_ue->sgw_ue_id);
     ogs_assert(sgw_ue);
@@ -647,7 +653,6 @@ int mme_gtp_send_release_access_bearers_request(
         ogs_error("ogs_gtp_xact_local_create() failed");
         return OGS_ERROR;
     }
-    xact->release_action = action;
     xact->local_teid = mme_ue->gn.mme_gn_teid;
     xact->enb_ue_id = enb_ue->id;
 
@@ -657,55 +662,169 @@ int mme_gtp_send_release_access_bearers_request(
     return rv;
 }
 
-void mme_gtp_send_release_all_ue_in_enb(mme_enb_t *enb, int action)
+/*
+ * Take the UE off its serving S1 connection. The UE is in ECM-IDLE when this
+ * function returns, and the caller decides when to remove the eNB UE.
+ *
+ * All of this is done in one event, so the UE is already in ECM-IDLE when the
+ * SGW-C releases the bearers. A Downlink Data Notification that arrives from
+ * then on pages the UE, instead of being answered as if it were connected.
+ *
+ * The SGW-C answer is only logged.
+ */
+static void enter_ecm_idle(mme_ue_t *mme_ue, enb_ue_t *enb_ue)
 {
-    mme_ue_t *mme_ue = NULL;
-    enb_ue_t *enb_ue = NULL, *next = NULL;
+    int rv;
+    mme_sess_t *sess = NULL;
+    mme_bearer_t *bearer = NULL;
 
-    ogs_list_for_each_safe(&enb->enb_ue_list, next, enb_ue) {
-        mme_ue = mme_ue_find_by_id(enb_ue->mme_ue_id);
+    ogs_assert(mme_ue);
+    ogs_assert(enb_ue);
 
-        if (mme_ue) {
-            if (action == OGS_GTP_RELEASE_S1_CONTEXT_REMOVE_BY_LO_CONNREFUSED) {
-                /*
-                 * https://github.com/open5gs/open5gs/pull/1497
-                 *
-                 * 1. eNB, SGW-U and UPF go offline at the same time.
-                 * 2. MME sends Release Access Bearer Request to SGW-C
-                 * 3. SGW-C/SMF sends PFCP modification,
-                 *    but SGW-U/UPF does not respond.
-                 * 4. MME does not receive Release Access Bearer Response.
-                 * 5. timeout()
-                 * 6. MME sends Delete Session Request to the SGW-C/SMF
-                 * 7. No SGW-U/UPF, so timeout()
-                 * 8. MME sends UEContextReleaseRequest enb_ue.
-                 * 9. But there is no enb_ue, so MME crashed.
-                 *
-                 * To solve this situation,
-                 * Execute enb_ue_unlink(mme_ue) and enb_ue_remove(enb_ue)
-                 * before mme_gtp_send_release_access_bearers_request()
-                 */
-                enb_ue_deassociate_mme_ue(enb_ue, mme_ue);
-                enb_ue_remove(enb_ue);
-            }
+    if (SESSION_CONTEXT_IS_AVAILABLE(mme_ue)) {
+        rv = mme_gtp_send_release_access_bearers_request(enb_ue, mme_ue);
+        if (rv != OGS_OK)
+            ogs_error("[UE:%d] Cannot send Release Access Bearers Request [%d]",
+                    mme_ue->id, rv);
+    }
 
-            ogs_assert(OGS_OK ==
-                mme_gtp_send_release_access_bearers_request(
-                    enb_ue, mme_ue, action));
-        } else {
-            ogs_warn("mme_gtp_send_release_all_ue_in_enb()");
-            ogs_warn("    ENB_UE_S1AP_ID[%d] MME_UE_S1AP_ID[%d] Action[%d]",
-                enb_ue->enb_ue_s1ap_id, enb_ue->mme_ue_s1ap_id, action);
-
-            if (action == OGS_GTP_RELEASE_S1_CONTEXT_REMOVE_BY_LO_CONNREFUSED ||
-                action == OGS_GTP_RELEASE_S1_CONTEXT_REMOVE_BY_RESET_ALL) {
-                enb_ue_remove(enb_ue);
-            } else {
-                /* At this point, it does not support other action */
-                ogs_assert_if_reached();
-            }
+    /*
+     * Forget the eNB S1-U TEIDs now. When the SGW-C answers, the UE may
+     * already have a new S1 connection with its own TEIDs.
+     */
+    ogs_list_for_each(&mme_ue->sess_list, sess) {
+        ogs_list_for_each(&sess->bearer_list, bearer) {
+            CLEAR_ENB_S1U_PATH(bearer);
         }
     }
+
+    enb_ue_deassociate_mme_ue(enb_ue, mme_ue);
+
+    /*
+     * TS 24.301 5.3.5: supervise the periodic tracking area update from
+     * the release of the NAS signalling connection. The mobile reachable
+     * timer is 4 minutes longer than T3412.
+     *
+     * Do not check the EMM state. A procedure can release the connection
+     * just before it moves the UE to emm_state_registered. Only that state
+     * acts on the expiry.
+     */
+    ogs_timer_start(mme_ue->t_mobile_reachable.timer,
+            ogs_time_from_sec(mme_self()->time.t3412.value + 240));
+}
+
+/*
+ * Release one S1 connection with UEContextReleaseCommand.
+ *
+ * If this connection serves the UE, the UE leaves it at once. The eNB UE
+ * stays only for its S1AP IDs, until UEContextReleaseComplete or the S1
+ * holding timer removes it.
+ *
+ * TS 23.401 5.3.5 sends UEContextReleaseCommand after the Release Access
+ * Bearers Response. The MME sends the request first but does not wait for the
+ * answer, so an SGW-C that does not answer cannot keep the S1 connection.
+ */
+void mme_enter_idle_and_send_release_command(
+        enb_ue_t *enb_ue, S1AP_Cause_PR group, long cause)
+{
+    int r;
+    mme_ue_t *mme_ue = NULL;
+
+    ogs_assert(enb_ue);
+
+    /*
+     * One command is enough. The eNB answers it with UEContextReleaseComplete
+     * even if its own message crossed the command. A second command would
+     * also replace the release action. A held S1 context has not been sent
+     * a command yet.
+     */
+    if (enb_ue->ue_ctx_rel_action != S1AP_UE_CTX_REL_INVALID_ACTION &&
+        enb_ue->ue_ctx_rel_action != S1AP_UE_CTX_REL_S1_HOLDING) {
+        ogs_warn("S1 context is already being released "
+                "ENB_UE_S1AP_ID[%d] MME_UE_S1AP_ID[%d]",
+                enb_ue->enb_ue_s1ap_id, enb_ue->mme_ue_s1ap_id);
+        return;
+    }
+
+    /* A held S1 context has no MME UE */
+    mme_ue = mme_ue_find_by_id(enb_ue->mme_ue_id);
+    if (mme_ue && mme_ue->enb_ue_id == enb_ue->id) {
+        /* This also stops the mobile reachable timer. Start it afterwards. */
+        CLEAR_MME_UE_ALL_TIMERS(mme_ue);
+        enter_ecm_idle(mme_ue, enb_ue);
+    } else if (mme_ue) {
+        /*
+         * This is a prepared handover target, and the source still serves
+         * the UE. Unlink the target, so that UEContextReleaseComplete does
+         * not stop the timers of the UE and a late HandoverNotify does not
+         * move the UE to this connection.
+         */
+        enb_ue_source_deassociate_target(enb_ue);
+        enb_ue->mme_ue_id = OGS_INVALID_POOL_ID;
+    }
+
+    r = s1ap_send_ue_context_release_command(enb_ue,
+            group, cause, S1AP_UE_CTX_REL_S1_CONTEXT_REMOVE, 0);
+    if (r != OGS_OK)
+        /* The S1 holding timer removes the eNB UE. */
+        ogs_error("Cannot send UEContextReleaseCommand [%d] "
+                "ENB_UE_S1AP_ID[%d] MME_UE_S1AP_ID[%d]", r,
+                enb_ue->enb_ue_s1ap_id, enb_ue->mme_ue_s1ap_id);
+}
+
+/*
+ * Clean up one S1 connection that the eNB no longer has: the association
+ * was lost or the eNB reset it.
+ *
+ * UEContextReleaseCommand is not sent, and the eNB UE is removed without
+ * waiting for the SGW-C. Whatever the SGW-C answers, this connection cannot
+ * be used again, and the eNB may reuse its S1AP IDs. A late answer or timeout
+ * is only logged.
+ *
+ * The MME UE is never removed here. 'enb_ue' is freed when this function
+ * returns.
+ */
+void mme_cleanup_lost_s1_connection(enb_ue_t *enb_ue)
+{
+    mme_ue_t *mme_ue = NULL;
+
+    ogs_assert(enb_ue);
+
+    /*
+     * The UE enters ECM-IDLE only if this connection serves it. Otherwise
+     * its bearers must stay active:
+     *
+     * - A held S1 context has no MME UE. The UE has a new S1 connection.
+     * - During an S1 handover, the source and the target share one MME UE,
+     *   and the other one serves it.
+     *
+     * An eNB UE waiting for UEContextReleaseComplete has no MME UE either.
+     * mme_enter_idle_and_send_release_command() released its bearers.
+     */
+    mme_ue = mme_ue_find_by_id(enb_ue->mme_ue_id);
+    if (mme_ue && mme_ue->enb_ue_id == enb_ue->id)
+        enter_ecm_idle(mme_ue, enb_ue);
+    else
+        ogs_warn("Remove S1 context that does not serve a UE "
+                "ENB_UE_S1AP_ID[%d] MME_UE_S1AP_ID[%d]",
+                enb_ue->enb_ue_s1ap_id, enb_ue->mme_ue_s1ap_id);
+
+    enb_ue_source_deassociate_target(enb_ue);
+    enb_ue_remove(enb_ue);
+}
+
+/*
+ * Release all S1 connections of an eNB. enb->enb_ue_list is empty when this
+ * function returns.
+ */
+void mme_gtp_send_release_all_ue_in_enb(mme_enb_t *enb)
+{
+    enb_ue_t *enb_ue = NULL, *next_enb_ue = NULL;
+
+    ogs_assert(enb);
+
+    ogs_list_for_each_safe(&enb->enb_ue_list, next_enb_ue, enb_ue)
+        mme_cleanup_lost_s1_connection(enb_ue);
 }
 
 int mme_gtp_send_downlink_data_notification_ack(
@@ -878,6 +997,14 @@ int mme_gtp_send_bearer_resource_command(
     xact->xid |= OGS_GTP_CMD_XACT_ID;
     xact->local_teid = mme_ue->gn.mme_gn_teid;
 
+    /*
+     * Keep the PTI of the request for a reject. sess->pti can be changed by
+     * another bearer procedure before the SGW-C answers.
+     */
+    xact->procedure_transaction_id.presence = 1;
+    xact->procedure_transaction_id.u8 =
+        nas_message->esm.h.procedure_transaction_identity;
+
     rv = ogs_gtp_xact_commit(xact);
     ogs_expect(rv == OGS_OK);
 
@@ -914,8 +1041,10 @@ int mme_gtp1_send_sgsn_context_request(
         return OGS_ERROR;
     }
     /* TS 29.060 8.2: "The SGSN Context Request message, where the Tunnel
-     * Endpoint Identifier shall be set to all zeroes." */
-    xact->local_teid = 0;
+     * Endpoint Identifier shall be set to all zeroes." This is h.teid above.
+     * xact->local_teid is not sent. It is used to find the UE again when the
+     * SGSN Context Response arrives. */
+    xact->local_teid = mme_ue->gn.mme_gn_teid;
 
     rv = ogs_gtp_xact_commit(xact);
     ogs_expect(rv == OGS_OK);

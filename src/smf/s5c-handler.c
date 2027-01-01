@@ -27,6 +27,21 @@
 
 #include "ipfw/ipfw2.h"
 
+/* TS 29.274 8.14: the PAA length is fixed by the PDN type it announces */
+static uint16_t paa_len_by_session_type(uint8_t session_type)
+{
+    switch (session_type) {
+    case OGS_PDU_SESSION_TYPE_IPV4:
+        return OGS_PAA_IPV4_LEN;
+    case OGS_PDU_SESSION_TYPE_IPV6:
+        return OGS_PAA_IPV6_LEN;
+    case OGS_PDU_SESSION_TYPE_IPV4V6:
+        return OGS_PAA_IPV4V6_LEN;
+    default:
+        return 0;
+    }
+}
+
 static void pfcp_sess_timeout(ogs_pfcp_xact_t *xact, void *data)
 {
     smf_sess_t *sess = NULL;
@@ -94,6 +109,7 @@ uint8_t smf_s5c_handle_create_session_request(
 {
     char buf1[OGS_ADDRSTRLEN];
     char buf2[OGS_ADDRSTRLEN];
+    char msisdn_bcd[OGS_MAX_MSISDN_BCD_LEN+1];
 
     int i, rv;
     int bearer_count;
@@ -104,7 +120,9 @@ uint8_t smf_s5c_handle_create_session_request(
     smf_ue_t *smf_ue = NULL;
 
     ogs_gtp2_f_teid_t *sgw_s5c_teid, *sgw_s5u_teid;
-    ogs_paa_t *paa = NULL;
+    ogs_paa_t paa;
+    uint8_t paa_session_type = 0;
+    uint16_t paa_len = 0;
     smf_bearer_t *bearer = NULL;
     ogs_gtp2_bearer_qos_t bearer_qos;
     ogs_gtp2_ambr_t *ambr = NULL;
@@ -125,6 +143,9 @@ uint8_t smf_s5c_handle_create_session_request(
     if (req->sender_f_teid_for_control_plane.presence == 0) {
         ogs_error("No TEID");
         cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_MISSING;
+    } else if (ogs_gtp2_f_teid_check(
+                &req->sender_f_teid_for_control_plane) != OGS_OK) {
+        cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
     }
     if (req->bearer_contexts_to_be_created[0].presence == 0) {
         ogs_error("No Bearer");
@@ -141,6 +162,29 @@ uint8_t smf_s5c_handle_create_session_request(
     if (req->pdn_address_allocation.presence == 0) {
         ogs_error("No PAA");
         cause_value = OGS_GTP2_CAUSE_CONDITIONAL_IE_MISSING;
+    } else if (req->pdn_address_allocation.data == NULL ||
+            req->pdn_address_allocation.len < 1) {
+        ogs_error("No PDN type in PAA IE [Length:%d]",
+                req->pdn_address_allocation.len);
+        cause_value = OGS_GTP2_CAUSE_INVALID_LENGTH;
+    } else {
+        paa_session_type = ((ogs_paa_t *)
+                req->pdn_address_allocation.data)->session_type;
+        paa_len = paa_len_by_session_type(paa_session_type);
+        if (paa_len == 0) {
+            ogs_error("Unknown PDN type [%d] in PAA IE", paa_session_type);
+            cause_value = OGS_GTP2_CAUSE_PREFERRED_PDN_TYPE_NOT_SUPPORTED;
+        } else if (req->pdn_address_allocation.len != paa_len) {
+            ogs_error("Invalid PAA IE [PDN type:%d Length:%d]",
+                    paa_session_type, req->pdn_address_allocation.len);
+            cause_value = OGS_GTP2_CAUSE_INVALID_LENGTH;
+        }
+    }
+    if (req->aggregate_maximum_bit_rate.presence &&
+        req->aggregate_maximum_bit_rate.len != sizeof(ogs_gtp2_ambr_t)) {
+        ogs_error("Invalid AMBR IE [Length:%d]",
+                req->aggregate_maximum_bit_rate.len);
+        cause_value = OGS_GTP2_CAUSE_INVALID_LENGTH;
     }
     if (req->serving_network.presence == 0) {
         ogs_error("No Serving Network");
@@ -166,6 +210,9 @@ uint8_t smf_s5c_handle_create_session_request(
                 s5_s8_u_sgw_f_teid.presence == 0) {
             ogs_error("No S5/S8 SGW GTP-U TEID");
             cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_MISSING;
+        } else if (ogs_gtp2_f_teid_check(&req->bearer_contexts_to_be_created[0].
+                    s5_s8_u_sgw_f_teid) != OGS_OK) {
+            cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
         }
         if (req->user_location_information.presence == 0) {
             ogs_error("No UE Location Information");
@@ -181,6 +228,9 @@ uint8_t smf_s5c_handle_create_session_request(
                 s2b_u_epdg_f_teid_5.presence == 0) {
             ogs_error("No S2b ePDG GTP-U TEID");
             cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_MISSING;
+        } else if (ogs_gtp2_f_teid_check(&req->bearer_contexts_to_be_created[0].
+                    s2b_u_epdg_f_teid_5) != OGS_OK) {
+            cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
         }
         break;
     default:
@@ -194,19 +244,18 @@ uint8_t smf_s5c_handle_create_session_request(
     smf_ue = smf_ue_find_by_id(sess->smf_ue_id);
     ogs_assert(smf_ue);
 
-    /* Set MSISDN: */
-    /* TS 29.274 sec 8.11, TS 29.002 ISDN-AddressString  */
+    /* TS 29.274 8.11, TS 29.002 ISDN-AddressString */
     if (req->msisdn.presence == 1) {
-        if (req->msisdn.len > sizeof(smf_ue->msisdn))  {
+        if (req->msisdn.len > sizeof(smf_ue->msisdn)) {
             ogs_error("MSISDN wrong size %u > %zu",
-                req->msisdn.len, sizeof(smf_ue->msisdn));
+                    req->msisdn.len, sizeof(smf_ue->msisdn));
             return OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
         }
-        smf_ue->msisdn_len = req->msisdn.len;
-        if (smf_ue->msisdn_len > 0) {
-            memcpy(smf_ue->msisdn, req->msisdn.data, smf_ue->msisdn_len);
-            ogs_buffer_to_bcd(
-                smf_ue->msisdn, smf_ue->msisdn_len, smf_ue->msisdn_bcd);
+        if (req->msisdn.len > 0 &&
+            !ogs_buffer_to_bcd(req->msisdn.data, req->msisdn.len,
+                msisdn_bcd, sizeof(msisdn_bcd))) {
+            ogs_error("Invalid MSISDN [len:%d]", req->msisdn.len);
+            return OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
         }
     }
 
@@ -219,13 +268,12 @@ uint8_t smf_s5c_handle_create_session_request(
 
     if (sess->gtp_rat_type == OGS_GTP2_RAT_TYPE_EUTRAN) {
         /* User Location Inforation is mandatory only for E-UTRAN */
-        ogs_assert(req->user_location_information.presence);
         if (req->user_location_information.presence == 0) {
             ogs_error("No User Location Information(ULI)");
             return OGS_GTP2_CAUSE_MANDATORY_IE_MISSING;
         }
         decoded = ogs_gtp2_parse_uli(&uli, &req->user_location_information);
-        if (req->user_location_information.len != decoded) {
+        if (decoded == 0 || req->user_location_information.len != decoded) {
             ogs_error("Invalid User Location Information(ULI)");
             return OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
         }
@@ -276,15 +324,16 @@ uint8_t smf_s5c_handle_create_session_request(
     }
 
     /* UE IP Address */
-    paa = req->pdn_address_allocation.data;
-    ogs_assert(paa);
+    memset(&paa, 0, sizeof(paa));
+    memcpy(&paa, req->pdn_address_allocation.data,
+            req->pdn_address_allocation.len);
 
     /* Store UE Session Type (IPv4, IPv6, IPv4v6) */
-    sess->ue_session_type = paa->session_type;
+    sess->ue_session_type = paa.session_type;
 
     /* Initially Set Session Type from UE */
     sess->session.session_type = sess->ue_session_type;
-    rv = ogs_paa_to_ip(paa, &sess->session.ue_ip);
+    rv = ogs_paa_to_ip(&paa, &sess->session.ue_ip);
     ogs_assert(rv == OGS_OK);
 
     /* Set UE IP Address */
@@ -484,21 +533,26 @@ uint8_t smf_s5c_handle_create_session_request(
         OGS_TLV_STORE_DATA(&sess->gtp.charging_characteristics, &req->charging_characteristics);
     }
 
-    /* Set MSISDN */
-    if (req->msisdn.presence && req->msisdn.len && req->msisdn.data) {
-        smf_ue->msisdn_len = ogs_min(req->msisdn.len, OGS_MAX_MSISDN_LEN);
-        memcpy(smf_ue->msisdn, req->msisdn.data, smf_ue->msisdn_len);
-        ogs_buffer_to_bcd(smf_ue->msisdn,
-                smf_ue->msisdn_len, smf_ue->msisdn_bcd);
-    }
-
     /* Set IMEI(SV) */
     if (req->me_identity.presence && req->me_identity.len > 0) {
-        smf_ue->imeisv_len = ogs_min(req->me_identity.len, OGS_MAX_IMEISV_LEN);
+        /* Do not cut a longer one down to a valid IMEI(SV). The Gn handler
+         * rejects it too. */
+        if (req->me_identity.len > sizeof(smf_ue->imeisv)) {
+            ogs_error("IMEI(SV) wrong size %u > %zu",
+                    req->me_identity.len, sizeof(smf_ue->imeisv));
+            return OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
+        }
+
+        /* Decode first : on failure imeisv_bcd is unchanged, so imeisv and
+         * imeisv_len must still belong to it. */
+        if (!ogs_buffer_to_bcd(req->me_identity.data, req->me_identity.len,
+                    smf_ue->imeisv_bcd, sizeof(smf_ue->imeisv_bcd))) {
+            ogs_error("Invalid IMEI(SV) [len:%d]", req->me_identity.len);
+            return OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
+        }
+        smf_ue->imeisv_len = req->me_identity.len;
         memcpy(smf_ue->imeisv,
             (uint8_t*)req->me_identity.data, smf_ue->imeisv_len);
-        ogs_buffer_to_bcd(
-            smf_ue->imeisv, smf_ue->imeisv_len, smf_ue->imeisv_bcd);
     }
 
     /* Set Node Identifier */
@@ -526,6 +580,16 @@ uint8_t smf_s5c_handle_create_session_request(
             ogs_log_hexdump(OGS_LOG_ERROR,
                     req->aaa_server_identifier.data,
                     req->aaa_server_identifier.len);
+        }
+    }
+
+    /* A rejected request must preserve the MSISDN shared by this UE's sessions. */
+    if (req->msisdn.presence == 1) {
+        smf_ue->msisdn_len = req->msisdn.len;
+        if (smf_ue->msisdn_len > 0) {
+            memcpy(smf_ue->msisdn, req->msisdn.data, smf_ue->msisdn_len);
+            ogs_cpystrn(smf_ue->msisdn_bcd, msisdn_bcd,
+                    sizeof(smf_ue->msisdn_bcd));
         }
     }
 
@@ -597,9 +661,11 @@ void smf_s5c_handle_modify_bearer_request(
     int rv, i;
     uint8_t cause_value = 0;
     uint64_t flags = 0;
+    uint32_t ebi_seen = 0;
 
     smf_ue_t *smf_ue = NULL;
     smf_bearer_t *bearer = NULL;
+    ogs_gtp_node_t *gnode = NULL;
 
     ogs_debug("Modify Bearer Request");
 
@@ -611,6 +677,39 @@ void smf_s5c_handle_modify_bearer_request(
      * Check Session Context
      ************************/
     cause_value = OGS_GTP2_CAUSE_REQUEST_ACCEPTED;
+
+    if (req->sender_f_teid_for_control_plane.presence == 1 &&
+        ogs_gtp2_f_teid_check(&req->sender_f_teid_for_control_plane) !=
+            OGS_OK)
+        cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
+    for (i = 0; i < OGS_BEARER_PER_UE &&
+            req->bearer_contexts_to_be_modified[i].presence; i++) {
+        ogs_gtp2_tlv_bearer_context_t *ctx =
+            &req->bearer_contexts_to_be_modified[i];
+        uint8_t ebi;
+
+        if (ctx->s4_u_sgsn_f_teid.presence &&
+            ogs_gtp2_f_teid_check(&ctx->s4_u_sgsn_f_teid) != OGS_OK)
+            cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
+
+        if (!ctx->eps_bearer_id.presence)
+            continue;
+
+        ebi = ctx->eps_bearer_id.u8;
+        if (ebi < 5 || ebi > 15) {
+            ogs_error("Invalid EPS Bearer ID in Modify Bearer Request "
+                    "[bearer-index:%d, EBI:%d]", i, ebi);
+            cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
+            break;
+        }
+        if (ebi_seen & (1u << ebi)) {
+            ogs_error("Duplicate EPS Bearer ID in Modify Bearer Request "
+                    "[bearer-index:%d, EBI:%d]", i, ebi);
+            cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
+            break;
+        }
+        ebi_seen |= (1u << ebi);
+    }
 
     if (!sess) {
         ogs_error("No Context");
@@ -636,11 +735,23 @@ void smf_s5c_handle_modify_bearer_request(
         ogs_gtp2_f_teid_t *sgw_s5c_teid =
             req->sender_f_teid_for_control_plane.data;
         ogs_assert(sgw_s5c_teid);
+
+        gnode = ogs_gtp2_node_for_request(
+                &smf_self()->sgw_s5c_list, gtp_xact->gnode);
+        if (!gnode) {
+            /* The session still has the old SGW. Reject the new one. */
+            ogs_error("ogs_gtp2_node_for_request() failed");
+            ogs_gtp2_send_error_message(
+                    gtp_xact, be32toh(sgw_s5c_teid->teid),
+                    OGS_GTP2_MODIFY_BEARER_RESPONSE_TYPE,
+                    OGS_GTP2_CAUSE_NO_RESOURCES_AVAILABLE);
+            return;
+        }
+        OGS_SETUP_GTP_NODE(sess, gnode);
+
         sess->sgw_s5c_teid = be32toh(sgw_s5c_teid->teid);
         rv = ogs_gtp2_f_teid_to_ip(sgw_s5c_teid, &sess->sgw_s5c_ip);
         ogs_assert(rv == OGS_OK);
-
-        OGS_SETUP_GTP_NODE(sess, gtp_xact->gnode);
 
         ogs_debug("    SGW_S5C_TEID[0x%x] SMF_N4_TEID[0x%x]",
                 sess->sgw_s5c_teid, sess->smf_n4_teid);
@@ -676,9 +787,15 @@ void smf_s5c_handle_modify_bearer_request(
             sgw_s5u_teid = req->bearer_contexts_to_be_modified[i].
                             s4_u_sgsn_f_teid.data;
             ogs_assert(sgw_s5u_teid);
-            bearer->sgw_s5u_teid = be32toh(sgw_s5u_teid->teid);
-            ogs_assert(OGS_OK ==
-                    ogs_gtp2_f_teid_to_ip(sgw_s5u_teid, &remote_ip));
+            rv = ogs_gtp2_f_teid_to_ip(sgw_s5u_teid, &remote_ip);
+            if (rv != OGS_OK) {
+                ogs_error("Invalid SGW-S5U F-TEID [EBI:%d]", bearer->ebi);
+                ogs_gtp2_send_error_message(gtp_xact,
+                        get_sender_f_teid(sess, sender_f_teid),
+                        OGS_GTP2_MODIFY_BEARER_RESPONSE_TYPE,
+                        OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT);
+                return;
+            }
 
             memset(&zero_ip, 0, sizeof(ogs_ip_t));
             if (memcmp(&bearer->sgw_s5u_ip, &zero_ip, sizeof(ogs_ip_t)) != 0 &&
@@ -695,18 +812,25 @@ void smf_s5c_handle_modify_bearer_request(
                 }
             }
 
-            memcpy(&bearer->sgw_s5u_ip, &remote_ip, sizeof(ogs_ip_t));
-
             far = bearer->dl_far;
             ogs_assert(far);
 
-            far->apply_action = OGS_PFCP_APPLY_ACTION_FORW;
-
-            ogs_assert(OGS_OK ==
-                ogs_pfcp_ip_to_outer_header_creation(
-                    &bearer->sgw_s5u_ip,
+            rv = ogs_pfcp_ip_to_outer_header_creation(&remote_ip,
                     &far->outer_header_creation,
-                    &far->outer_header_creation_len));
+                    &far->outer_header_creation_len);
+            if (rv != OGS_OK) {
+                ogs_error("Cannot set the downlink outer header [EBI:%d]",
+                        bearer->ebi);
+                ogs_gtp2_send_error_message(gtp_xact,
+                        get_sender_f_teid(sess, sender_f_teid),
+                        OGS_GTP2_MODIFY_BEARER_RESPONSE_TYPE,
+                        OGS_GTP2_CAUSE_SYSTEM_FAILURE);
+                return;
+            }
+
+            bearer->sgw_s5u_ip = remote_ip;
+            bearer->sgw_s5u_teid = be32toh(sgw_s5u_teid->teid);
+            far->apply_action = OGS_PFCP_APPLY_ACTION_FORW;
             far->outer_header_creation.teid = bearer->sgw_s5u_teid;
 
             ogs_list_add(&sess->qos_flow_to_modify_list,
@@ -722,13 +846,15 @@ void smf_s5c_handle_modify_bearer_request(
 
         /* Need to modify SGW-S5U */
         pfcp_xact = ogs_pfcp_xact_local_create(
-                        sess->pfcp_node, pfcp_sess_timeout, sess);
+                        sess->pfcp_node, pfcp_sess_timeout,
+                        OGS_UINT_TO_POINTER(sess->id));
         ogs_assert(pfcp_xact);
 
         pfcp_xact->epc = true; /* EPC PFCP transaction */
         pfcp_xact->assoc_xact_id = gtp_xact->id;
         pfcp_xact->modify_flags =
-            flags|OGS_PFCP_MODIFY_DL_ONLY|OGS_PFCP_MODIFY_ACTIVATE;
+            flags|OGS_PFCP_MODIFY_SESSION|
+            OGS_PFCP_MODIFY_DL_ONLY|OGS_PFCP_MODIFY_ACTIVATE;
 
         pfcp_xact->gtp_pti = OGS_NAS_PROCEDURE_TRANSACTION_IDENTITY_UNASSIGNED;
         pfcp_xact->gtp_cause = OGS_GTP2_CAUSE_UNDEFINED_VALUE;
@@ -787,6 +913,7 @@ void smf_s5c_handle_create_bearer_response(
     smf_bearer_t *bearer = NULL;
     ogs_pool_id_t bearer_id = OGS_INVALID_POOL_ID;
     ogs_pfcp_far_t *dl_far = NULL;
+    ogs_ip_t remote_ip;
 
     ogs_assert(sess);
     ogs_assert(rsp);
@@ -813,24 +940,10 @@ void smf_s5c_handle_create_bearer_response(
         return;
     }
 
-    /************************
-     * Check Session Context
-     ************************/
-    cause_value = OGS_GTP2_CAUSE_REQUEST_ACCEPTED;
-
-    if (cause_value != OGS_GTP2_CAUSE_REQUEST_ACCEPTED) {
-        ogs_assert(OGS_OK ==
-            smf_epc_pfcp_send_one_bearer_modification_request(
-                bearer, OGS_INVALID_POOL_ID, OGS_PFCP_MODIFY_REMOVE,
-                OGS_NAS_PROCEDURE_TRANSACTION_IDENTITY_UNASSIGNED,
-                OGS_GTP2_CAUSE_UNDEFINED_VALUE));
-        return;
-    }
-
     /*****************************************
      * Check Mandatory/Conditional IE Missing
      *****************************************/
-    ogs_assert(cause_value == OGS_GTP2_CAUSE_REQUEST_ACCEPTED);
+    cause_value = OGS_GTP2_CAUSE_REQUEST_ACCEPTED;
 
     if (rsp->bearer_contexts.presence == 0) {
         ogs_error("No Bearer");
@@ -843,6 +956,11 @@ void smf_s5c_handle_create_bearer_response(
 
     if (rsp->bearer_contexts.s5_s8_u_pgw_f_teid.presence &&
         rsp->bearer_contexts.s5_s8_u_sgw_f_teid.presence) {
+        if (ogs_gtp2_f_teid_check(
+                &rsp->bearer_contexts.s5_s8_u_pgw_f_teid) != OGS_OK ||
+            ogs_gtp2_f_teid_check(
+                &rsp->bearer_contexts.s5_s8_u_sgw_f_teid) != OGS_OK)
+            cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
         if (rsp->bearer_contexts.s5_s8_u_pgw_f_teid.presence)
             pgw_s5u_teid = rsp->bearer_contexts.s5_s8_u_pgw_f_teid.data;
         if (rsp->bearer_contexts.s5_s8_u_sgw_f_teid.presence)
@@ -851,6 +969,11 @@ void smf_s5c_handle_create_bearer_response(
 
     if (rsp->bearer_contexts.s2b_u_pgw_f_teid.presence &&
         rsp->bearer_contexts.s2b_u_epdg_f_teid_8.presence) {
+        if (ogs_gtp2_f_teid_check(
+                &rsp->bearer_contexts.s2b_u_pgw_f_teid) != OGS_OK ||
+            ogs_gtp2_f_teid_check(
+                &rsp->bearer_contexts.s2b_u_epdg_f_teid_8) != OGS_OK)
+            cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
         if (rsp->bearer_contexts.s2b_u_pgw_f_teid.presence)
             pgw_s5u_teid = rsp->bearer_contexts.s2b_u_pgw_f_teid.data;
         if (rsp->bearer_contexts.s2b_u_epdg_f_teid_8.presence)
@@ -875,31 +998,18 @@ void smf_s5c_handle_create_bearer_response(
         cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_MISSING;
     }
 
-    if (cause_value != OGS_GTP2_CAUSE_REQUEST_ACCEPTED) {
-        ogs_assert(OGS_OK ==
-            smf_epc_pfcp_send_one_bearer_modification_request(
-                bearer, OGS_INVALID_POOL_ID, OGS_PFCP_MODIFY_REMOVE,
-                OGS_NAS_PROCEDURE_TRANSACTION_IDENTITY_UNASSIGNED,
-                OGS_GTP2_CAUSE_UNDEFINED_VALUE));
-        return;
-    }
+    if (cause_value != OGS_GTP2_CAUSE_REQUEST_ACCEPTED)
+        goto remove_bearer;
 
     /********************
      * Check Cause Value
      ********************/
-    ogs_assert(cause_value == OGS_GTP2_CAUSE_REQUEST_ACCEPTED);
-
     cause = rsp->bearer_contexts.cause.data;
     ogs_assert(cause);
     cause_value = cause->value;
     if (cause_value != OGS_GTP2_CAUSE_REQUEST_ACCEPTED) {
         ogs_error("GTP Bearer Cause [VALUE:%d]", cause_value);
-        ogs_assert(OGS_OK ==
-            smf_epc_pfcp_send_one_bearer_modification_request(
-                bearer, OGS_INVALID_POOL_ID, OGS_PFCP_MODIFY_REMOVE,
-                OGS_NAS_PROCEDURE_TRANSACTION_IDENTITY_UNASSIGNED,
-                OGS_GTP2_CAUSE_UNDEFINED_VALUE));
-        return;
+        goto remove_bearer;
     }
 
     cause = rsp->cause.data;
@@ -907,12 +1017,7 @@ void smf_s5c_handle_create_bearer_response(
     cause_value = cause->value;
     if (cause_value != OGS_GTP2_CAUSE_REQUEST_ACCEPTED) {
         ogs_error("GTP Cause [Value:%d]", cause_value);
-        ogs_assert(OGS_OK ==
-            smf_epc_pfcp_send_one_bearer_modification_request(
-                bearer, OGS_INVALID_POOL_ID, OGS_PFCP_MODIFY_REMOVE,
-                OGS_NAS_PROCEDURE_TRANSACTION_IDENTITY_UNASSIGNED,
-                OGS_GTP2_CAUSE_UNDEFINED_VALUE));
-        return;
+        goto remove_bearer;
     }
 
     /********************
@@ -929,14 +1034,14 @@ void smf_s5c_handle_create_bearer_response(
         return;
     }
 
-    /* Set EBI */
-    bearer->ebi = rsp->bearer_contexts.eps_bearer_id.u8;
-
     /* Data Plane(DL) : SGW-S5U */
     ogs_assert(sgw_s5u_teid);
-    bearer->sgw_s5u_teid = be32toh(sgw_s5u_teid->teid);
-    rv = ogs_gtp2_f_teid_to_ip(sgw_s5u_teid, &bearer->sgw_s5u_ip);
-    ogs_assert(rv == OGS_OK);
+    rv = ogs_gtp2_f_teid_to_ip(sgw_s5u_teid, &remote_ip);
+    if (rv != OGS_OK) {
+        ogs_error("Invalid SGW-S5U F-TEID [EBI:%d]",
+                rsp->bearer_contexts.eps_bearer_id.u8);
+        goto remove_bearer;
+    }
 
     ogs_debug("Create Bearer Response : SGW[0x%x] --> SMF[0x%x]",
             sess->sgw_s5c_teid, sess->smf_n4_teid);
@@ -945,13 +1050,36 @@ void smf_s5c_handle_create_bearer_response(
     dl_far = bearer->dl_far;
     ogs_assert(dl_far);
 
-    dl_far->apply_action = OGS_PFCP_APPLY_ACTION_FORW;
-
-    ogs_assert(OGS_OK ==
-        ogs_pfcp_ip_to_outer_header_creation(
-            &bearer->sgw_s5u_ip,
+    rv = ogs_pfcp_ip_to_outer_header_creation(&remote_ip,
             &dl_far->outer_header_creation,
-            &dl_far->outer_header_creation_len));
+            &dl_far->outer_header_creation_len);
+    if (rv != OGS_OK) {
+        ogs_error("Cannot set the downlink outer header [EBI:%d]",
+                rsp->bearer_contexts.eps_bearer_id.u8);
+        goto remove_bearer;
+    }
+
+    bearer->ebi = rsp->bearer_contexts.eps_bearer_id.u8;
+    bearer->sgw_s5u_ip = remote_ip;
+    bearer->sgw_s5u_teid = be32toh(sgw_s5u_teid->teid);
+
+    if (bearer->delete_when_created) {
+        /*
+         * The PCC rule was removed while the Create Bearer Request was
+         * waiting for this response.  The EPS Bearer ID is known now:
+         * deactivate the bearer instead of activating it, and the Delete
+         * Bearer Request follows as for any removed PCC rule.
+         */
+        ogs_assert(OGS_OK ==
+            smf_epc_pfcp_send_one_bearer_modification_request(
+                bearer, OGS_INVALID_POOL_ID,
+                OGS_PFCP_MODIFY_DL_ONLY|OGS_PFCP_MODIFY_DEACTIVATE,
+                OGS_NAS_PROCEDURE_TRANSACTION_IDENTITY_UNASSIGNED,
+                OGS_GTP2_CAUSE_UNDEFINED_VALUE));
+        return;
+    }
+
+    dl_far->apply_action = OGS_PFCP_APPLY_ACTION_FORW;
     dl_far->outer_header_creation.teid = bearer->sgw_s5u_teid;
 
     ogs_assert(OGS_OK ==
@@ -960,6 +1088,16 @@ void smf_s5c_handle_create_bearer_response(
             OGS_PFCP_MODIFY_DL_ONLY|OGS_PFCP_MODIFY_ACTIVATE,
             OGS_NAS_PROCEDURE_TRANSACTION_IDENTITY_UNASSIGNED,
             OGS_GTP2_CAUSE_UNDEFINED_VALUE));
+    return;
+
+remove_bearer:
+    /* The UPF already has rules for this dedicated bearer. */
+    rv = smf_epc_pfcp_send_one_bearer_modification_request(
+            bearer, OGS_INVALID_POOL_ID, OGS_PFCP_MODIFY_REMOVE,
+            OGS_NAS_PROCEDURE_TRANSACTION_IDENTITY_UNASSIGNED,
+            OGS_GTP2_CAUSE_UNDEFINED_VALUE);
+    if (rv != OGS_OK)
+        ogs_error("Cannot remove bearer [%d]", bearer->id);
 }
 
 void smf_s5c_handle_update_bearer_response(
@@ -1106,7 +1244,13 @@ bool smf_s5c_handle_delete_bearer_response(
         return true;
     }
 
-    if (rsp->linked_eps_bearer_id.presence) {
+    /*
+     * Do not decide this by the Linked EPS Bearer ID of the response. The MME
+     * leaves it out if it rejects the request, e.g. if it cannot page the UE.
+     * Only the default bearer would be removed, and the session would remain
+     * without it.
+     */
+    if (bearer == smf_default_bearer_in_sess(sess)) {
         /*
          * 1. SMF sends Delete Bearer Request(DEFAULT BEARER) to SGW/MME.
          * 2. MME sends Delete Bearer Response to SGW/SMF.
@@ -1281,6 +1425,131 @@ static int reconfigure_packet_filter(smf_pf_t *pf, ogs_gtp2_tft_t *tft, int i)
     return j;
 }
 
+/*
+ * Build the i-th packet filter of the TFT into 'new_pf': its direction,
+ * its IPFW rule and the flow description that is sent to the UPF.
+ *
+ * 'new_pf' is a temporary packet filter that does not belong to any
+ * bearer, so a failure here never changes the bearer. See
+ * smf_s5c_handle_bearer_resource_command() for why every packet filter is
+ * built before the bearer is changed (Issue #5339).
+ *
+ * On success, the caller owns new_pf->flow_description. It is either moved
+ * to a bearer packet filter by apply_packet_filter() or released by
+ * discard_new_packet_filters().
+ */
+static int build_packet_filter(smf_pf_t *new_pf, ogs_gtp2_tft_t *tft, int i)
+{
+    ogs_assert(new_pf);
+    ogs_assert(tft);
+
+    if (reconfigure_packet_filter(new_pf, tft, i) < 0) {
+        ogs_error("Invalid packet filter component [identifier=%d]",
+                tft->pf[i].identifier);
+        return OGS_ERROR;
+    }
+
+/*
+ * Refer to lib/ipfw/ogs-ipfw.h
+ * Issue #338
+ *
+ * <DOWNLINK/BI-DIRECTIONAL>
+ * TFT : Local <UE_IP> <UE_PORT> REMOTE <P-CSCF_RTP_IP> <P-CSCF_RTP_PORT>
+ * -->
+ * RULE : Source <P-CSCF_RTP_IP> <P-CSCF_RTP_PORT> Destination <UE_IP> <UE_PORT>
+ *
+ * <UPLINK>
+ * TFT : Local <UE_IP> <UE_PORT> REMOTE <P-CSCF_RTP_IP> <P-CSCF_RTP_PORT>
+ * -->
+ * RULE : Source <UE_IP> <UE_PORT> Destination <P-CSCF_RTP_IP> <P-CSCF_RTP_PORT>
+ */
+    if (new_pf->direction == OGS_FLOW_DOWNLINK_ONLY)
+        ogs_ipfw_rule_swap(&new_pf->ipfw_rule);
+
+/*
+ * Issue #338
+ *
+ * <DOWNLINK/BI-DIRECTIONAL>
+ * RULE : Source <P-CSCF_RTP_IP> <P-CSCF_RTP_PORT> Destination <UE_IP> <UE_PORT>
+ * -->
+ * GX : permit out from <P-CSCF_RTP_IP> <P-CSCF_RTP_PORT> to <UE_IP> <UE_PORT>
+ * PFCP : permit out from <P-CSCF_RTP_IP> <P-CSCF_RTP_PORT> to <UE_IP> <UE_PORT>
+ *
+ * <UPLINK>
+ * RULE : Source <UE_IP> <UE_PORT> Destination <P-CSCF_RTP_IP> <P-CSCF_RTP_PORT>
+ * -->
+ * GX : permit out from <P-CSCF_RTP_IP> <P-CSCF_RTP_PORT> to <UE_IP> <UE_PORT>
+ * PFCP : permit out from <P-CSCF_RTP_IP> <P-CSCF_RTP_PORT> to <UE_IP> <UE_PORT>
+ */
+    if (new_pf->direction == OGS_FLOW_UPLINK_ONLY) {
+        ogs_ipfw_rule_t tmp;
+        ogs_ipfw_copy_and_swap(&tmp, &new_pf->ipfw_rule);
+        new_pf->flow_description = ogs_ipfw_encode_flow_description(&tmp);
+    } else {
+        new_pf->flow_description =
+            ogs_ipfw_encode_flow_description(&new_pf->ipfw_rule);
+    }
+
+    /*
+     * ogs_ipfw_encode_flow_description() returns NULL for a rule that
+     * cannot be written as a flow description, e.g. a non-contiguous
+     * IPv4 mask such as 255.0.255.0, or when memory allocation fails.
+     */
+    if (!new_pf->flow_description) {
+        ogs_error("Invalid packet filter [identifier=%d, pf-direction=%d]",
+                tft->pf[i].identifier, new_pf->direction);
+        return OGS_ERROR;
+    }
+
+    return OGS_OK;
+}
+
+/*
+ * Copy a packet filter built by build_packet_filter() into a packet filter
+ * of the bearer. This step cannot fail, so the bearer is never left with
+ * a half-updated packet filter.
+ *
+ * The flow description is moved, not copied. 'pf' takes ownership of the
+ * string, and new_pf->flow_description is cleared so that
+ * discard_new_packet_filters() does not free it a second time.
+ *
+ * The old flow description of 'pf' is freed here, but dl_pdr/ul_pdr->flow[]
+ * may still point to it. The caller must rebuild those references with
+ * smf_bearer_tft_update() before the PDRs are used again.
+ */
+static void apply_packet_filter(smf_pf_t *pf, smf_pf_t *new_pf)
+{
+    ogs_assert(pf);
+    ogs_assert(new_pf);
+    ogs_assert(new_pf->flow_description);
+
+    pf->direction = new_pf->direction;
+    memcpy(&pf->ipfw_rule, &new_pf->ipfw_rule, sizeof(pf->ipfw_rule));
+
+    if (pf->flow_description)
+        ogs_free(pf->flow_description);
+    pf->flow_description = new_pf->flow_description;
+    new_pf->flow_description = NULL;
+}
+
+/*
+ * Free the flow descriptions that were built but not moved to the bearer
+ * because the request is rejected.
+ */
+static void discard_new_packet_filters(smf_pf_t *new_pf, int num_of_new_pf)
+{
+    int i;
+
+    ogs_assert(new_pf);
+
+    for (i = 0; i < num_of_new_pf; i++) {
+        if (new_pf[i].flow_description) {
+            ogs_free(new_pf[i].flow_description);
+            new_pf[i].flow_description = NULL;
+        }
+    }
+}
+
 void smf_s5c_handle_bearer_resource_command(
         smf_sess_t *sess, ogs_gtp_xact_t *xact,
         ogs_gtp2_bearer_resource_command_t *cmd,
@@ -1299,6 +1568,11 @@ void smf_s5c_handle_bearer_resource_command(
     int16_t decoded;
     ogs_gtp2_tft_t tft;
 
+    /* Packet filters built from the TFT before the bearer is changed */
+    smf_pf_t new_pf[OGS_MAX_NUM_OF_FLOW_IN_GTP];
+    int num_of_new_pf = 0;
+    int num_of_pf_to_add = 0;
+
     int tft_update = 0;
     int qos_update = 0;
     int tft_delete = 0;
@@ -1308,6 +1582,9 @@ void smf_s5c_handle_bearer_resource_command(
     ogs_assert(sender_f_teid);
 
     ogs_debug("Bearer Resource Command");
+
+    xact->linked_eps_bearer_id = cmd->linked_eps_bearer_id;
+    xact->procedure_transaction_id = cmd->procedure_transaction_id;
 
     /************************
      * Check Session Context
@@ -1395,6 +1672,115 @@ void smf_s5c_handle_bearer_resource_command(
 
     ogs_assert(cmd->traffic_aggregate_description.len == decoded);
 
+    /*
+     * TS 24.008 10.5.6.12: packet filter direction 00 is a pre Rel-7 TFT
+     * filter and names no traffic direction.  smf_bearer_tft_update() can
+     * only place downlink, uplink or bi-directional filters and aborts the
+     * SMF on anything else, so reject the request before any packet filter
+     * of the bearer is created or changed.
+     */
+    if (tft.code == OGS_GTP2_TFT_CODE_CREATE_NEW_TFT ||
+        tft.code == OGS_GTP2_TFT_CODE_ADD_PACKET_FILTERS_TO_EXISTING_TFT ||
+        tft.code == OGS_GTP2_TFT_CODE_REPLACE_PACKET_FILTERS_IN_EXISTING) {
+        for (i = 0; i < tft.num_of_packet_filter &&
+                    i < OGS_MAX_NUM_OF_FLOW_IN_GTP; i++) {
+            if (tft.pf[i].direction != OGS_FLOW_DOWNLINK_ONLY &&
+                tft.pf[i].direction != OGS_FLOW_UPLINK_ONLY &&
+                tft.pf[i].direction != OGS_FLOW_BIDIRECTIONAL) {
+                ogs_error("Unsupported packet filter direction [%d]",
+                        tft.pf[i].direction);
+                ogs_gtp2_send_error_message(
+                    xact, get_sender_f_teid(sess, sender_f_teid),
+                    OGS_GTP2_BEARER_RESOURCE_FAILURE_INDICATION_TYPE,
+                    OGS_GTP2_CAUSE_SEMANTIC_ERRORS_IN_PACKET_FILTER);
+                return;
+            }
+        }
+    }
+
+    /*
+     * Build every packet filter of the TFT before the bearer is changed.
+     *
+     * Building a packet filter can fail on UE input, e.g. an unknown
+     * component type or a non-contiguous IPv4 mask. Previously each packet
+     * filter of the bearer was changed while it was being built, so a
+     * rejected request could leave the bearer changed (Issue #5339):
+     *
+     * - A packet filter with a NULL flow description stayed in the bearer.
+     *   The next valid TFT update copied it into the PDR, and
+     *   ogs_pfcp_build_update_pdr() crashed in strlen().
+     * - Packet filters that came before the invalid one were already
+     *   changed, and CREATE_NEW_TFT had already removed the whole TFT.
+     *   Since the next TFT update sends all SDF filters of the PDR, these
+     *   changes would reach the UPF although the request was rejected.
+     *
+     * So the request is checked as a whole first. If any packet filter is
+     * invalid, the request is rejected and the bearer is left as it was.
+     */
+    memset(new_pf, 0, sizeof(new_pf));
+
+    if (tft.code == OGS_GTP2_TFT_CODE_CREATE_NEW_TFT ||
+        tft.code == OGS_GTP2_TFT_CODE_ADD_PACKET_FILTERS_TO_EXISTING_TFT ||
+        tft.code == OGS_GTP2_TFT_CODE_REPLACE_PACKET_FILTERS_IN_EXISTING) {
+        num_of_new_pf = ogs_min(
+                tft.num_of_packet_filter, OGS_MAX_NUM_OF_FLOW_IN_GTP);
+
+        for (i = 0; i < num_of_new_pf; i++) {
+            /*
+             * REPLACE ignores a packet filter whose identifier is not in
+             * the bearer (see below), so it is not checked here either.
+             */
+            if (tft.code ==
+                    OGS_GTP2_TFT_CODE_REPLACE_PACKET_FILTERS_IN_EXISTING &&
+                !smf_pf_find_by_identifier(bearer, tft.pf[i].identifier+1))
+                continue;
+
+            if (build_packet_filter(&new_pf[i], &tft, i) != OGS_OK) {
+                ogs_error("Reject TFT: invalid packet filter [index=%d]", i);
+                discard_new_packet_filters(new_pf, num_of_new_pf);
+                ogs_gtp2_send_error_message(
+                    xact, get_sender_f_teid(sess, sender_f_teid),
+                    OGS_GTP2_BEARER_RESOURCE_FAILURE_INDICATION_TYPE,
+                    OGS_GTP2_CAUSE_SEMANTIC_ERRORS_IN_PACKET_FILTER);
+                return;
+            }
+        }
+    }
+
+    /*
+     * ADD creates a new packet filter for each identifier that is not in
+     * the bearer yet. Check that the bearer has room for all of them now.
+     * Running out of room in the middle of the loop below would leave
+     * the earlier packet filters added although the request is rejected.
+     *
+     * CREATE_NEW_TFT does not need this check. It removes every packet
+     * filter of the bearer first, and a TFT never carries more packet
+     * filters (OGS_MAX_NUM_OF_FLOW_IN_GTP) than a bearer can hold
+     * (OGS_MAX_NUM_OF_FLOW_IN_BEARER).
+     */
+    if (tft.code == OGS_GTP2_TFT_CODE_ADD_PACKET_FILTERS_TO_EXISTING_TFT) {
+        for (i = 0; i < num_of_new_pf; i++) {
+            if (!smf_pf_find_by_identifier(bearer, tft.pf[i].identifier+1))
+                num_of_pf_to_add++;
+        }
+
+        if (num_of_pf_to_add > ogs_pool_avail(&bearer->pf_identifier_pool)) {
+            ogs_error("Overflow: PacketFilter in Bearer [add:%d, avail:%d]",
+                    num_of_pf_to_add,
+                    ogs_pool_avail(&bearer->pf_identifier_pool));
+            discard_new_packet_filters(new_pf, num_of_new_pf);
+            ogs_gtp2_send_error_message(
+                xact, get_sender_f_teid(sess, sender_f_teid),
+                OGS_GTP2_BEARER_RESOURCE_FAILURE_INDICATION_TYPE,
+                OGS_GTP2_CAUSE_NO_RESOURCES_AVAILABLE);
+            return;
+        }
+    }
+
+    /*
+     * From here on, every packet filter has been built successfully.
+     * Changing the bearer only moves the built packet filters into it.
+     */
     if (tft.code == OGS_GTP2_TFT_CODE_NO_TFT_OPERATION) {
         /* No operation */
     } else if (tft.code == OGS_GTP2_TFT_CODE_DELETE_EXISTING_TFT) {
@@ -1402,63 +1788,10 @@ void smf_s5c_handle_bearer_resource_command(
         tft_delete = 1;
     } else if (tft.code ==
             OGS_GTP2_TFT_CODE_REPLACE_PACKET_FILTERS_IN_EXISTING) {
-        for (i = 0; i < tft.num_of_packet_filter &&
-                    i < OGS_MAX_NUM_OF_FLOW_IN_GTP; i++) {
+        for (i = 0; i < num_of_new_pf; i++) {
             pf = smf_pf_find_by_identifier(bearer, tft.pf[i].identifier+1);
             if (pf) {
-                if (reconfigure_packet_filter(pf, &tft, i) < 0) {
-                    ogs_gtp2_send_error_message(
-                        xact, get_sender_f_teid(sess, sender_f_teid),
-                        OGS_GTP2_BEARER_RESOURCE_FAILURE_INDICATION_TYPE,
-                        OGS_GTP2_CAUSE_SEMANTIC_ERRORS_IN_PACKET_FILTER);
-                    return;
-                }
-/*
- * Refer to lib/ipfw/ogs-ipfw.h
- * Issue #338
- *
- * <DOWNLINK/BI-DIRECTIONAL>
- * TFT : Local <UE_IP> <UE_PORT> REMOTE <P-CSCF_RTP_IP> <P-CSCF_RTP_PORT>
- * -->
- * RULE : Source <P-CSCF_RTP_IP> <P-CSCF_RTP_PORT> Destination <UE_IP> <UE_PORT>
- *
- * <UPLINK>
- * TFT : Local <UE_IP> <UE_PORT> REMOTE <P-CSCF_RTP_IP> <P-CSCF_RTP_PORT>
- * -->
- * RULE : Source <UE_IP> <UE_PORT> Destination <P-CSCF_RTP_IP> <P-CSCF_RTP_PORT>
- */
-                if (pf->direction == OGS_FLOW_DOWNLINK_ONLY)
-                    ogs_ipfw_rule_swap(&pf->ipfw_rule);
-
-                if (pf->flow_description)
-                    ogs_free(pf->flow_description);
-/*
- * Issue #338
- *
- * <DOWNLINK/BI-DIRECTIONAL>
- * RULE : Source <P-CSCF_RTP_IP> <P-CSCF_RTP_PORT> Destination <UE_IP> <UE_PORT>
- * -->
- * GX : permit out from <P-CSCF_RTP_IP> <P-CSCF_RTP_PORT> to <UE_IP> <UE_PORT>
- * PFCP : permit out from <P-CSCF_RTP_IP> <P-CSCF_RTP_PORT> to <UE_IP> <UE_PORT>
- *
- * <UPLINK>
- * RULE : Source <UE_IP> <UE_PORT> Destination <P-CSCF_RTP_IP> <P-CSCF_RTP_PORT>
- * -->
- * GX : permit out from <P-CSCF_RTP_IP> <P-CSCF_RTP_PORT> to <UE_IP> <UE_PORT>
- * PFCP : permit out from <P-CSCF_RTP_IP> <P-CSCF_RTP_PORT> to <UE_IP> <UE_PORT>
- */
-                if (pf->direction == OGS_FLOW_UPLINK_ONLY) {
-                    ogs_ipfw_rule_t tmp;
-                    ogs_ipfw_copy_and_swap(&tmp, &pf->ipfw_rule);
-                    pf->flow_description =
-                        ogs_ipfw_encode_flow_description(&tmp);
-                    ogs_assert(pf->flow_description);
-                } else {
-                    pf->flow_description =
-                        ogs_ipfw_encode_flow_description(&pf->ipfw_rule);
-                    ogs_assert(pf->flow_description);
-                }
-
+                apply_packet_filter(pf, &new_pf[i]);
                 tft_update = 1;
             }
         }
@@ -1468,67 +1801,38 @@ void smf_s5c_handle_bearer_resource_command(
         if (tft.code == OGS_GTP2_TFT_CODE_CREATE_NEW_TFT)
             smf_pf_remove_all(bearer);
 
-        for (i = 0; i < tft.num_of_packet_filter &&
-                    i < OGS_MAX_NUM_OF_FLOW_IN_GTP; i++) {
+        for (i = 0; i < num_of_new_pf; i++) {
             pf = smf_pf_find_by_identifier(bearer, tft.pf[i].identifier+1);
             if (!pf)
                 pf = smf_pf_add(bearer);
-            ogs_assert(pf);
-
-            if (reconfigure_packet_filter(pf, &tft, i) < 0) {
+            /*
+             * The per-bearer packet filter pool is limited to
+             * OGS_MAX_NUM_OF_FLOW_IN_BEARER. The UE can exceed it by adding
+             * packet filters that do not match an existing identifier,
+             * so this is UE input, not an internal error.
+             *
+             * The room check above rejects such a request before the bearer
+             * is changed. This branch remains because smf_pf_add() can also
+             * fail on the per-session precedence pool.
+             */
+            if (!pf) {
+                ogs_error("Overflow: PacketFilter in Bearer");
+                /*
+                 * The packet filters before this one have already been
+                 * applied, and their old flow descriptions were freed.
+                 * Rebuild the PDR flow references so that they do not
+                 * point to the freed strings.
+                 */
+                smf_bearer_tft_update(bearer);
+                discard_new_packet_filters(new_pf, num_of_new_pf);
                 ogs_gtp2_send_error_message(
                     xact, get_sender_f_teid(sess, sender_f_teid),
                     OGS_GTP2_BEARER_RESOURCE_FAILURE_INDICATION_TYPE,
-                    OGS_GTP2_CAUSE_SEMANTIC_ERRORS_IN_PACKET_FILTER);
+                    OGS_GTP2_CAUSE_NO_RESOURCES_AVAILABLE);
                 return;
             }
-/*
- * Refer to lib/ipfw/ogs-ipfw.h
- * Issue #338
- *
- * <DOWNLINK/BI-DIRECTIONAL>
- * TFT : Local <UE_IP> <UE_PORT> REMOTE <P-CSCF_RTP_IP> <P-CSCF_RTP_PORT>
- * -->
- * RULE : Source <P-CSCF_RTP_IP> <P-CSCF_RTP_PORT> Destination <UE_IP> <UE_PORT>
- *
- * <UPLINK>
- * TFT : Local <UE_IP> <UE_PORT> REMOTE <P-CSCF_RTP_IP> <P-CSCF_RTP_PORT>
- * -->
- * RULE : Source <UE_IP> <UE_PORT> Destination <P-CSCF_RTP_IP> <P-CSCF_RTP_PORT>
- */
-            if (pf->direction == OGS_FLOW_DOWNLINK_ONLY)
-                ogs_ipfw_rule_swap(&pf->ipfw_rule);
 
-            if (pf->flow_description)
-                ogs_free(pf->flow_description);
-
-/*
- * Issue #338
- *
- * <DOWNLINK/BI-DIRECTIONAL>
- * RULE : Source <P-CSCF_RTP_IP> <P-CSCF_RTP_PORT> Destination <UE_IP> <UE_PORT>
- * -->
- * GX : permit out from <P-CSCF_RTP_IP> <P-CSCF_RTP_PORT> to <UE_IP> <UE_PORT>
- * PFCP : permit out from <P-CSCF_RTP_IP> <P-CSCF_RTP_PORT> to <UE_IP> <UE_PORT>
- *
- * <UPLINK>
- * RULE : Source <UE_IP> <UE_PORT> Destination <P-CSCF_RTP_IP> <P-CSCF_RTP_PORT>
- * -->
- * GX : permit out from <P-CSCF_RTP_IP> <P-CSCF_RTP_PORT> to <UE_IP> <UE_PORT>
- * PFCP : permit out from <P-CSCF_RTP_IP> <P-CSCF_RTP_PORT> to <UE_IP> <UE_PORT>
- */
-            if (pf->direction == OGS_FLOW_UPLINK_ONLY) {
-                ogs_ipfw_rule_t tmp;
-                ogs_ipfw_copy_and_swap(&tmp, &pf->ipfw_rule);
-                pf->flow_description =
-                    ogs_ipfw_encode_flow_description(&tmp);
-                ogs_assert(pf->flow_description);
-            } else {
-                pf->flow_description =
-                    ogs_ipfw_encode_flow_description(&pf->ipfw_rule);
-                ogs_assert(pf->flow_description);
-            }
-
+            apply_packet_filter(pf, &new_pf[i]);
             tft_update = 1;
         }
     } else if (tft.code ==
@@ -1561,12 +1865,25 @@ void smf_s5c_handle_bearer_resource_command(
             return;
         }
 
-        bearer->qos.mbr.uplink = flow_qos.ul_mbr;
-        bearer->qos.mbr.downlink = flow_qos.dl_mbr;
-        bearer->qos.gbr.uplink = flow_qos.ul_gbr;
-        bearer->qos.gbr.downlink = flow_qos.dl_gbr;
+        /*
+         * TS 24.301 6.5.4.2: the UE can change the GBR of a GBR bearer
+         * only, and TS 29.274 8.15: a non-GBR bearer has no bit rates.
+         * So ignore the Flow QoS for a non-GBR bearer. This includes
+         * the default bearer, whose QoS is in sess->session.qos and
+         * not in bearer->qos.
+         */
+        if (bearer->qos.mbr.downlink || bearer->qos.mbr.uplink ||
+            bearer->qos.gbr.downlink || bearer->qos.gbr.uplink) {
+            bearer->qos.mbr.uplink = flow_qos.ul_mbr;
+            bearer->qos.mbr.downlink = flow_qos.dl_mbr;
+            bearer->qos.gbr.uplink = flow_qos.ul_gbr;
+            bearer->qos.gbr.downlink = flow_qos.dl_gbr;
 
-        qos_update = 1;
+            qos_update = 1;
+        } else {
+            ogs_warn("Ignore Flow QoS for non-GBR bearer [EBI:%d]",
+                    bearer->ebi);
+        }
     }
 
     if (tft_update == 0 && tft_delete == 0 && qos_update == 0) {

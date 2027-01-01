@@ -31,6 +31,23 @@ extern "C" {
 
 #define OGS_GTP1_MAX_INDIRECT_TUNNEL 8
 
+/*
+ * TS 29.060 7.7.2 : the IMSI IE is always 8 octets, and an IMSI of fewer than
+ * 15 digits is padded with 0xf.
+ *
+ *   00 01 01 21 43 65 87 f9 : 001010123456789, imsi_len 8
+ *   00 01 01 21 43 65 87 ff : 00101012345678,  imsi_len 7
+ *   00 01 01 21 43 65 f7 ff : 0010101234567,   imsi_len 7
+ *
+ * imsi_bcd needs OGS_MAX_IMSI_BCD_LEN + 1 bytes. imsi_len is the number of
+ * octets of the IE without padding, as used by the UE lookup key.
+ *
+ * Return OGS_ERROR if the length is not 8, or if the IMSI is empty or not
+ * decimal. imsi_bcd and imsi_len are unchanged then.
+ */
+int ogs_gtp1_parse_imsi(
+        const ogs_tlv_octet_t *octet, char *imsi_bcd, int *imsi_len);
+
 #define OGS_GTPV1U_5GC_HEADER_LEN 16
 /*
  * 5GC GTP Header (16byte)
@@ -234,10 +251,10 @@ typedef struct ogs_gtp1_gsn_addr_s {
 #define OGS_GTP1_QOS_PROFILE_MAX_LEN 255
 /* TS 24.008 10.5.6.5 Quality of service */
 typedef struct ogs_gtp1_qos_profile_data_extended_bit_rate_s {
-    uint8_t max_bit_rate_uplink;
-    uint8_t guaranteed_bit_rate_uplink;
     uint8_t max_bit_rate_downlink;
     uint8_t guaranteed_bit_rate_downlink;
+    uint8_t max_bit_rate_uplink;
+    uint8_t guaranteed_bit_rate_uplink;
 } __attribute__ ((packed)) ogs_gtp1_qos_profile_data_extended_bit_rate_t;
 typedef struct ogs_gtp1_qos_profile_data_s {
 ED3(uint8_t spare1:2;,
@@ -372,7 +389,9 @@ typedef struct ogs_gtp1_mm_context_decoded_s {
     ogs_gtp1_auth_quintuplet_t auth_quintuplets[5];
     ogs_gtp1_drx_param_val_t drx_param;
     uint8_t ms_network_capability_len;
-    uint8_t ms_network_capability[6]; /* ogs_nas_ms_network_capability_t */
+    /* TS 24.008 10.5.5.12: the value part is at most 8 octets, which is also
+     * the size of the value part of ogs_nas_ms_network_capability_t. */
+    uint8_t ms_network_capability[8]; /* ogs_nas_ms_network_capability_t */
     uint8_t imeisv_len;
     uint8_t imeisv[10]; /* ogs_nas_mobile_identity_imeisv_t */
     uint8_t nrsrna;

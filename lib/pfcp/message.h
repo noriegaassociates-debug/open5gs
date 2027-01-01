@@ -787,6 +787,10 @@ extern ogs_tlv_desc_t ogs_pfcp_tlv_desc_local_n3_n9_tunnel_information;
 extern ogs_tlv_desc_t ogs_pfcp_tlv_desc_remote_n3_n9_tunnel_information;
 extern ogs_tlv_desc_t ogs_pfcp_tlv_desc_binding_indication;
 
+/* Information Element TLV Descriptor that accepts length 0 */
+extern ogs_tlv_desc_t ogs_pfcp_tlv_desc_nullable_urr_id;
+extern ogs_tlv_desc_t ogs_pfcp_tlv_desc_nullable_qer_id;
+
 /* Group Information Element TLV Descriptor */
 extern ogs_tlv_desc_t ogs_pfcp_tlv_desc_ethernet_packet_filter;
 extern ogs_tlv_desc_t ogs_pfcp_tlv_desc_redundant_transmission_parameters;
@@ -1216,6 +1220,8 @@ typedef ogs_tlv_octet_t ogs_pfcp_tlv_redundant_n3_n9_transmission_information_t;
 typedef ogs_tlv_octet_t ogs_pfcp_tlv_local_n3_n9_tunnel_information_t;
 typedef ogs_tlv_octet_t ogs_pfcp_tlv_remote_n3_n9_tunnel_information_t;
 typedef ogs_tlv_octet_t ogs_pfcp_tlv_binding_indication_t;
+typedef ogs_tlv_nullable_uint32_t ogs_pfcp_tlv_nullable_urr_id_t;
+typedef ogs_tlv_nullable_uint32_t ogs_pfcp_tlv_nullable_qer_id_t;
 
 /* Structure for Group Information Element */
 typedef struct ogs_pfcp_tlv_ethernet_packet_filter_s {
@@ -1226,7 +1232,7 @@ typedef struct ogs_pfcp_tlv_ethernet_packet_filter_s {
     ogs_pfcp_tlv_ethertype_t ethertype;
     ogs_pfcp_tlv_c_tag_t c_tag;
     ogs_pfcp_tlv_s_tag_t s_tag;
-    ogs_pfcp_tlv_sdf_filter_t sdf_filter[8];
+    ogs_pfcp_tlv_sdf_filter_t sdf_filter[15];
 } ogs_pfcp_tlv_ethernet_packet_filter_t;
 
 typedef struct ogs_pfcp_tlv_redundant_transmission_parameters_s {
@@ -1274,7 +1280,7 @@ typedef struct ogs_pfcp_tlv_pdi_s {
     ogs_pfcp_tlv_mapped_n6_ip_address_t mapped_n6_ip_address;
     ogs_pfcp_tlv_n6_routing_information_t n6_routing_information;
     ogs_pfcp_tlv_traffic_endpoint_id_t traffic_endpoint_id;
-    ogs_pfcp_tlv_sdf_filter_t sdf_filter[8];
+    ogs_pfcp_tlv_sdf_filter_t sdf_filter[15];
     ogs_pfcp_tlv_application_id_t application_id;
     ogs_pfcp_tlv_ethernet_pdu_session_information_t ethernet_pdu_session_information;
     ogs_pfcp_tlv_ethernet_packet_filter_t ethernet_packet_filter;
@@ -1554,7 +1560,7 @@ typedef struct ogs_pfcp_tlv_create_urr_s {
     ogs_pfcp_tlv_additional_monitoring_time_t additional_monitoring_time;
     ogs_pfcp_tlv_number_of_reports_t number_of_reports;
     ogs_pfcp_tlv_application_id_t exempted_application_id_for_quota_action;
-    ogs_pfcp_tlv_sdf_filter_t exempted_sdf_filter_for_quota_action[8];
+    ogs_pfcp_tlv_sdf_filter_t exempted_sdf_filter_for_quota_action[15];
     ogs_pfcp_tlv_user_plane_inactivity_timer_t user_plane_inactivity_timer;
 } ogs_pfcp_tlv_create_urr_t;
 
@@ -1593,8 +1599,8 @@ typedef struct ogs_pfcp_tlv_update_pdr_s {
     ogs_pfcp_tlv_precedence_t precedence;
     ogs_pfcp_tlv_pdi_t pdi;
     ogs_pfcp_tlv_far_id_t far_id;
-    ogs_pfcp_tlv_urr_id_t urr_id;
-    ogs_pfcp_tlv_qer_id_t qer_id;
+    ogs_pfcp_tlv_nullable_urr_id_t urr_id;
+    ogs_pfcp_tlv_nullable_qer_id_t qer_id;
     ogs_pfcp_tlv_activate_predefined_rules_t activate_predefined_rules;
     ogs_pfcp_tlv_deactivate_predefined_rules_t deactivate_predefined_rules;
     ogs_pfcp_tlv_activation_time_t activation_time;
@@ -1646,7 +1652,7 @@ typedef struct ogs_pfcp_tlv_update_urr_s {
     ogs_pfcp_tlv_additional_monitoring_time_t additional_monitoring_time;
     ogs_pfcp_tlv_number_of_reports_t number_of_reports;
     ogs_pfcp_tlv_application_id_t exempted_application_id_for_quota_action;
-    ogs_pfcp_tlv_sdf_filter_t exempted_sdf_filter_for_quota_action[8];
+    ogs_pfcp_tlv_sdf_filter_t exempted_sdf_filter_for_quota_action[15];
     ogs_pfcp_tlv_user_plane_inactivity_timer_t user_plane_inactivity_timer;
 } ogs_pfcp_tlv_update_urr_t;
 
@@ -2544,6 +2550,7 @@ typedef struct ogs_pfcp_session_report_response_s {
 
 typedef struct ogs_pfcp_message_s {
    ogs_pfcp_header_t h;
+   ogs_sockaddr_t from; /* Source address of a received message */
    union {
         ogs_pfcp_heartbeat_request_t pfcp_heartbeat_request;
         ogs_pfcp_heartbeat_response_t pfcp_heartbeat_response;

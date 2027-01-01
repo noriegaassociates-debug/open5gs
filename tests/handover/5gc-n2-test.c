@@ -19,6 +19,8 @@
 
 #include "test-common.h"
 
+#include <poll.h>
+
 static void failure_func(abts_case *tc, void *data)
 {
     int rv;
@@ -56,7 +58,7 @@ static void failure_func(abts_case *tc, void *data)
     mobile_identity_suci.protection_scheme_id = OGS_PROTECTION_SCHEME_NULL;
     mobile_identity_suci.home_network_pki_value = 0;
 
-    test_ue = test_ue_add_by_suci(&mobile_identity_suci, "0000000001");
+    test_ue = test_ue_add_by_suci(&mobile_identity_suci, "0000000041");
     ogs_assert(test_ue);
 
     test_ue->nr_cgi.cell_id = 0x40001;
@@ -487,7 +489,7 @@ static void direct_complete_func(abts_case *tc, void *data)
     mobile_identity_suci.protection_scheme_id = OGS_PROTECTION_SCHEME_NULL;
     mobile_identity_suci.home_network_pki_value = 0;
 
-    test_ue = test_ue_add_by_suci(&mobile_identity_suci, "0000000002");
+    test_ue = test_ue_add_by_suci(&mobile_identity_suci, "0000000042");
     ogs_assert(test_ue);
 
     test_ue->nr_cgi.cell_id = 0x40001;
@@ -1068,8 +1070,34 @@ static void direct_complete_func(abts_case *tc, void *data)
     test_ue_remove(test_ue);
 }
 
+/* Receive ErrorIndication with the UE NGAP IDs that test_ue has sent */
+static void recv_error_indication(abts_case *tc, test_ue_t *test_ue,
+        ogs_socknode_t *ngap, NGAP_Cause_PR group, long cause)
+{
+    ogs_pkbuf_t *recvbuf = NULL;
+    ogs_pkbuf_t *expected = NULL;
+
+    recvbuf = testgnb_ngap_read(ngap);
+    ABTS_PTR_NOTNULL(tc, recvbuf);
+    ogs_assert(recvbuf);
+
+    expected = ogs_ngap_build_error_indication(
+            &test_ue->ran_ue_ngap_id, &test_ue->amf_ue_ngap_id,
+            group, cause, NULL);
+    ogs_assert(expected);
+
+    ABTS_INT_EQUAL(tc, expected->len, recvbuf->len);
+    ABTS_TRUE(tc, expected->len == recvbuf->len &&
+            memcmp(expected->data, recvbuf->data, expected->len) == 0);
+
+    ogs_pkbuf_free(expected);
+    ogs_pkbuf_free(recvbuf);
+}
+
 static void direct_cancel_func(abts_case *tc, void *data)
 {
+    const bool target_release = data != NULL;
+    uint64_t target_amf_id, target_ran_id, source_amf_id, source_ran_id;
     int rv;
     ogs_socknode_t *ngap1, *ngap2;
     ogs_socknode_t *gtpu1, *gtpu2;
@@ -1105,7 +1133,7 @@ static void direct_cancel_func(abts_case *tc, void *data)
     mobile_identity_suci.protection_scheme_id = OGS_PROTECTION_SCHEME_NULL;
     mobile_identity_suci.home_network_pki_value = 0;
 
-    test_ue = test_ue_add_by_suci(&mobile_identity_suci, "0000000003");
+    test_ue = test_ue_add_by_suci(&mobile_identity_suci, "0000000043");
     ogs_assert(test_ue);
 
     test_ue->nr_cgi.cell_id = 0x40001;
@@ -1385,6 +1413,24 @@ static void direct_cancel_func(abts_case *tc, void *data)
     ABTS_PTR_NOTNULL(tc, recvbuf);
     ogs_pkbuf_free(recvbuf);
 
+    /*
+     * [Issue #5372] A HandoverCancel with a wrong RAN UE NGAP ID and no
+     * handover: the AMF returns the received ID, not the stored one.
+     */
+    test_ue->ran_ue_ngap_id++;
+    sendbuf = testngap_build_handover_cancel(test_ue,
+            NGAP_Cause_PR_radioNetwork,
+            NGAP_CauseRadioNetwork_txnrelocoverall_expiry);
+    ABTS_PTR_NOTNULL(tc, sendbuf);
+    rv = testgnb_ngap_send(ngap1, sendbuf);
+    ABTS_INT_EQUAL(tc, OGS_OK, rv);
+
+    /* Receive ErrorIndication */
+    recv_error_indication(tc, test_ue, ngap1,
+            NGAP_Cause_PR_radioNetwork,
+            NGAP_CauseRadioNetwork_inconsistent_remote_UE_NGAP_ID);
+    test_ue->ran_ue_ngap_id--;
+
     /* Send HandoverRequired */
     sendbuf = testngap_build_handover_required(
             test_ue, NGAP_HandoverType_intra5gs,
@@ -1401,6 +1447,17 @@ static void direct_cancel_func(abts_case *tc, void *data)
     ABTS_PTR_NOTNULL(tc, recvbuf);
     testngap_recv(test_ue, recvbuf);
 
+    /* Send HandoverNotify before HandoverRequestAcknowledge */
+    sendbuf = testngap_build_handover_notify(test_ue);
+    ABTS_PTR_NOTNULL(tc, sendbuf);
+    rv = testgnb_ngap_send(ngap2, sendbuf);
+    ABTS_INT_EQUAL(tc, OGS_OK, rv);
+
+    /* Receive ErrorIndication */
+    recv_error_indication(tc, test_ue, ngap2,
+            NGAP_Cause_PR_protocol,
+            NGAP_CauseProtocol_message_not_compatible_with_receiver_state);
+
     /* Send HandoverRequestAcknowledge */
     ogs_list_for_each(&test_ue->sess_list, sess)
         sess->gnb_n3_addr = test_self()->gnb2_addr;
@@ -1410,17 +1467,49 @@ static void direct_cancel_func(abts_case *tc, void *data)
     rv = testgnb_ngap_send(ngap2, sendbuf);
     ABTS_INT_EQUAL(tc, OGS_OK, rv);
 
+    target_amf_id = test_ue->amf_ue_ngap_id;
+    target_ran_id = test_ue->ran_ue_ngap_id;
+
     /* Receive HandoverCommand */
     recvbuf = testgnb_ngap_read(ngap1);
     ABTS_PTR_NOTNULL(tc, recvbuf);
     testngap_recv(test_ue, recvbuf);
 
-    /* Send HandoverCancel */
-    sendbuf = testngap_build_handover_cancel(test_ue,
-            NGAP_Cause_PR_radioNetwork,
-            NGAP_CauseRadioNetwork_txnrelocoverall_expiry);
+    source_amf_id = test_ue->amf_ue_ngap_id;
+    source_ran_id = test_ue->ran_ue_ngap_id;
+
+    if (target_release) {
+        /* The UE never reaches the target after successful preparation. */
+        test_ue->amf_ue_ngap_id = target_amf_id;
+        test_ue->ran_ue_ngap_id = target_ran_id;
+        sendbuf = testngap_build_ue_context_release_request(test_ue,
+                NGAP_Cause_PR_radioNetwork,
+                NGAP_CauseRadioNetwork_radio_connection_with_ue_lost, false);
+    } else {
+        /*
+         * A HandoverCancel with a wrong RAN UE NGAP ID is rejected and
+         * leaves the prepared handover for the valid HandoverCancel below.
+         */
+        test_ue->ran_ue_ngap_id = source_ran_id + 1;
+        sendbuf = testngap_build_handover_cancel(test_ue,
+                NGAP_Cause_PR_radioNetwork,
+                NGAP_CauseRadioNetwork_txnrelocoverall_expiry);
+        ABTS_PTR_NOTNULL(tc, sendbuf);
+        rv = testgnb_ngap_send(ngap1, sendbuf);
+        ABTS_INT_EQUAL(tc, OGS_OK, rv);
+
+        /* Receive ErrorIndication */
+        recv_error_indication(tc, test_ue, ngap1,
+                NGAP_Cause_PR_radioNetwork,
+                NGAP_CauseRadioNetwork_inconsistent_remote_UE_NGAP_ID);
+
+        test_ue->ran_ue_ngap_id = source_ran_id;
+        sendbuf = testngap_build_handover_cancel(test_ue,
+                NGAP_Cause_PR_radioNetwork,
+                NGAP_CauseRadioNetwork_txnrelocoverall_expiry);
+    }
     ABTS_PTR_NOTNULL(tc, sendbuf);
-    rv = testgnb_ngap_send(ngap1, sendbuf);
+    rv = testgnb_ngap_send(target_release ? ngap2 : ngap1, sendbuf);
     ABTS_INT_EQUAL(tc, OGS_OK, rv);
 
     /* Receive UEContextReleaseCommand */
@@ -1428,16 +1517,55 @@ static void direct_cancel_func(abts_case *tc, void *data)
     ABTS_PTR_NOTNULL(tc, recvbuf);
     testngap_recv(test_ue, recvbuf);
 
+    ABTS_INT_EQUAL(tc, NGAP_ProcedureCode_id_UEContextRelease,
+            test_ue->ngap_procedure_code);
+    ABTS_ASSERT(tc, "release refers to the target AMF UE NGAP ID",
+            test_ue->amf_ue_ngap_id == target_amf_id);
+    ABTS_ASSERT(tc, "release refers to the target RAN UE NGAP ID",
+            test_ue->ran_ue_ngap_id == target_ran_id);
+
     /* Send UEContextReleaseComplete */
     sendbuf = testngap_build_ue_context_release_complete(test_ue);
     ABTS_PTR_NOTNULL(tc, sendbuf);
     rv = testgnb_ngap_send(ngap2, sendbuf);
     ABTS_INT_EQUAL(tc, OGS_OK, rv);
 
-    /* Recv HandoverCancelAcknowledge */
-    recvbuf = testgnb_ngap_read(ngap1);
-    ABTS_PTR_NOTNULL(tc, recvbuf);
-    testngap_recv(test_ue, recvbuf);
+    if (target_release) {
+        struct pollfd fd = { .fd = gtpu1->sock->fd, .events = POLLIN };
+
+        test_ue->amf_ue_ngap_id = source_amf_id;
+        test_ue->ran_ue_ngap_id = source_ran_id;
+
+        /* Send traffic on the original source tunnel and PDU session. */
+        rv = test_gtpu_send_ping(gtpu1, qos_flow, TEST_PING_IPV4);
+        ABTS_INT_EQUAL(tc, OGS_OK, rv);
+
+        do {
+            rv = poll(&fd, 1, 1500);
+        } while (rv < 0 && errno == EINTR);
+        if (rv > 0 && (fd.revents & POLLIN)) {
+            ogs_gtp2_header_desc_t header;
+            int header_len;
+
+            recvbuf = testgnb_gtpu_read(gtpu1);
+            header_len = ogs_gtpu_parse_header(&header, recvbuf);
+            ABTS_ASSERT(tc, "original PDU session carries an ICMP reply",
+                    header_len >= OGS_GTPV1U_HEADER_LEN &&
+                    recvbuf->len >= header_len + 28 &&
+                    header.type == OGS_GTPU_MSGTYPE_GPDU &&
+                    header.teid == qos_flow->sess->gnb_n3_teid &&
+                    recvbuf->data[header_len + 9] == IPPROTO_ICMP &&
+                    recvbuf->data[header_len + 20] == 0);
+            ogs_pkbuf_free(recvbuf);
+        } else {
+            ABTS_FAIL(tc, "No reply on the serving PDU session");
+        }
+    } else {
+        /* Receive HandoverCancelAcknowledge */
+        recvbuf = testgnb_ngap_read(ngap1);
+        ABTS_PTR_NOTNULL(tc, recvbuf);
+        testngap_recv(test_ue, recvbuf);
+    }
 
     /* Send UEContextReleaseRequest */
     sendbuf = testngap_build_ue_context_release_request(test_ue,
@@ -1519,7 +1647,7 @@ static void indirect_complete_func(abts_case *tc, void *data)
     mobile_identity_suci.protection_scheme_id = OGS_PROTECTION_SCHEME_NULL;
     mobile_identity_suci.home_network_pki_value = 0;
 
-    test_ue = test_ue_add_by_suci(&mobile_identity_suci, "0000000004");
+    test_ue = test_ue_add_by_suci(&mobile_identity_suci, "0000000044");
     ogs_assert(test_ue);
 
     test_ue->nr_cgi.cell_id = 0x40001;
@@ -2176,7 +2304,7 @@ static void indirect_cancel_func(abts_case *tc, void *data)
     mobile_identity_suci.protection_scheme_id = OGS_PROTECTION_SCHEME_NULL;
     mobile_identity_suci.home_network_pki_value = 0;
 
-    test_ue = test_ue_add_by_suci(&mobile_identity_suci, "0000000005");
+    test_ue = test_ue_add_by_suci(&mobile_identity_suci, "0000000045");
     ogs_assert(test_ue);
 
     test_ue->nr_cgi.cell_id = 0x40001;
@@ -3081,11 +3209,14 @@ static void partial_handover_func(abts_case *tc, void *data)
 
 abts_suite *test_5gc_n2(abts_suite *suite)
 {
+    bool target_release = true;
+
     suite = ADD_SUITE(suite)
 
     abts_run_test(suite, failure_func, NULL);
     abts_run_test(suite, direct_complete_func, NULL);
     abts_run_test(suite, direct_cancel_func, NULL);
+    abts_run_test(suite, direct_cancel_func, &target_release);
     abts_run_test(suite, indirect_complete_func, NULL);
     abts_run_test(suite, indirect_cancel_func, NULL);
     abts_run_test(suite, partial_handover_func, NULL);

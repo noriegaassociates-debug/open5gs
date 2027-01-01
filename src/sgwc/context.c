@@ -49,16 +49,16 @@ void sgwc_context_init(void)
 
     ogs_log_install_domain(&__sgwc_log_domain, "sgwc", ogs_core()->log.level);
 
-    ogs_pool_init(&sgwc_bearer_pool, ogs_app()->pool.bearer);
-    ogs_pool_init(&sgwc_tunnel_pool, ogs_app()->pool.tunnel);
+    ogs_pool_init(&sgwc_bearer_pool, ogs_runtime()->pool.bearer);
+    ogs_pool_init(&sgwc_tunnel_pool, ogs_runtime()->pool.tunnel);
 
     ogs_pool_init(&sgwc_ue_pool, ogs_global_conf()->max.ue);
     ogs_pool_init(&sgwc_s11_teid_pool, ogs_global_conf()->max.ue);
-    ogs_pool_random_id_generate(&sgwc_s11_teid_pool);
+    ogs_pool_random_id_generate(&sgwc_s11_teid_pool, OGS_MAX_POOL_ID);
 
-    ogs_pool_init(&sgwc_sess_pool, ogs_app()->pool.sess);
-    ogs_pool_init(&sgwc_sxa_seid_pool, ogs_app()->pool.sess);
-    ogs_pool_random_id_generate(&sgwc_sxa_seid_pool);
+    ogs_pool_init(&sgwc_sess_pool, ogs_runtime()->pool.sess);
+    ogs_pool_init(&sgwc_sxa_seid_pool, ogs_runtime()->pool.sess);
+    ogs_pool_random_id_generate(&sgwc_sxa_seid_pool, OGS_MAX_POOL_ID);
 
     self.imsi_ue_hash = ogs_hash_make();
     ogs_assert(self.imsi_ue_hash);
@@ -114,7 +114,7 @@ static int sgwc_context_validation(void)
 {
     if (ogs_list_empty(&ogs_gtp_self()->gtpc_list) &&
         ogs_list_empty(&ogs_gtp_self()->gtpc_list6)) {
-        ogs_error("No sgwc.gtpc in '%s'", ogs_app()->file);
+        ogs_error("No sgwc.gtpc in '%s'", ogs_config()->file);
         return OGS_ERROR;
     }
     return OGS_OK;
@@ -126,7 +126,7 @@ int sgwc_context_parse_config(void)
     yaml_document_t *document = NULL;
     ogs_yaml_iter_t root_iter;
 
-    document = ogs_app()->document;
+    document = ogs_config()->document;
     ogs_assert(document);
 
     rv = sgwc_context_prepare();
@@ -135,13 +135,19 @@ int sgwc_context_parse_config(void)
     ogs_yaml_iter_init(&root_iter, document);
     while (ogs_yaml_iter_next(&root_iter)) {
         const char *root_key = ogs_yaml_iter_key(&root_iter);
-        ogs_assert(root_key);
+        if (!root_key) {
+            ogs_error("Invalid top-level configuration key");
+            return OGS_ERROR;
+        }
         if (!strcmp(root_key, "sgwc")) {
             ogs_yaml_iter_t sgwc_iter;
             ogs_yaml_iter_recurse(&root_iter, &sgwc_iter);
             while (ogs_yaml_iter_next(&sgwc_iter)) {
                 const char *sgwc_key = ogs_yaml_iter_key(&sgwc_iter);
-                ogs_assert(sgwc_key);
+                if (!sgwc_key) {
+                    ogs_error("Invalid key in sgwc");
+                    return OGS_ERROR;
+                }
                 if (!strcmp(sgwc_key, "gtpc")) {
                     /* handle config in gtp library */
                 } else if (!strcmp(sgwc_key, "pfcp")) {
@@ -171,6 +177,18 @@ sgwc_ue_t *sgwc_ue_add_by_message(ogs_gtp2_message_t *message)
     req = &message->create_session_request;
     if (req->imsi.presence == 0) {
         ogs_error("No IMSI");
+        return NULL;
+    }
+
+    /* Validate the peer's IMSI before the hash lookup, whose key must be
+     * nonempty, and before removing any context selected by that key. */
+    if (req->imsi.len == 0 || req->imsi.len > OGS_MAX_IMSI_LEN) {
+        ogs_error("Invalid IMSI length [%u], expected [1..%d]",
+                req->imsi.len, OGS_MAX_IMSI_LEN);
+        return NULL;
+    }
+    if (!req->imsi.data) {
+        ogs_error("Missing IMSI data [len:%u]", req->imsi.len);
         return NULL;
     }
 
@@ -212,9 +230,21 @@ sgwc_ue_t *sgwc_ue_add_by_message(ogs_gtp2_message_t *message)
 sgwc_ue_t *sgwc_ue_add(uint8_t *imsi, int imsi_len)
 {
     sgwc_ue_t *sgwc_ue = NULL;
+    char imsi_bcd[OGS_MAX_IMSI_BCD_LEN+1];
 
     ogs_assert(imsi);
-    ogs_assert(imsi_len);
+
+    if (imsi_len <= 0 || imsi_len > OGS_MAX_IMSI_LEN) {
+        ogs_error("Invalid IMSI length [%d], expected [1..%d]",
+                imsi_len, OGS_MAX_IMSI_LEN);
+        return NULL;
+    }
+
+    /* Decode before allocating, so a malformed IMSI has nothing to unwind */
+    if (!ogs_buffer_to_bcd(imsi, imsi_len, imsi_bcd, sizeof(imsi_bcd))) {
+        ogs_error("Invalid IMSI [len:%d]", imsi_len);
+        return NULL;
+    }
 
     ogs_pool_id_calloc(&sgwc_ue_pool, &sgwc_ue);
     if (!sgwc_ue) {
@@ -233,9 +263,9 @@ sgwc_ue_t *sgwc_ue_add(uint8_t *imsi, int imsi_len)
             &sgwc_ue->sgw_s11_teid, sizeof(sgwc_ue->sgw_s11_teid), sgwc_ue);
 
     /* Set IMSI */
-    sgwc_ue->imsi_len = ogs_min(imsi_len, OGS_MAX_IMSI_LEN);
+    sgwc_ue->imsi_len = imsi_len;
     memcpy(sgwc_ue->imsi, imsi, sgwc_ue->imsi_len);
-    ogs_buffer_to_bcd(sgwc_ue->imsi, sgwc_ue->imsi_len, sgwc_ue->imsi_bcd);
+    ogs_cpystrn(sgwc_ue->imsi_bcd, imsi_bcd, sizeof(sgwc_ue->imsi_bcd));
 
     ogs_list_init(&sgwc_ue->sess_list);
 
@@ -317,7 +347,7 @@ sgwc_sess_t *sgwc_sess_add(sgwc_ue_t *sgwc_ue, char *apn)
     ogs_pool_id_calloc(&sgwc_sess_pool, &sess);
     if (!sess) {
         ogs_error("Maximum number of session[%lld] reached",
-                    (long long)ogs_app()->pool.sess);
+                    (long long)ogs_runtime()->pool.sess);
         return NULL;
     }
 

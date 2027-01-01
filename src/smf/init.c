@@ -37,12 +37,12 @@ int smf_initialize(void)
     int rv;
 
 #define APP_NAME "smf"
-    rv = ogs_app_parse_local_conf(APP_NAME);
+    rv = ogs_config_parse_local_conf(APP_NAME);
     if (rv != OGS_OK) return rv;
 
     smf_metrics_init();
 
-    ogs_gtp_context_init(ogs_app()->pool.nf * OGS_MAX_NUM_OF_GTPU_RESOURCE);
+    ogs_gtp_context_init(ogs_runtime()->pool.nf * OGS_MAX_NUM_OF_GTPU_RESOURCE);
     ogs_pfcp_context_init();
     ogs_sbi_context_init(OpenAPI_nf_type_SMF);
 
@@ -55,7 +55,7 @@ int smf_initialize(void)
     if (rv != OGS_OK) return rv;
 
     rv = ogs_log_config_domain(
-            ogs_app()->logger.domain, ogs_app()->logger.level);
+            ogs_config()->logger.domain, ogs_config()->logger.level);
     if (rv != OGS_OK) return rv;
 
     rv = ogs_gtp_context_parse_config(APP_NAME, "upf");
@@ -101,38 +101,13 @@ int smf_initialize(void)
     return OGS_OK;
 }
 
-static ogs_timer_t *t_termination_holding = NULL;
-
-static void event_termination(void)
-{
-    ogs_sbi_nf_instance_t *nf_instance = NULL;
-
-    /* Sending NF Instance De-registration to NRF */
-    ogs_list_for_each(&ogs_sbi_self()->nf_instance_list, nf_instance)
-        ogs_sbi_nf_fsm_fini(nf_instance);
-
-    /* Gracefully shutdown the server by sending GOAWAY to each session. */
-    ogs_sbi_server_graceful_shutdown_all();
-
-    /* Starting holding timer */
-    t_termination_holding = ogs_timer_add(ogs_app()->timer_mgr, NULL, NULL);
-    ogs_assert(t_termination_holding);
-#define TERMINATION_HOLDING_TIME ogs_time_from_msec(300)
-    ogs_timer_start(t_termination_holding, TERMINATION_HOLDING_TIME);
-
-    /* Sending termination event to the queue */
-    ogs_queue_term(ogs_app()->queue);
-    ogs_pollset_notify(ogs_app()->pollset);
-}
-
 void smf_terminate(void)
 {
     if (!initialized) return;
 
-    /* Daemon terminating */
-    event_termination();
+    ogs_queue_term(ogs_runtime()->queue);
+    ogs_pollset_notify(ogs_runtime()->pollset);
     ogs_thread_destroy(thread);
-    ogs_timer_delete(t_termination_holding);
 
     smf_gtp_close();
     smf_pfcp_close();
@@ -162,8 +137,8 @@ static void smf_main(void *data)
     ogs_fsm_init(&smf_sm, smf_state_initial, smf_state_final, 0);
 
     for ( ;; ) {
-        ogs_pollset_poll(ogs_app()->pollset,
-                ogs_timer_mgr_next(ogs_app()->timer_mgr));
+        ogs_pollset_poll(ogs_runtime()->pollset,
+                ogs_timer_mgr_next(ogs_runtime()->timer_mgr));
 
         /*
          * After ogs_pollset_poll(), ogs_timer_mgr_expire() must be called.
@@ -176,12 +151,12 @@ static void smf_main(void *data)
          * because 'if rv == OGS_DONE' statement is exiting and
          * not calling ogs_timer_mgr_expire().
          */
-        ogs_timer_mgr_expire(ogs_app()->timer_mgr);
+        ogs_timer_mgr_expire(ogs_runtime()->timer_mgr);
 
         for ( ;; ) {
             smf_event_t *e = NULL;
 
-            rv = ogs_queue_trypop(ogs_app()->queue, (void**)&e);
+            rv = ogs_queue_trypop(ogs_runtime()->queue, (void**)&e);
             ogs_assert(rv != OGS_ERROR);
 
             if (rv == OGS_DONE)
@@ -196,6 +171,7 @@ static void smf_main(void *data)
         }
     }
 done:
-
+    ogs_sbi_nf_fsm_fini_all();
+    ogs_sbi_graceful_shutdown();
     ogs_fsm_fini(&smf_sm, 0);
 }

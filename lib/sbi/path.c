@@ -27,6 +27,41 @@ static void build_default_discovery_parameter(
         OpenAPI_service_name_e service_name,
         ogs_sbi_discovery_option_t *discovery_option);
 
+static void shutdown_holding_expired(void *data)
+{
+    bool *expired = data;
+
+    *expired = true;
+}
+
+void ogs_sbi_graceful_shutdown(void)
+{
+    ogs_timer_t *holding = NULL;
+    bool expired = false;
+
+    if (ogs_list_empty(&ogs_sbi_self()->server_list) &&
+        ogs_list_empty(&ogs_sbi_self()->client_list))
+        return;
+
+    ogs_sbi_server_graceful_shutdown_all();
+
+    /*
+     * The NF event queue is closed. Keep driving curl and HTTP/2 on the
+     * application pollset so queued shutdown messages can reach their peers
+     * before the termination thread joins this worker and closes SBI.
+     */
+    holding = ogs_timer_add(ogs_runtime()->timer_mgr,
+            shutdown_holding_expired, &expired);
+    ogs_assert(holding);
+    ogs_timer_start(holding, ogs_time_from_msec(300));
+    while (!expired) {
+        ogs_pollset_poll(ogs_runtime()->pollset,
+                ogs_timer_mgr_next(ogs_runtime()->timer_mgr));
+        ogs_timer_mgr_expire(ogs_runtime()->timer_mgr);
+    }
+    ogs_timer_delete(holding);
+}
+
 int ogs_sbi_server_handler(ogs_sbi_request_t *request, void *data)
 {
     ogs_event_t *e = NULL;
@@ -41,10 +76,11 @@ int ogs_sbi_server_handler(ogs_sbi_request_t *request, void *data)
     e->sbi.request = request;
     e->sbi.data = data;
 
-    rv = ogs_queue_push(ogs_app()->queue, e);
+    rv = ogs_queue_push(ogs_runtime()->queue, e);
     if (rv != OGS_OK) {
-        ogs_error("ogs_queue_push() failed:%d", (int)rv);
-        ogs_sbi_request_free(request);
+        if (rv != OGS_DONE)
+            ogs_error("ogs_queue_push() failed:%d", (int)rv);
+        /* The server stream still owns the request. */
         ogs_event_free(e);
         return OGS_ERROR;
     }
@@ -72,9 +108,10 @@ int ogs_sbi_client_handler(
     e->sbi.response = response;
     e->sbi.data = data;
 
-    rv = ogs_queue_push(ogs_app()->queue, e);
+    rv = ogs_queue_push(ogs_runtime()->queue, e);
     if (rv != OGS_OK) {
-        ogs_error("ogs_queue_push() failed:%d", (int)rv);
+        if (rv != OGS_DONE)
+            ogs_error("ogs_queue_push() failed:%d", (int)rv);
         ogs_sbi_response_free(response);
         ogs_event_free(e);
         return OGS_ERROR;
@@ -125,8 +162,16 @@ static int client_discover_cb(
     if (status != OGS_OK) {
         ogs_log_message(
                 status == OGS_DONE ? OGS_LOG_DEBUG : OGS_LOG_WARN, 0,
-                "ogs_sbi_client_handler() failed [%d]", status);
-        ogs_sbi_xact_remove(xact);
+                "client_discover_cb() failed [%d]", status);
+        /*
+         * On a transport failure (OGS_ERROR/OGS_TIMEUP), keep the xact
+         * so that its response timer notifies the NF, the same as
+         * ogs_sbi_client_handler() does for direct requests.
+         *
+         * Only remove it on client stop (OGS_DONE) during shutdown.
+         */
+        if (status == OGS_DONE)
+            ogs_sbi_xact_remove(xact);
         return OGS_ERROR;
     }
 
@@ -233,9 +278,10 @@ static int client_discover_cb(
     e->sbi.response = response;
     e->sbi.data = data;
 
-    rv = ogs_queue_push(ogs_app()->queue, e);
+    rv = ogs_queue_push(ogs_runtime()->queue, e);
     if (rv != OGS_OK) {
-        ogs_error("ogs_queue_push() failed:%d", (int)rv);
+        if (rv != OGS_DONE)
+            ogs_error("ogs_queue_push() failed:%d", (int)rv);
         ogs_sbi_response_free(response);
         ogs_event_free(e);
         return OGS_ERROR;
@@ -269,48 +315,6 @@ int ogs_sbi_discover_and_send(ogs_sbi_xact_t *xact)
     ogs_assert(requester_nf_type);
     request = xact->request;
     ogs_assert(request);
-
-    /*
-     * If the NF associated this transaction with an inbound server
-     * stream (by assigning xact->assoc_stream_id before calling us),
-     * register the transaction on that stream's outbound xact list.
-     *
-     * When the inbound stream is later closed by the peer (HTTP/2
-     * RST_STREAM, connection drop) before the upstream NF response
-     * arrives, stream_remove() walks the list and cancels every
-     * outstanding transaction. The response timer is returned to
-     * the pool immediately rather than holding a slot until the
-     * SBI client wait timeout, so a burst of short-lived inbound
-     * requests cannot pile up enough pending timers to exhaust the
-     * pool (issues #4472 and #4473).
-     *
-     * Transactions with no inbound stream (e.g. NRF discovery
-     * initiated by the NF itself, status notifications) leave
-     * assoc_stream_id at OGS_INVALID_POOL_ID and the helper is a
-     * no-op (returns OGS_OK).
-     *
-     * If attach reports failure (originating stream already
-     * closed), we DO NOT abort the upstream send and we DO NOT
-     * propagate the failure to the NF caller: most NF wrappers
-     * treat any non-OK return as a hard send failure and remove
-     * the transaction, which would orphan an upstream request
-     * already on the wire. The diagnostic context (xact id,
-     * stream id, service type, file:line) is already emitted by
-     * ogs_sbi_server_attach_xact() itself and by the ogs_error()
-     * below, so the situation is observable without changing the
-     * caller-visible return code. If a response later arrives,
-     * the NF response handler will see no stream and drop it
-     * through the existing "STREAM has already been removed"
-     * path.
-     */
-    if (ogs_sbi_server_attach_xact(xact) != OGS_OK) {
-        ogs_error("ogs_sbi_discover_and_send: attach failed, "
-                "proceeding with upstream send "
-                "[xact:%d,assoc_stream_id:%d,service:%s]",
-                (int)xact->id, (int)xact->assoc_stream_id,
-                OpenAPI_service_name_ToString(service_name));
-        /* fall through — upstream send must still happen */
-    }
 
     discovery_option = xact->discovery_option;
 

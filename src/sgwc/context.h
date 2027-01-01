@@ -20,7 +20,7 @@
 #ifndef SGWC_CONTEXT_H
 #define SGWC_CONTEXT_H
 
-#include "ogs-app.h"
+#include "ogs-runtime.h"
 #include "ogs-gtp.h"
 #include "ogs-pfcp.h"
 
@@ -71,6 +71,12 @@ typedef struct sgwc_ue_s {
 
     ogs_gtp_node_t  *gnode;
 } sgwc_ue_t;
+
+/* TS 24.007, section 11.2.3.1.5 */
+static inline bool sgwc_ebi_is_valid(uint8_t ebi)
+{
+    return ebi >= 5 && ebi <= 15;
+}
 
 #define SGWC_SESS(pfcp_sess) ogs_container_of(pfcp_sess, sgwc_sess_t, pfcp)
 typedef struct sgwc_sess_s {

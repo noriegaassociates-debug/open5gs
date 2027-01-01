@@ -63,8 +63,8 @@ int amf_nsmf_pdusession_handle_create_sm_context(
             r = nas_5gs_send_back_gsm_message(ran_ue, sess,
                     OGS_5GMM_CAUSE_PAYLOAD_WAS_NOT_FORWARDED,
                     AMF_NAS_BACKOFF_TIME);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
+            if (r != OGS_OK)
+                ogs_error("nas_5gs_send_back_gsm_message() failed [%d]", r);
 
             return OGS_ERROR;
         }
@@ -79,8 +79,8 @@ int amf_nsmf_pdusession_handle_create_sm_context(
             r = nas_5gs_send_back_gsm_message(ran_ue, sess,
                     OGS_5GMM_CAUSE_PAYLOAD_WAS_NOT_FORWARDED,
                     AMF_NAS_BACKOFF_TIME);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
+            if (r != OGS_OK)
+                ogs_error("nas_5gs_send_back_gsm_message() failed [%d]", r);
 
             return OGS_ERROR;
         }
@@ -93,8 +93,8 @@ int amf_nsmf_pdusession_handle_create_sm_context(
             r = nas_5gs_send_back_gsm_message(ran_ue, sess,
                     OGS_5GMM_CAUSE_PAYLOAD_WAS_NOT_FORWARDED,
                     AMF_NAS_BACKOFF_TIME);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
+            if (r != OGS_OK)
+                ogs_error("nas_5gs_send_back_gsm_message() failed [%d]", r);
 
             return OGS_ERROR;
         }
@@ -109,8 +109,8 @@ int amf_nsmf_pdusession_handle_create_sm_context(
             r = nas_5gs_send_back_gsm_message(ran_ue, sess,
                     OGS_5GMM_CAUSE_PAYLOAD_WAS_NOT_FORWARDED,
                     AMF_NAS_BACKOFF_TIME);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
+            if (r != OGS_OK)
+                ogs_error("nas_5gs_send_back_gsm_message() failed [%d]", r);
 
             return OGS_ERROR;
         }
@@ -127,8 +127,8 @@ int amf_nsmf_pdusession_handle_create_sm_context(
                 r = nas_5gs_send_back_gsm_message(ran_ue, sess,
                         OGS_5GMM_CAUSE_PAYLOAD_WAS_NOT_FORWARDED,
                         AMF_NAS_BACKOFF_TIME);
-                ogs_expect(r == OGS_OK);
-                ogs_assert(r != OGS_ERROR);
+                if (r != OGS_OK)
+                    ogs_error("nas_5gs_send_back_gsm_message() failed [%d]", r);
 
                 ogs_free(fqdn);
                 ogs_freeaddrinfo(addr);
@@ -155,7 +155,11 @@ int amf_nsmf_pdusession_handle_create_sm_context(
              *
              * If [1-SERVER] arrives before [2-CLIENT],
              * there is no sm-context-ref. The PDU session establishment accept
-             * stored in [1-SERVER] is now trasnmitted to gNB.
+             * stored in [1-SERVER] is now transmitted to the gNB.
+             *
+             * Keep the SM context reference if the gNB is gone. The SMF
+             * has created the session, and the AMF needs the reference to
+             * release it if the UE requests the same PDU session ID again.
              */
             r = ngap_send_to_ran_ue(ran_ue,
                     sess->pdu_session_establishment_accept);
@@ -163,19 +167,6 @@ int amf_nsmf_pdusession_handle_create_sm_context(
             ogs_assert(r != OGS_ERROR);
 
             sess->pdu_session_establishment_accept = NULL;
-
-            if (rv != OGS_OK) {
-                ogs_error("[%d:%d] nas_5gs_send_to_gnb() failed",
-                        sess->psi, sess->pti);
-
-                r = nas_5gs_send_back_gsm_message(ran_ue, sess,
-                        OGS_5GMM_CAUSE_PAYLOAD_WAS_NOT_FORWARDED,
-                        AMF_NAS_BACKOFF_TIME);
-                ogs_expect(r == OGS_OK);
-                ogs_assert(r != OGS_ERROR);
-
-                return OGS_ERROR;
-            }
         }
 
     } else {
@@ -189,8 +180,8 @@ int amf_nsmf_pdusession_handle_create_sm_context(
             r = nas_5gs_send_back_gsm_message(ran_ue, sess,
                     OGS_5GMM_CAUSE_PAYLOAD_WAS_NOT_FORWARDED,
                     AMF_NAS_BACKOFF_TIME);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
+            if (r != OGS_OK)
+                ogs_error("nas_5gs_send_back_gsm_message() failed [%d]", r);
 
             return OGS_ERROR;
         }
@@ -199,8 +190,8 @@ int amf_nsmf_pdusession_handle_create_sm_context(
             r = nas_5gs_send_back_gsm_message(ran_ue, sess,
                     OGS_5GMM_CAUSE_PAYLOAD_WAS_NOT_FORWARDED,
                     AMF_NAS_BACKOFF_TIME);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
+            if (r != OGS_OK)
+                ogs_error("nas_5gs_send_back_gsm_message() failed [%d]", r);
 
             return OGS_ERROR;
         }
@@ -221,8 +212,8 @@ int amf_nsmf_pdusession_handle_create_sm_context(
                 ogs_assert(n1smbuf);
                 r = nas_5gs_send_gsm_reject(ran_ue, sess,
                         OGS_NAS_PAYLOAD_CONTAINER_N1_SM_INFORMATION, n1smbuf);
-                ogs_expect(r == OGS_OK);
-                ogs_assert(r != OGS_ERROR);
+                if (r != OGS_OK)
+                    ogs_error("nas_5gs_send_gsm_reject() failed [%d]", r);
 
                 return OGS_ERROR;
             }
@@ -232,8 +223,8 @@ int amf_nsmf_pdusession_handle_create_sm_context(
         r = nas_5gs_send_back_gsm_message(ran_ue, sess,
                 OGS_5GMM_CAUSE_PAYLOAD_WAS_NOT_FORWARDED,
                 AMF_NAS_BACKOFF_TIME);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
+        if (r != OGS_OK)
+            ogs_error("nas_5gs_send_back_gsm_message() failed [%d]", r);
 
         return OGS_ERROR;
     }
@@ -241,11 +232,36 @@ int amf_nsmf_pdusession_handle_create_sm_context(
     return OGS_OK;
 }
 
+/*
+ * [Issue #4741]
+ *
+ * Does a successful Update SM Context of this kind decide where the user
+ * plane is? Only the procedures that carry it do: an activation
+ * (amf_sbi_send_activating_session() and the states that report its N2
+ * outcome), a deactivation, and a handover actually completing. MODIFIED
+ * and the N1-only exchanges say nothing about the DL endpoint.
+ */
+static bool update_sm_context_supersedes_stale_user_plane(int state)
+{
+    switch (state) {
+    case AMF_UPDATE_SM_CONTEXT_ACTIVATED:
+    case AMF_UPDATE_SM_CONTEXT_SETUP_FAIL:
+    case AMF_UPDATE_SM_CONTEXT_REGISTRATION_REQUEST:
+    case AMF_UPDATE_SM_CONTEXT_SERVICE_REQUEST:
+    case AMF_UPDATE_SM_CONTEXT_PATH_SWITCH_REQUEST:
+    case AMF_UPDATE_SM_CONTEXT_HANDOVER_NOTIFY:
+    case AMF_UPDATE_SM_CONTEXT_STALE_USER_PLANE:
+        return true;
+    default:
+        return false;
+    }
+}
+
 int amf_nsmf_pdusession_handle_update_sm_context(
         amf_ue_t *amf_ue, ran_ue_t *ran_ue, amf_sess_t *sess,
         int state, ogs_pool_id_t target_ue_id, ogs_sbi_message_t *recvmsg)
 {
-    int r;
+    int r, rv = OGS_OK;
 
     ogs_assert(recvmsg);
 
@@ -259,6 +275,53 @@ int amf_nsmf_pdusession_handle_update_sm_context(
         return OGS_ERROR;
     }
 
+    if (state == AMF_UPDATE_SM_CONTEXT_STALE_USER_PLANE) {
+        /*
+         * Cleanup for an NG context that the UE has left. No NAS procedure
+         * is waiting on it, and the generic handling below would answer an
+         * unexpected or malformed response with an Error Indication
+         * towards ran_ue, which here is the NG context the UE is using
+         * now, so it must not run.
+         */
+        if (recvmsg->res_status == OGS_SBI_HTTP_STATUS_NO_CONTENT ||
+            recvmsg->res_status == OGS_SBI_HTTP_STATUS_OK) {
+            ogs_info("[%s:%d] Stale user plane deactivated",
+                    amf_ue->supi, sess->psi);
+            return OGS_OK;
+        }
+
+        ogs_error("[%s:%d] Stale user plane deactivation failed [%d]",
+                amf_ue->supi, sess->psi, recvmsg->res_status);
+        return OGS_ERROR;
+    }
+
+    if (state == AMF_UPDATE_SM_CONTEXT_HANDOVER_FAILURE) {
+        /*
+         * [Issue #5333]
+         *
+         * Handover cancel after NGAP HANDOVER FAILURE. The source NG-RAN
+         * already has HANDOVER PREPARATION FAILURE and the target is being
+         * released, so nothing waits on this answer. The generic handling
+         * below would answer an error with an Error Indication towards
+         * ran_ue, which is the source NG context the UE is still using.
+         *
+         * Discovery failure and timeout of this request are handled the
+         * same way in nnrf-handler.c.
+         */
+        if (recvmsg->res_status == OGS_SBI_HTTP_STATUS_NO_CONTENT ||
+            recvmsg->res_status == OGS_SBI_HTTP_STATUS_OK) {
+            ogs_info("[%s:%d] Handover cancelled after handover failure",
+                    amf_ue->supi, sess->psi);
+            return OGS_OK;
+        }
+
+        ogs_error("[%s:%d] SMF rejected handover cancel after "
+                "HANDOVER FAILURE [%d]; SMF may keep resources prepared "
+                "for the target", amf_ue->supi, sess->psi,
+                recvmsg->res_status);
+        return OGS_ERROR;
+    }
+
     if (recvmsg->res_status == OGS_SBI_HTTP_STATUS_NO_CONTENT ||
         recvmsg->res_status == OGS_SBI_HTTP_STATUS_OK) {
 
@@ -268,23 +331,19 @@ int amf_nsmf_pdusession_handle_update_sm_context(
         ogs_pkbuf_t *n1smbuf = NULL;
         ogs_pkbuf_t *n2smbuf = NULL;
 
-        if (recvmsg->SmContextUpdatedData &&
-            recvmsg->SmContextUpdatedData->n2_sm_info) {
-
-            SmContextUpdatedData = recvmsg->SmContextUpdatedData;
-            ogs_assert(SmContextUpdatedData);
+        SmContextUpdatedData = recvmsg->SmContextUpdatedData;
+        if (SmContextUpdatedData) {
+            n1SmMsg = SmContextUpdatedData->n1_sm_msg;
+            if (n1SmMsg && n1SmMsg->content_id)
+                n1smbuf = ogs_sbi_find_part_by_content_id(
+                        recvmsg, n1SmMsg->content_id);
             n2SmInfo = SmContextUpdatedData->n2_sm_info;
-            ogs_assert(n2SmInfo);
+        }
 
+        if (n2SmInfo) {
             if (n2SmInfo->content_id) {
                 n2smbuf = ogs_sbi_find_part_by_content_id(
                         recvmsg, n2SmInfo->content_id);
-            }
-
-            n1SmMsg = SmContextUpdatedData->n1_sm_msg;
-            if (n1SmMsg && n1SmMsg->content_id) {
-                n1smbuf = ogs_sbi_find_part_by_content_id(
-                        recvmsg, n1SmMsg->content_id);
             }
 
             switch (SmContextUpdatedData->n2_sm_info_type) {
@@ -311,21 +370,26 @@ int amf_nsmf_pdusession_handle_update_sm_context(
                             AMF_UPDATE_SM_CONTEXT_REGISTRATION_REQUEST)) {
                         if (ran_ue) {
                             if (!PCF_AM_POLICY_ASSOCIATED(amf_ue)) {
-                                r = amf_ue_sbi_discover_and_send(
+                                rv = amf_ue_sbi_discover_and_send(
                                         OpenAPI_service_name_npcf_am_policy_control,
                                         NULL,
                                         amf_npcf_am_policy_control_build_create,
                                         amf_ue, 0, NULL);
-                                ogs_expect(r == OGS_OK);
-                                ogs_assert(r != OGS_ERROR);
+                                if (rv != OGS_OK)
+                                    ogs_error("[%s] Cannot create PCF AM policy association [%d]",
+                                            amf_ue->supi, rv);
                             } else {
                                 CLEAR_AMF_UE_TIMER(amf_ue->t3550);
                                 r = nas_5gs_send_registration_accept(amf_ue);
-                                ogs_expect(r == OGS_OK);
-                                ogs_assert(r != OGS_ERROR);
-
-                                AMF_UE_CLEAR_N2_TRANSFER(amf_ue,
-                                        pdu_session_resource_setup_request);
+                                if (r != OGS_OK) {
+                                    ogs_error("[%s:%d] Cannot send "
+                                            "Registration Accept after "
+                                            "SM context update",
+                                            amf_ue->supi, sess->psi);
+                                } else {
+                                    AMF_UE_CLEAR_N2_TRANSFER(amf_ue,
+                                            pdu_session_resource_setup_request);
+                                }
                             }
                         } else {
                             ogs_warn("[%s] RAN-NG Context has already "
@@ -342,8 +406,10 @@ int amf_nsmf_pdusession_handle_update_sm_context(
                         AMF_SESSION_SYNC_DONE(amf_ue,
                                 AMF_UPDATE_SM_CONTEXT_SERVICE_REQUEST)) {
                         r = nas_5gs_send_service_accept(amf_ue);
-                        ogs_expect(r == OGS_OK);
-                        ogs_assert(r != OGS_ERROR);
+                        if (r != OGS_OK)
+                            ogs_error("[%s:%d] Cannot send Service Accept "
+                                    "after SM context update",
+                                    amf_ue->supi, sess->psi);
 
                         AMF_UE_CLEAR_N2_TRANSFER(
                                 amf_ue, pdu_session_resource_setup_request);
@@ -356,7 +422,6 @@ int amf_nsmf_pdusession_handle_update_sm_context(
                                 AMF_UPDATE_SM_CONTEXT_HANDOVER_REQUIRED)) {
                         r = ngap_send_handover_request(amf_ue);
                         ogs_expect(r == OGS_OK);
-                        ogs_assert(r != OGS_ERROR);
 
                         AMF_UE_CLEAR_N2_TRANSFER(amf_ue, handover_request);
                     }
@@ -387,8 +452,9 @@ int amf_nsmf_pdusession_handle_update_sm_context(
                     r = nas_5gs_send_back_gsm_message(ran_ue, sess,
                             OGS_5GMM_CAUSE_PAYLOAD_WAS_NOT_FORWARDED,
                             AMF_NAS_BACKOFF_TIME);
-                    ogs_expect(r == OGS_OK);
-                    ogs_assert(r != OGS_ERROR);
+                    if (r != OGS_OK)
+                        ogs_error("nas_5gs_send_back_gsm_message()"
+                                " failed [%d]", r);
 
                     return OGS_ERROR;
                 }
@@ -399,8 +465,9 @@ int amf_nsmf_pdusession_handle_update_sm_context(
                     r = nas_5gs_send_back_gsm_message(ran_ue, sess,
                             OGS_5GMM_CAUSE_PAYLOAD_WAS_NOT_FORWARDED,
                             AMF_NAS_BACKOFF_TIME);
-                    ogs_expect(r == OGS_OK);
-                    ogs_assert(r != OGS_ERROR);
+                    if (r != OGS_OK)
+                        ogs_error("nas_5gs_send_back_gsm_message()"
+                                " failed [%d]", r);
 
                     return OGS_ERROR;
                 }
@@ -417,8 +484,9 @@ int amf_nsmf_pdusession_handle_update_sm_context(
 
                 r = nas_send_pdu_session_modification_command(
                         sess, n1smbuf, n2smbuf);
-                ogs_expect(r == OGS_OK);
-                ogs_assert(r != OGS_ERROR);
+                if (r != OGS_OK)
+                    ogs_error("nas_send_pdu_session_modification_command()"
+                            " failed [%d]", r);
                 break;
 
 
@@ -430,8 +498,9 @@ int amf_nsmf_pdusession_handle_update_sm_context(
                     r = nas_5gs_send_back_gsm_message(ran_ue, sess,
                             OGS_5GMM_CAUSE_PAYLOAD_WAS_NOT_FORWARDED,
                             AMF_NAS_BACKOFF_TIME);
-                    ogs_expect(r == OGS_OK);
-                    ogs_assert(r != OGS_ERROR);
+                    if (r != OGS_OK)
+                        ogs_error("nas_5gs_send_back_gsm_message()"
+                                " failed [%d]", r);
 
                     return OGS_ERROR;
                 }
@@ -442,8 +511,9 @@ int amf_nsmf_pdusession_handle_update_sm_context(
                     r = nas_5gs_send_back_gsm_message(ran_ue, sess,
                             OGS_5GMM_CAUSE_PAYLOAD_WAS_NOT_FORWARDED,
                             AMF_NAS_BACKOFF_TIME);
-                    ogs_expect(r == OGS_OK);
-                    ogs_assert(r != OGS_ERROR);
+                    if (r != OGS_OK)
+                        ogs_error("nas_5gs_send_back_gsm_message()"
+                                " failed [%d]", r);
 
                     return OGS_ERROR;
                 }
@@ -460,8 +530,9 @@ int amf_nsmf_pdusession_handle_update_sm_context(
 
                 r = nas_send_pdu_session_release_command(
                         sess, n1smbuf, n2smbuf);
-                ogs_expect(r == OGS_OK);
-                ogs_assert(r != OGS_ERROR);
+                if (r != OGS_OK)
+                    ogs_error("nas_send_pdu_session_release_command()"
+                            " failed [%d]", r);
                 break;
 
             case OpenAPI_n2_sm_info_type_PATH_SWITCH_REQ_ACK:
@@ -482,11 +553,8 @@ int amf_nsmf_pdusession_handle_update_sm_context(
                         ogs_pkbuf_copy(n2smbuf));
 
                 if (AMF_SESSION_SYNC_DONE(amf_ue, state)) {
-                    r = ngap_send_path_switch_ack(sess);
+                    r = ngap_send_path_switch_result(amf_ue);
                     ogs_expect(r == OGS_OK);
-                    ogs_assert(r != OGS_ERROR);
-
-                    AMF_UE_CLEAR_N2_TRANSFER(amf_ue, path_switch_request_ack);
                 }
                 break;
 
@@ -526,8 +594,6 @@ int amf_nsmf_pdusession_handle_update_sm_context(
             }
 
         } else {
-            SmContextUpdatedData = recvmsg->SmContextUpdatedData;
-
             if (state == AMF_UPDATE_SM_CONTEXT_ACTIVATED) {
                 /*
                  * 1. PDUSessionResourceSetupResponse
@@ -590,61 +656,46 @@ int amf_nsmf_pdusession_handle_update_sm_context(
                  * 6. UEContextReleaseComplete
                  */
                 ogs_warn("PDUSessionResourceSetupResponse(Unsuccessful)");
-                if (ran_ue) {
-                    ogs_assert(ran_ue->deactivation.group);
 
+                /*
+                 * The NG context can already be under release: the gNB may
+                 * have requested it before the SMF answered. A second
+                 * UEContextReleaseCommand would also replace its release
+                 * action.
+                 */
+                if (ran_ue && RAN_UE_IS_SERVING(amf_ue, ran_ue)) {
                     r = ngap_send_ran_ue_context_release_command(ran_ue,
-                            ran_ue->deactivation.group,
-                            ran_ue->deactivation.cause,
+                            NGAP_Cause_PR_nas, NGAP_CauseNas_normal_release,
                             NGAP_UE_CTX_REL_NG_REMOVE_AND_UNLINK, 0);
-                    ogs_expect(r == OGS_OK);
-                    ogs_assert(r != OGS_ERROR);
+                    if (r != OGS_OK)
+                        /* The NG holding timer ends the release. */
+                        ogs_error("Cannot send UEContextReleaseCommand [%d] "
+                                "RAN_UE_NGAP_ID[%lld] AMF_UE_NGAP_ID[%lld]", r,
+                                (long long)ran_ue->ran_ue_ngap_id,
+                                (long long)ran_ue->amf_ue_ngap_id);
                 } else {
-                    ogs_warn("[%s] RAN-NG Context has already been removed",
+                    ogs_warn("[%s] RAN-NG Context has already been released",
                             amf_ue->supi);
                 }
 
             } else if (state == AMF_UPDATE_SM_CONTEXT_MODIFIED) {
-                /*
-                 * 1. PDUSessionResourceModifyResponse
-                 * 2. /nsmf-pdusession/v1/sm-contexts/{smContextRef}/modify
-                 * 3. PFCP Session Modifcation Request
-                 * 4. PFCP Session Modifcation Response
-                 */
+                /* A UE-requested release can carry the N1 command alone. */
+                if (n1SmMsg) {
+                    uint8_t type = nas_5gsm_message_type(n1smbuf, sess->psi);
 
-                /*
-                 * 1. PDU session release request
-                 * 2. /nsmf-pdusession/v1/sm-contexts/{smContextRef}/modify
-                 */
+                    if (!type || SmContextUpdatedData->n2_sm_info_type) {
+                        ogs_error("[%s:%d] Invalid N1-only SM context update",
+                                amf_ue->supi, sess->psi);
+                        return OGS_ERROR;
+                    }
 
-                /*
-                 * 1. PDU session modification complete
-                 * 2. /nsmf-pdusession/v1/sm-contexts/{smContextRef}/modify
-                 */
-
-            } else if (state == AMF_UPDATE_SM_CONTEXT_DEACTIVATED) {
-                /*
-                 * 1. UEContextReleaseRequest
-                 * 2. /nsmf-pdusession/v1/sm-contexts/{smContextRef}/modify
-                 * 3. PFCP Session Modifcation Request (Apply:Buff & NOCP)
-                 * 4. PFCP Session Modifcation Response
-                 * 5. UEContextReleaseCommand
-                 * 6. UEContextReleaseComplete
-                 */
-
-                if (AMF_SESSION_SYNC_DONE(amf_ue, state)) {
-                    if (ran_ue) {
-                        ogs_assert(ran_ue->deactivation.group);
-
-                        r = ngap_send_ran_ue_context_release_command(ran_ue,
-                                ran_ue->deactivation.group,
-                                ran_ue->deactivation.cause,
-                                NGAP_UE_CTX_REL_NG_REMOVE_AND_UNLINK, 0);
-                        ogs_expect(r == OGS_OK);
-                        ogs_assert(r != OGS_ERROR);
-                    } else {
-                        ogs_warn("[%s] RAN-NG Context has already been removed",
-                                amf_ue->supi);
+                    if (type == OGS_NAS_5GS_PDU_SESSION_RELEASE_COMMAND) {
+                        n1smbuf = ogs_pkbuf_copy(n1smbuf);
+                        ogs_assert(n1smbuf);
+                        r = nas_send_pdu_session_release_command(
+                                sess, n1smbuf, NULL);
+                        if (r != OGS_OK)
+                            return r;
                     }
                 }
 
@@ -732,12 +783,24 @@ int amf_nsmf_pdusession_handle_update_sm_context(
                     ogs_warn("SUPI is NULL. Skipping update SM context for "
                             "duplicated PDU Session (psi: %d)", sess->psi);
                 } else if (ran_ue) {
-                    r = amf_sess_sbi_discover_and_send(
+                    rv = amf_sess_sbi_discover_and_send(
                             OpenAPI_service_name_nsmf_pdusession, NULL,
                             amf_nsmf_pdusession_build_create_sm_context,
                             ran_ue, sess, AMF_CREATE_SM_CONTEXT_NO_STATE, NULL);
-                    ogs_expect(r == OGS_OK);
-                    ogs_assert(r != OGS_ERROR);
+                    if (rv != OGS_OK) {
+                        ogs_error("[%s:%d] Cannot send Create SM Context "
+                                "after duplicate PSI release [%d]",
+                                amf_ue->supi, sess->psi, rv);
+                        /* Return the pending N1 SM, then finish processing
+                         * the previous SM context's release below. */
+                        r = nas_5gs_send_back_gsm_message(ran_ue, sess,
+                                OGS_5GMM_CAUSE_PAYLOAD_WAS_NOT_FORWARDED,
+                                AMF_NAS_BACKOFF_TIME);
+                        if (r != OGS_OK)
+                            ogs_error("[%s:%d] Cannot return N1 SM after "
+                                    "duplicate PSI release [%d]",
+                                    amf_ue->supi, sess->psi, r);
+                    }
                 } else {
                     ogs_warn("[%s] RAN-NG Context has already been removed",
                             amf_ue->supi);
@@ -785,197 +848,6 @@ int amf_nsmf_pdusession_handle_update_sm_context(
 
                 /* Nothing to do */
 
-            } else if (state == AMF_REMOVE_S1_CONTEXT_BY_LO_CONNREFUSED) {
-                if (AMF_SESSION_SYNC_DONE(amf_ue, state)) {
-
-                    if (ran_ue) {
-                        ogs_debug("    SUPI[%s]", amf_ue->supi);
-                        amf_ue_deassociate_ran_ue(amf_ue, ran_ue);
-                        ran_ue_remove(ran_ue);
-                    } else {
-                        ogs_warn("[%s] RAN-NG Context has already been removed",
-                                amf_ue->supi);
-                    }
-
-        /*
-         * When AMF release the NAS signalling connection,
-         * ran_ue context is removed by ran_ue_remove() and
-         * amf_ue/ran_ue is de-associated by amf_ue_deassociate().
-         *
-         * In this case, implicit deregistration is attempted
-         * by the mobile reachable timer according to the standard document,
-         * and amf_ue will be removed by amf_ue_remove().
-         *
-         * TS 24.501
-         * 5.3.7 Handling of the periodic registration update timer and
-         *
-         * Start AMF_TIMER_MOBILE_REACHABLE
-         * mobile reachable timer
-         * The network supervises the periodic registration update procedure
-         * of the UE by means of the mobile reachable timer.
-         * If the UE is not registered for emergency services,
-         * the mobile reachable timer shall be longer than the value of timer
-         * T3512. In this case, by default, the mobile reachable timer is
-         * 4 minutes greater than the value of timer T3512.
-         * The mobile reachable timer shall be reset and started with the
-         * value as indicated above, when the AMF releases the NAS signalling
-         * connection for the UE.
-         *
-         * TODO: If the UE is registered for emergency services, the AMF shall
-         * set the mobile reachable timer with a value equal to timer T3512.
-         */
-                    ogs_timer_start(amf_ue->mobile_reachable.timer,
-                            ogs_time_from_sec(
-                                amf_self()->time.t3512.value + 240));
-                }
-
-            } else if (state == AMF_REMOVE_N2_CONTEXT_BY_ERROR_INDICATION) {
-                if (AMF_SESSION_SYNC_DONE(amf_ue, state)) {
-
-                    if (ran_ue) {
-                        ogs_debug("    SUPI[%s]", amf_ue->supi);
-                        amf_ue_deassociate_ran_ue(amf_ue, ran_ue);
-                        ran_ue_remove(ran_ue);
-                    } else {
-                        ogs_warn("[%s] RAN-NG Context has already been removed",
-                                amf_ue->supi);
-                    }
-
-                    ogs_timer_start(amf_ue->mobile_reachable.timer,
-                            ogs_time_from_sec(
-                                amf_self()->time.t3512.value + 240));
-                }
-                
-            } else if (state == AMF_REMOVE_S1_CONTEXT_BY_RESET_ALL) {
-                if (AMF_SESSION_SYNC_DONE(amf_ue, state)) {
-
-                    if (ran_ue) {
-                        amf_gnb_t *gnb = NULL;
-
-                        gnb = amf_gnb_find_by_id(ran_ue->gnb_id);
-
-                        ogs_debug("    SUPI[%s]", amf_ue->supi);
-                        amf_ue_deassociate_ran_ue(amf_ue, ran_ue);
-                        ran_ue_remove(ran_ue);
-
-                        if (gnb && ogs_list_count(&gnb->ran_ue_list) == 0) {
-                            r = ngap_send_ng_reset_ack(gnb, NULL);
-                            ogs_expect(r == OGS_OK);
-                            ogs_assert(r != OGS_ERROR);
-                        }
-
-                    } else {
-                        ogs_warn("[%s] RAN-NG Context has already been removed",
-                                amf_ue->supi);
-                    }
-
-        /*
-         * When AMF release the NAS signalling connection,
-         * ran_ue context is removed by ran_ue_remove() and
-         * amf_ue/ran_ue is de-associated by amf_ue_deassociate().
-         *
-         * In this case, implicit deregistration is attempted
-         * by the mobile reachable timer according to the standard document,
-         * and amf_ue will be removed by amf_ue_remove().
-         *
-         * TS 24.501
-         * 5.3.7 Handling of the periodic registration update timer and
-         *
-         * Start AMF_TIMER_MOBILE_REACHABLE
-         * mobile reachable timer
-         * The network supervises the periodic registration update procedure
-         * of the UE by means of the mobile reachable timer.
-         * If the UE is not registered for emergency services,
-         * the mobile reachable timer shall be longer than the value of timer
-         * T3512. In this case, by default, the mobile reachable timer is
-         * 4 minutes greater than the value of timer T3512.
-         * The mobile reachable timer shall be reset and started with the
-         * value as indicated above, when the AMF releases the NAS signalling
-         * connection for the UE.
-         *
-         * TODO: If the UE is registered for emergency services, the AMF shall
-         * set the mobile reachable timer with a value equal to timer T3512.
-         */
-                    ogs_timer_start(amf_ue->mobile_reachable.timer,
-                            ogs_time_from_sec(
-                                amf_self()->time.t3512.value + 240));
-                }
-
-            } else if (state == AMF_REMOVE_S1_CONTEXT_BY_RESET_PARTIAL) {
-                if (AMF_SESSION_SYNC_DONE(amf_ue, state)) {
-                    ran_ue_t *iter = NULL;
-
-                    if (ran_ue) {
-                        amf_gnb_t *gnb = NULL;
-
-                        gnb = amf_gnb_find_by_id(ran_ue->gnb_id);
-
-                        ogs_debug("    SUPI[%s]", amf_ue->supi);
-                        amf_ue_deassociate_ran_ue(amf_ue, ran_ue);
-                        ran_ue_remove(ran_ue);
-
-                        if (gnb) {
-                            ogs_list_for_each(&gnb->ran_ue_list, iter) {
-                                if (iter->part_of_ng_reset_requested == true) {
-                                    /* The GNB_UE context
-                                     * where PartOfNG_interface was requested
-                                     * still remains */
-                                    return OGS_OK;
-                                }
-                            }
-
-                            /* All GNB_UE context
-                             * where PartOfNG_interface was requested
-                             * REMOVED */
-                            if (gnb->ng_reset_ack) {
-                                r = ngap_send_to_gnb(gnb, gnb->ng_reset_ack,
-                                        NGAP_NON_UE_SIGNALLING);
-                                ogs_expect(r == OGS_OK);
-                                ogs_assert(r != OGS_ERROR);
-
-                                /* Clear NG-Reset Ack Buffer */
-                                gnb->ng_reset_ack = NULL;
-                            } else {
-                                ogs_error("No NG-Reset Ack buffer "
-                                        "[gNB-ID:%llu]",
-                                        (unsigned long long)gnb->id);
-                            }
-                        }
-                    } else {
-                        ogs_warn("[%s] RAN-NG Context has already been removed",
-                                amf_ue->supi);
-                    }
-        /*
-         * When AMF release the NAS signalling connection,
-         * ran_ue context is removed by ran_ue_remove() and
-         * amf_ue/ran_ue is de-associated by amf_ue_deassociate().
-         *
-         * In this case, implicit deregistration is attempted
-         * by the mobile reachable timer according to the standard document,
-         * and amf_ue will be removed by amf_ue_remove().
-         *
-         * TS 24.501
-         * 5.3.7 Handling of the periodic registration update timer and
-         *
-         * Start AMF_TIMER_MOBILE_REACHABLE
-         * mobile reachable timer
-         * The network supervises the periodic registration update procedure
-         * of the UE by means of the mobile reachable timer.
-         * If the UE is not registered for emergency services,
-         * the mobile reachable timer shall be longer than the value of timer
-         * T3512. In this case, by default, the mobile reachable timer is
-         * 4 minutes greater than the value of timer T3512.
-         * The mobile reachable timer shall be reset and started with the
-         * value as indicated above, when the AMF releases the NAS signalling
-         * connection for the UE.
-         *
-         * TODO: If the UE is registered for emergency services, the AMF shall
-         * set the mobile reachable timer with a value equal to timer T3512.
-         */
-                    ogs_timer_start(amf_ue->mobile_reachable.timer,
-                            ogs_time_from_sec(
-                                amf_self()->time.t3512.value + 240));
-                }
             } else {
                 ogs_error("Invalid STATE[%d]", state);
                 ogs_assert_if_reached();
@@ -996,9 +868,38 @@ int amf_nsmf_pdusession_handle_update_sm_context(
             if (sess->n1_released == true &&
                 sess->n2_released == true &&
                 sess->resource_status == OpenAPI_resource_status_RELEASED) {
-                amf_nsmf_pdusession_handle_release_sm_context(
+                return amf_nsmf_pdusession_handle_release_sm_context(
                         amf_ue, ran_ue, sess, AMF_RELEASE_SM_CONTEXT_NO_STATE);
             }
+        }
+
+        /*
+         * [Issue #4741]
+         *
+         * The SMF has accepted a procedure that itself moves the user
+         * plane, issued on a DIFFERENT NG context, so its view has moved
+         * past the one a held context left behind and the note is spent.
+         *
+         * Every condition carries weight, including where this sits. It
+         * comes after all of the processing above so that the returns on
+         * missing or malformed N1/N2 content keep the note: an HTTP
+         * success alone is not the procedure succeeding. An answer for
+         * the noted context itself proves nothing - it is the user plane
+         * that is going stale, and a late ACTIVATED for it must not
+         * silently cancel the cleanup. An answer to a procedure that
+         * does not carry the user plane - MODIFIED, an N1-only exchange -
+         * proves nothing either way. And dispatching is deliberately not
+         * enough: OGS_OK from amf_sess_sbi_discover_and_send() means the
+         * transaction started, not that the SMF took it, so a request
+         * that never arrives leaves the note for the removal of the held
+         * context to act on.
+         */
+        if (sess->stale_ran_ue_id != OGS_INVALID_POOL_ID &&
+            (!ran_ue || sess->stale_ran_ue_id != ran_ue->id) &&
+            update_sm_context_supersedes_stale_user_plane(state)) {
+            ogs_debug("[%s:%d] Stale user plane superseded by the SMF "
+                    "[state:%d]", amf_ue->supi, sess->psi, state);
+            sess->stale_ran_ue_id = OGS_INVALID_POOL_ID;
         }
     } else {
         OpenAPI_sm_context_update_error_t *SmContextUpdateError = NULL;
@@ -1023,6 +924,54 @@ int amf_nsmf_pdusession_handle_update_sm_context(
         }
 
         SmContextUpdateError = recvmsg->SmContextUpdateError;
+        ProblemDetails = SmContextUpdateError ? SmContextUpdateError->error : NULL;
+        if (state == AMF_UPDATE_SM_CONTEXT_PATH_SWITCH_REQUEST) {
+            /*
+             * TS 29.502 5.2.2.3.3: preserve the failure cause from the SMF.
+             * An error without N2 SM information (e.g. an unknown SM context)
+             * still needs an Unsuccessful Transfer for the released list.
+             */
+            OpenAPI_ref_to_binary_data_t *n2SmInfo =
+                SmContextUpdateError ? SmContextUpdateError->n2_sm_info : NULL;
+            ogs_pkbuf_t *n2smbuf = NULL;
+
+            ogs_error("[%s:%d] Path switch failed [%d:%s]",
+                    amf_ue->supi, sess->psi, recvmsg->res_status,
+                    ProblemDetails && ProblemDetails->cause ?
+                        ProblemDetails->cause : "Unknown");
+
+            if (SmContextUpdateError && SmContextUpdateError->n2_sm_info_type ==
+                    OpenAPI_n2_sm_info_type_PATH_SWITCH_REQ_FAIL &&
+                n2SmInfo && n2SmInfo->content_id)
+                n2smbuf = ogs_sbi_find_part_by_content_id(
+                        recvmsg, n2SmInfo->content_id);
+            if (n2smbuf) {
+                /* The SBI message may be freed before the last SMF reply. */
+                n2smbuf = ogs_pkbuf_copy(n2smbuf);
+            } else {
+                ogs_warn("[%s:%d] No Path Switch Request Unsuccessful "
+                        "Transfer", amf_ue->supi, sess->psi);
+                n2smbuf =
+                    ngap_build_path_switch_request_unsuccessful_transfer(
+                        NGAP_Cause_PR_misc, NGAP_CauseMisc_unspecified);
+            }
+            if (n2smbuf) {
+                AMF_SESS_STORE_N2_TRANSFER(
+                        sess, path_switch_request_unsuccessful, n2smbuf);
+            } else {
+                ogs_error("[%s:%d] No Path Switch Request Unsuccessful "
+                        "Transfer built - left out of the answer",
+                        amf_ue->supi, sess->psi);
+            }
+
+            if (AMF_SESSION_SYNC_DONE(amf_ue, state)) {
+                r = ngap_send_path_switch_result(amf_ue);
+                ogs_expect(r == OGS_OK);
+            }
+
+            return OGS_ERROR;
+        }
+
         if (!SmContextUpdateError) {
             ogs_error("[%d:%d] No SmContextUpdateError [%d]",
                     sess->psi, sess->pti, recvmsg->res_status);
@@ -1034,7 +983,6 @@ int amf_nsmf_pdusession_handle_update_sm_context(
             return OGS_ERROR;
         }
 
-        ProblemDetails = SmContextUpdateError->error;
         if (!ProblemDetails) {
             ogs_error("[%d:%d] No ProblemDetails [%d]",
                     sess->psi, sess->pti, recvmsg->res_status);
@@ -1079,8 +1027,14 @@ int amf_nsmf_pdusession_handle_update_sm_context(
             if (AMF_SESSION_SYNC_DONE(amf_ue,
                         AMF_UPDATE_SM_CONTEXT_SERVICE_REQUEST)) {
                 r = nas_5gs_send_service_accept(amf_ue);
-                ogs_expect(r == OGS_OK);
-                ogs_assert(r != OGS_ERROR);
+                if (r != OGS_OK)
+                    ogs_error("[%s:%d] Cannot send Service Accept "
+                            "after SM context update failure",
+                            amf_ue->supi, sess->psi);
+
+                /* Reactivation may have succeeded for other sessions. */
+                AMF_UE_CLEAR_N2_TRANSFER(
+                        amf_ue, pdu_session_resource_setup_request);
             }
 
             return OGS_OK;
@@ -1095,15 +1049,15 @@ int amf_nsmf_pdusession_handle_update_sm_context(
                  * NOTE : The pkbuf created in the SBI message will be removed
                  *        from ogs_sbi_message_free(), so it must be copied.
                  */
-                ogs_error("[%d:%d] PDU session establishment reject [state:%d]",
+                ogs_warn("[%d:%d] 5GSM message rejected by SMF [state:%d]",
                         sess->psi, sess->pti, state);
 
                 n1smbuf = ogs_pkbuf_copy(n1smbuf);
                 ogs_assert(n1smbuf);
                 r = nas_5gs_send_gsm_reject(ran_ue, sess,
                         OGS_NAS_PAYLOAD_CONTAINER_N1_SM_INFORMATION, n1smbuf);
-                ogs_expect(r == OGS_OK);
-                ogs_assert(r != OGS_ERROR);
+                if (r != OGS_OK)
+                    ogs_error("nas_5gs_send_gsm_reject() failed [%d]", r);
 
                 return OGS_ERROR;
             }
@@ -1146,7 +1100,7 @@ int amf_nsmf_pdusession_handle_update_sm_context(
         return OGS_ERROR;
     }
 
-    return OGS_OK;
+    return rv;
 }
 
 int amf_nsmf_pdusession_handle_release_sm_context(
@@ -1162,6 +1116,40 @@ int amf_nsmf_pdusession_handle_release_sm_context(
     if (!amf_ue) {
         ogs_error("UE(amf_ue) Context has already been removed");
         return OGS_ERROR;
+    }
+
+    if (state == AMF_RELEASE_SM_CONTEXT_AUTHENTICATED_REGISTRATION) {
+        bool continue_registration =
+            amf_ue->registration_session_release_pending &&
+            amf_ue->nas.message_type == OGS_NAS_5GS_REGISTRATION_REQUEST &&
+            OGS_FSM_CHECK(&amf_ue->sm, gmm_state_initial_context_setup);
+
+        AMF_SESS_CLEAR(sess);
+        if (!continue_registration) {
+            ogs_error("[%s] Ignore stale registration session release result",
+                    amf_ue->supi);
+            return OGS_OK;
+        }
+
+        if (!ran_ue || !RAN_UE_IS_SERVING(amf_ue, ran_ue)) {
+            amf_sbi_cancel_registration_session_release(amf_ue);
+            ogs_error("[%s] No serving NG context after registration session "
+                    "release", amf_ue->supi);
+            return OGS_OK;
+        }
+
+        if (AMF_SESSION_SYNC_DONE(amf_ue,
+                    AMF_RELEASE_SM_CONTEXT_AUTHENTICATED_REGISTRATION)) {
+            amf_ue->registration_session_release_pending = false;
+            r = amf_ue_sbi_discover_and_send(
+                    OpenAPI_service_name_nudm_uecm, NULL,
+                    amf_nudm_uecm_build_registration, amf_ue, 0, NULL);
+            if (r != OGS_OK)
+                ogs_error("[%s] Cannot send UDM registration [%d]",
+                        amf_ue->supi, r);
+            return r;
+        }
+        return OGS_OK;
     }
 
     /*
@@ -1188,13 +1176,8 @@ int amf_nsmf_pdusession_handle_release_sm_context(
          * when a PDU session release command with a Reactivation Request
          * and a PDU session release complete are sent at the same time.
          *
-         * It is important to note that XXX_gsm_type, which is initialized now,
-         * has a different initialization location than
-         * pdu_session_release_complete_received/
-         * pdu_session_resource_release_response_received
-         *
-         * XXX_received is initialized in the ESTABLISHMENT phase,
-         * but XXX_gsm_type must be initialized in the RELEASE phase.
+         * Reset the NAS message types here. The establishment request
+         * already reset the UE and RAN release flags for the new session.
          */
         sess->old_gsm_type = 0;
         sess->current_gsm_type = 0;
@@ -1202,6 +1185,18 @@ int amf_nsmf_pdusession_handle_release_sm_context(
         sess->n1_released = false;
         sess->n2_released = false;
         sess->resource_status = OpenAPI_resource_status_NULL;
+
+    } else if (state == AMF_UE_INITIATED_DE_REGISTERED &&
+            SESSION_CONTEXT_IN_SMF(sess)) {
+        /*
+         * amf_sbi_send_release_session() cleared the SM context reference
+         * when it sent this request. A reference here means that the UE
+         * registered again and established a new PDU session with the same
+         * PSI, reusing this amf_sess_t. The response belongs to the old
+         * SM context, so keep the new session.
+         */
+        ogs_warn("[%s:%d] Session retained: re-established after "
+                "deregistration", amf_ue->supi, sess->psi);
 
     } else {
         ogs_info("[%s:%d] Release SM Context [state:%d]",
@@ -1225,13 +1220,21 @@ int amf_nsmf_pdusession_handle_release_sm_context(
                             OpenAPI_service_name_npcf_am_policy_control, NULL,
                             amf_npcf_am_policy_control_build_create,
                             amf_ue, 0, NULL);
-                    ogs_expect(r == OGS_OK);
-                    ogs_assert(r != OGS_ERROR);
+                    if (r != OGS_OK)
+                        ogs_error("[%s] Cannot create PCF AM policy association [%d]",
+                                amf_ue->supi, r);
+                    return r;
                 } else {
                     CLEAR_AMF_UE_TIMER(amf_ue->t3550);
                     r = nas_5gs_send_registration_accept(amf_ue);
-                    ogs_expect(r == OGS_OK);
-                    ogs_assert(r != OGS_ERROR);
+                    if (r != OGS_OK) {
+                        ogs_error("[%s] Cannot send Registration Accept "
+                                "after SM context release",
+                                amf_ue->supi);
+                    } else {
+                        AMF_UE_CLEAR_N2_TRANSFER(
+                                amf_ue, pdu_session_resource_setup_request);
+                    }
                 }
             } else {
                 ogs_warn("[%s] RAN-NG Context has already been removed",
@@ -1250,8 +1253,12 @@ int amf_nsmf_pdusession_handle_release_sm_context(
             AMF_SESSION_SYNC_DONE(amf_ue,
                 AMF_UPDATE_SM_CONTEXT_SERVICE_REQUEST)) {
             r = nas_5gs_send_service_accept(amf_ue);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
+            if (r != OGS_OK)
+                ogs_error("[%s] Cannot send Service Accept "
+                        "after SM context release", amf_ue->supi);
+
+            AMF_UE_CLEAR_N2_TRANSFER(
+                    amf_ue, pdu_session_resource_setup_request);
         }
 
     } else {
@@ -1280,31 +1287,19 @@ int amf_nsmf_pdusession_handle_release_sm_context(
                      * 5. UEContextReleaseCommand
                      * 6. UEContextReleaseComplete
                      */
-                    if (UDM_SDM_SUBSCRIBED(amf_ue)) {
-                        ogs_info("[%s] UDM_SDM_SUCSCRIBED "
-                                "in de_registered",
+                    r = amf_sbi_send_de_registration_cleanup(amf_ue, state);
+                    if (r == OGS_DONE) {
+                        ogs_info("[%s] Deregistration Accept in de_registered",
                                 amf_ue->supi);
-                        r = amf_ue_sbi_discover_and_send(
-                                OpenAPI_service_name_nudm_sdm, NULL,
-                                amf_nudm_sdm_build_subscription_delete,
-                                amf_ue, state, NULL);
-                        ogs_expect(r == OGS_OK);
-                        ogs_assert(r != OGS_ERROR);
-                    } else if (PCF_AM_POLICY_ASSOCIATED(amf_ue)) {
-                        ogs_info("[%s] PCF_AM_POLICY_ASSOCIATED "
-                                "in de_registered", amf_ue->supi);
-                        r = amf_ue_sbi_discover_and_send(
-                                OpenAPI_service_name_npcf_am_policy_control,
-                                NULL,
-                                amf_npcf_am_policy_control_build_delete,
-                                amf_ue, state, NULL);
-                        ogs_expect(r == OGS_OK);
-                        ogs_assert(r != OGS_ERROR);
-                    } else {
-                        ogs_info("[%s] Deregistration Accept in de_registered", amf_ue->supi);
                         r = nas_5gs_send_de_registration_accept(amf_ue);
                         ogs_expect(r == OGS_OK);
                         ogs_assert(r != OGS_ERROR);
+                    } else {
+                        if (r != OGS_OK)
+                            ogs_error("[%s] Cannot continue UE-initiated "
+                                    "de-registration in de_registered [%d]",
+                                    amf_ue->supi, r);
+                        return r;
                     }
 
                 } else if (OGS_FSM_CHECK(&amf_ue->sm,
@@ -1335,20 +1330,59 @@ int amf_nsmf_pdusession_handle_release_sm_context(
                         state == AMF_NETWORK_INITIATED_EXPLICIT_DE_REGISTERED) {
 
                 if (OGS_FSM_CHECK(&amf_ue->sm, gmm_state_de_registered)) {
-                    ogs_fatal("Release SM Context in de-registered");
-                    ogs_assert_if_reached();
+    /*
+     * [Issue #5272]
+     * The GMM state can reach de-registered while this release is
+     * pending, for example:
+     *
+     * 1. UDM de-registration notify starts an explicit
+     *    de-registration and sends Release SM Context (state 3).
+     * 2. Before the SMF answers, the UE sends its own Deregistration
+     *    Request. The UE-initiated procedure completes and moves the
+     *    GMM state to de-registered.
+     * 3. The late Release SM Context response arrives here.
+     *
+     * gmm_state_de_registered() also carries the remaining steps of a
+     * network-initiated de-registration (the UDM SDM and PCF AM policy
+     * responses), as an implicit de-registration started in that state
+     * does. So continue the procedure exactly as in registered instead
+     * of aborting the AMF. Whatever the UE-initiated procedure has
+     * already removed is skipped by
+     * amf_sbi_send_de_registration_cleanup().
+     */
+                    ogs_warn("[%s] Release SM Context in de-registered",
+                            amf_ue->supi);
+                    /* OGS_DONE: nothing left, nothing more to do here */
+                    r = amf_sbi_send_de_registration_cleanup(amf_ue, state);
+                    if (r == OGS_DONE)
+                        return OGS_OK;
+                    if (r != OGS_OK)
+                        ogs_error("[%s] Cannot continue network-initiated "
+                                "de-registration in de-registered [%d]",
+                                amf_ue->supi, r);
+                    return r;
                 } else if (OGS_FSM_CHECK(&amf_ue->sm,
                             gmm_state_authentication)) {
-                    ogs_fatal("Release SM Context in authentication");
-                    ogs_assert_if_reached();
+                    ogs_error("[%s] Ignore network-initiated de-registration"
+                            ": Release SM Context in authentication",
+                            amf_ue->supi);
                 } else if (OGS_FSM_CHECK(
                             &amf_ue->sm, gmm_state_security_mode)) {
-                    ogs_fatal("Release SM Context in security-mode");
-                    ogs_assert_if_reached();
+                    ogs_error("[%s] Ignore network-initiated de-registration"
+                            ": Release SM Context in security-mode",
+                            amf_ue->supi);
                 } else if (OGS_FSM_CHECK(&amf_ue->sm,
                                 gmm_state_initial_context_setup)) {
-                    ogs_fatal("Release SM Context in initial-context-setup");
-                    ogs_assert_if_reached();
+    /*
+     * [Issue #5272]
+     * The UE may send a new Registration Request while the release
+     * started by network-initiated de-registration is still pending.
+     * The new registration has already moved the GMM state, so the
+     * late release result must not continue the de-registration.
+     */
+                    ogs_error("[%s] Ignore network-initiated de-registration"
+                            ": Release SM Context in initial-context-setup",
+                            amf_ue->supi);
                 } else if (OGS_FSM_CHECK(&amf_ue->sm, gmm_state_registered)) {
                     /*
                      * 1. Network-Initiated Implict-Explicit De-Registered
@@ -1357,22 +1391,15 @@ int amf_nsmf_pdusession_handle_release_sm_context(
                      * 6. UEContextReleaseCommand
                      * 7. UEContextReleaseComplete
                      */
-                    if (UDM_SDM_SUBSCRIBED(amf_ue)) {
-                        r = amf_ue_sbi_discover_and_send(
-                                OpenAPI_service_name_nudm_sdm, NULL,
-                                amf_nudm_sdm_build_subscription_delete,
-                                amf_ue, state, NULL);
-                        ogs_expect(r == OGS_OK);
-                        ogs_assert(r != OGS_ERROR);
-                    } else if (PCF_AM_POLICY_ASSOCIATED(amf_ue)) {
-                        r = amf_ue_sbi_discover_and_send(
-                                OpenAPI_service_name_npcf_am_policy_control,
-                                NULL,
-                                amf_npcf_am_policy_control_build_delete,
-                                amf_ue, state, NULL);
-                        ogs_expect(r == OGS_OK);
-                        ogs_assert(r != OGS_ERROR);
-                    }
+                    /* OGS_DONE: nothing left, nothing more to do here */
+                    r = amf_sbi_send_de_registration_cleanup(amf_ue, state);
+                    if (r == OGS_DONE)
+                        return OGS_OK;
+                    if (r != OGS_OK)
+                        ogs_error("[%s] Cannot continue network-initiated "
+                                "de-registration in registered [%d]",
+                                amf_ue->supi, r);
+                    return r;
 
                 } else if (OGS_FSM_CHECK(&amf_ue->sm, gmm_state_exception)) {
                     ogs_fatal("Release SM Context in exception");
@@ -1394,36 +1421,43 @@ int amf_nsmf_pdusession_handle_release_sm_context(
                      * 5. Deregistration request
                      * 6. UEContextReleaseCommand
                      * 7. UEContextReleaseComplete
+                     *
+                     * [Issue #5395]
+                     * From here on this is the UE-initiated de-registration
+                     * of step 5, so send the cleanup requests with its state.
+                     * If the UE registers again before a response arrives,
+                     * the response is then recognized as a late one of that
+                     * de-registration. With AMF_RELEASE_SM_CONTEXT_NO_STATE
+                     * it would abort the AMF in gmm_state_registered().
                      */
-                    if (UDM_SDM_SUBSCRIBED(amf_ue)) {
-                        r = amf_ue_sbi_discover_and_send(
-                                OpenAPI_service_name_nudm_sdm, NULL,
-                                amf_nudm_sdm_build_subscription_delete,
-                                amf_ue, state, NULL);
-                        ogs_expect(r == OGS_OK);
-                        ogs_assert(r != OGS_ERROR);
-                    } else if (PCF_AM_POLICY_ASSOCIATED(amf_ue)) {
-                        r = amf_ue_sbi_discover_and_send(
-                                OpenAPI_service_name_npcf_am_policy_control,
-                                NULL,
-                                amf_npcf_am_policy_control_build_delete,
-                                amf_ue, state, NULL);
-                        ogs_expect(r == OGS_OK);
-                        ogs_assert(r != OGS_ERROR);
-                    } else {
+                    r = amf_sbi_send_de_registration_cleanup(
+                            amf_ue, AMF_UE_INITIATED_DE_REGISTERED);
+                    if (r == OGS_DONE) {
                         r = nas_5gs_send_de_registration_accept(amf_ue);
                         ogs_expect(r == OGS_OK);
                         ogs_assert(r != OGS_ERROR);
+                    } else {
+                        if (r != OGS_OK)
+                            ogs_error("[%s] Cannot continue de-registration "
+                                    "after PDU session release [%d]",
+                                    amf_ue->supi, r);
+                        return r;
                     }
                 } else if (OGS_FSM_CHECK(&amf_ue->sm,
                             gmm_state_authentication)) {
 
-                    r = amf_ue_sbi_discover_and_send(
-                            OpenAPI_service_name_nausf_auth, NULL,
-                            amf_nausf_auth_build_authenticate,
-                            amf_ue, 0, NULL);
-                    ogs_expect(r == OGS_OK);
-                    ogs_assert(r != OGS_ERROR);
+                    /* A new registration may already have started AKA
+                     * while this older session release was pending. */
+                    if (!amf_ue->registration_session_release_after_authentication) {
+                        r = amf_ue_sbi_discover_and_send(
+                                OpenAPI_service_name_nausf_auth, NULL,
+                                amf_nausf_auth_build_authenticate,
+                                amf_ue, 0, NULL);
+                        if (r != OGS_OK)
+                            ogs_error("[%s] Cannot request AUSF authentication [%d]",
+                                    amf_ue->supi, r);
+                        return r;
+                    }
 
                 } else if (OGS_FSM_CHECK(
                             &amf_ue->sm, gmm_state_security_mode)) {

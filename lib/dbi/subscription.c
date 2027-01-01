@@ -17,40 +17,60 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-#include "ogs-dbi.h"
+#include "mongodb-document-private.h"
 
-int ogs_dbi_auth_info(char *supi, ogs_dbi_auth_info_t *auth_info)
+bson_t *ogs_dbi_subscriber_query(const char *supi)
 {
-    int rv = OGS_OK;
-    mongoc_cursor_t *cursor = NULL;
-    bson_t *query = NULL;
-    bson_error_t error;
-    const bson_t *document;
+    const char *imsi;
+
+    /* Subscriber documents use the IMSI string as their unique key. */
+    if (!ogs_id_bcd_is_valid(supi, OGS_ID_SUPI_TYPE_IMSI,
+                1, OGS_MAX_IMSI_BCD_LEN))
+        return NULL;
+
+    imsi = supi + strlen(OGS_ID_SUPI_TYPE_IMSI "-");
+    return BCON_NEW(OGS_IMSI_STRING, BCON_UTF8(imsi));
+}
+
+bson_t *ogs_dbi_subscriber_from_mongodb(const bson_t *source)
+{
+    int rv;
+    bson_t *document = NULL;
     bson_iter_t iter;
-    bson_iter_t inner_iter;
-    char buf[OGS_KEY_LEN];
-    char *utf8 = NULL;
-    uint32_t length = 0;
 
-    char *supi_type = NULL;
-    char *supi_id = NULL;
+    ogs_assert(source);
 
-    ogs_assert(supi);
-    ogs_assert(auth_info);
-
-    supi_type = ogs_id_get_type(supi);
-    if (!supi_type) {
-        ogs_error("Invalid supi=%s", supi);
-        return OGS_ERROR;
-    }
-    supi_id = ogs_id_get_value(supi);
-    if (!supi_id) {
-        ogs_error("Invalid supi=%s", supi);
-        ogs_free(supi_type);
-        return OGS_ERROR;
+    if (!bson_iter_init(&iter, source)) {
+        ogs_error("bson_iter_init() failed");
+        return NULL;
     }
 
-    query = BCON_NEW(supi_type, BCON_UTF8(supi_id));
+    document = bson_new();
+    rv = ogs_dbi_append_mongodb_document(
+            document, ogs_dbi_subscriber_fields, &iter);
+    if (rv != OGS_OK) {
+        ogs_error("ogs_dbi_append_mongodb_document() failed");
+        bson_destroy(document);
+        return NULL;
+    }
+
+    return document;
+}
+
+/* Return the first document in MongoDB after checking it, or NULL if there is
+ * none or it is invalid. Free query.
+ *
+ * Skip a subscriber that is also in subscriber_file. Its MSISDN in MongoDB can
+ * be different from the one in the file, and must not find the subscriber. */
+static bson_t *mongodb_find_one(bson_t *query)
+{
+    mongoc_cursor_t *cursor = NULL;
+    const bson_t *found = NULL;
+    bson_t *document = NULL;
+    bson_error_t error;
+
+    ogs_assert(query);
+
 #if MONGOC_CHECK_VERSION(1, 5, 0)
     cursor = mongoc_collection_find_with_opts(
             ogs_mongoc()->collection.subscriber, query, NULL, NULL);
@@ -59,15 +79,90 @@ int ogs_dbi_auth_info(char *supi, ogs_dbi_auth_info_t *auth_info)
             MONGOC_QUERY_NONE, 0, 0, 0, query, NULL, NULL);
 #endif
 
-    if (!mongoc_cursor_next(cursor, &document)) {
-        ogs_info("[%s] Cannot find IMSI in DB", supi);
+    while (mongoc_cursor_next(cursor, &found)) {
+        if (ogs_dbi_file_subscriber_find_by_document(found))
+            continue;
 
-        rv = OGS_ERROR;
-        goto out;
+        document = ogs_dbi_subscriber_from_mongodb(found);
+        if (!document) {
+            /* The caller logs the SUPI, as for an unknown subscriber */
+            ogs_error("Invalid subscriber in MongoDB");
+        }
+        break;
     }
 
-    if (mongoc_cursor_error(cursor, &error)) {
+    if (!document && mongoc_cursor_error(cursor, &error))
         ogs_error("Cursor Failure: %s", error.message);
+
+    mongoc_cursor_destroy(cursor);
+    bson_destroy(query);
+
+    return document;
+}
+
+bson_t *ogs_dbi_subscriber_find(const char *supi)
+{
+    ogs_dbi_file_subscriber_t *subscriber = NULL;
+    bson_t *query = NULL;
+
+    ogs_assert(supi);
+
+    subscriber = ogs_dbi_file_subscriber_find(supi);
+    if (subscriber)
+        return bson_copy(subscriber->document);
+
+    /* MongoDB is not used without db_uri */
+    if (!ogs_mongoc()->collection.subscriber)
+        return NULL;
+
+    query = ogs_dbi_subscriber_query(supi);
+    if (!query) {
+        ogs_error("Invalid SUPI");
+        return NULL;
+    }
+
+    return mongodb_find_one(query);
+}
+
+bson_t *ogs_dbi_subscriber_find_by_imsi_or_msisdn(
+        const char *imsi_or_msisdn_bcd)
+{
+    ogs_dbi_file_subscriber_t *subscriber = NULL;
+
+    ogs_assert(imsi_or_msisdn_bcd);
+
+    subscriber = ogs_dbi_file_subscriber_find_by_imsi_or_msisdn(
+            imsi_or_msisdn_bcd);
+    if (subscriber)
+        return bson_copy(subscriber->document);
+
+    /* MongoDB is not used without db_uri */
+    if (!ogs_mongoc()->collection.subscriber)
+        return NULL;
+
+    return mongodb_find_one(BCON_NEW("$or",
+            "[",
+                "{", "imsi", BCON_UTF8(imsi_or_msisdn_bcd), "}",
+                "{", "msisdn", BCON_UTF8(imsi_or_msisdn_bcd), "}",
+            "]"));
+}
+
+int ogs_dbi_auth_info(char *supi, ogs_dbi_auth_info_t *auth_info)
+{
+    int rv = OGS_OK;
+    bson_t *document = NULL;
+    bson_iter_t iter;
+    bson_iter_t inner_iter;
+    char buf[OGS_KEY_LEN];
+    char *utf8 = NULL;
+    uint32_t length = 0;
+
+    ogs_assert(supi);
+    ogs_assert(auth_info);
+
+    document = ogs_dbi_subscriber_find(supi);
+    if (!document) {
+        ogs_info("[%s] Cannot find subscriber", supi);
 
         rv = OGS_ERROR;
         goto out;
@@ -117,11 +212,7 @@ int ogs_dbi_auth_info(char *supi, ogs_dbi_auth_info_t *auth_info)
     }
 
 out:
-    if (query) bson_destroy(query);
-    if (cursor) mongoc_cursor_destroy(cursor);
-
-    ogs_free(supi_type);
-    ogs_free(supi_id);
+    if (document) bson_destroy(document);
 
     return rv;
 }
@@ -129,21 +220,26 @@ out:
 int ogs_dbi_update_sqn(char *supi, uint64_t sqn)
 {
     int rv = OGS_OK;
+    ogs_dbi_file_subscriber_t *subscriber = NULL;
     bson_t *query = NULL;
     bson_t *update = NULL;
     bson_error_t error;
 
-    char *supi_type = NULL;
-    char *supi_id = NULL;
-
     ogs_assert(supi);
 
-    if (ogs_id_get_type_value(supi, &supi_type, &supi_id) == false) {
-        ogs_error("Invalid supi=%s", supi);
+    subscriber = ogs_dbi_file_subscriber_find(supi);
+    if (subscriber)
+        return ogs_dbi_file_subscriber_update_sqn(subscriber, sqn);
+
+    if (!ogs_mongoc()->collection.subscriber) {
+        ogs_error("[%s] Cannot find subscriber", supi);
         return OGS_ERROR;
     }
 
-    query = BCON_NEW(supi_type, BCON_UTF8(supi_id));
+    query = ogs_dbi_subscriber_query(supi);
+    if (!query)
+        return OGS_ERROR;
+
     update = BCON_NEW("$set",
             "{",
                 OGS_SECURITY_STRING "." OGS_SQN_STRING, BCON_INT64(sqn),
@@ -159,33 +255,36 @@ int ogs_dbi_update_sqn(char *supi, uint64_t sqn)
     if (query) bson_destroy(query);
     if (update) bson_destroy(update);
 
-    ogs_free(supi_type);
-    ogs_free(supi_id);
-
     return rv;
 }
 
 int ogs_dbi_update_imeisv(char *supi, char *imeisv)
 {
     int rv = OGS_OK;
+    ogs_dbi_file_subscriber_t *subscriber = NULL;
     bson_t *query = NULL;
     bson_t *update = NULL;
     bson_error_t error;
 
-    char *supi_type = NULL;
-    char *supi_id = NULL;
-
     ogs_assert(supi);
 
-    if (ogs_id_get_type_value(supi, &supi_type, &supi_id) == false) {
-        ogs_error("Invalid supi=%s", supi);
+    /* No NF reads the IMEISV back, so do not keep it for a subscriber in
+     * subscriber_file. In MongoDB, it is there for the operator. */
+    subscriber = ogs_dbi_file_subscriber_find(supi);
+    if (subscriber)
+        return OGS_OK;
+
+    if (!ogs_mongoc()->collection.subscriber) {
+        ogs_error("[%s] Cannot find subscriber", supi);
         return OGS_ERROR;
     }
 
-    ogs_debug("SUPI type: %s, SUPI id: %s, imeisv: %s",
-            supi_type, supi_id, imeisv);
+    query = ogs_dbi_subscriber_query(supi);
+    if (!query)
+        return OGS_ERROR;
 
-    query = BCON_NEW(supi_type, BCON_UTF8(supi_id));
+    ogs_debug("SUPI: %s, imeisv: %s", supi, imeisv);
+
     update = BCON_NEW("$set",
             "{",
                 OGS_IMEISV_STRING, BCON_UTF8(imeisv),
@@ -200,9 +299,6 @@ int ogs_dbi_update_imeisv(char *supi, char *imeisv)
     if (query) bson_destroy(query);
     if (update) bson_destroy(update);
 
-    ogs_free(supi_type);
-    ogs_free(supi_id);
-
     return rv;
 }
 
@@ -210,24 +306,30 @@ int ogs_dbi_update_mme(char *supi, char *mme_host, char *mme_realm,
     bool purge_flag)
 {
     int rv = OGS_OK;
+    ogs_dbi_file_subscriber_t *subscriber = NULL;
     bson_t *query = NULL;
     bson_t *update = NULL;
     bson_error_t error;
 
-    char *supi_type = NULL;
-    char *supi_id = NULL;
-
     ogs_assert(supi);
 
-    if (ogs_id_get_type_value(supi, &supi_type, &supi_id) == false) {
-        ogs_error("Invalid supi=%s", supi);
+    subscriber = ogs_dbi_file_subscriber_find(supi);
+    if (subscriber)
+        return ogs_dbi_file_subscriber_update_mme(
+                subscriber, mme_host, mme_realm, purge_flag);
+
+    if (!ogs_mongoc()->collection.subscriber) {
+        ogs_error("[%s] Cannot find subscriber", supi);
         return OGS_ERROR;
     }
 
-    ogs_debug("SUPI type: %s, SUPI id: %s, mme_host: %s, mme_realm: %s",
-            supi_type, supi_id, mme_host, mme_realm);
+    query = ogs_dbi_subscriber_query(supi);
+    if (!query)
+        return OGS_ERROR;
 
-    query = BCON_NEW(supi_type, BCON_UTF8(supi_id));
+    ogs_debug("SUPI: %s, mme_host: %s, mme_realm: %s",
+            supi, mme_host, mme_realm);
+
     update = BCON_NEW("$set",
             "{",
                 OGS_MME_HOST_STRING, BCON_UTF8(mme_host),
@@ -245,31 +347,33 @@ int ogs_dbi_update_mme(char *supi, char *mme_host, char *mme_realm,
     if (query) bson_destroy(query);
     if (update) bson_destroy(update);
 
-    ogs_free(supi_type);
-    ogs_free(supi_id);
-
     return rv;
 }
 
 int ogs_dbi_increment_sqn(char *supi)
 {
     int rv = OGS_OK;
+    ogs_dbi_file_subscriber_t *subscriber = NULL;
     bson_t *query = NULL;
     bson_t *update = NULL;
     bson_error_t error;
     uint64_t max_sqn = OGS_MAX_SQN;
 
-    char *supi_type = NULL;
-    char *supi_id = NULL;
-
     ogs_assert(supi);
 
-    if (ogs_id_get_type_value(supi, &supi_type, &supi_id) == false) {
-        ogs_error("Invalid supi=%s", supi);
+    subscriber = ogs_dbi_file_subscriber_find(supi);
+    if (subscriber)
+        return ogs_dbi_file_subscriber_increment_sqn(subscriber);
+
+    if (!ogs_mongoc()->collection.subscriber) {
+        ogs_error("[%s] Cannot find subscriber", supi);
         return OGS_ERROR;
     }
 
-    query = BCON_NEW(supi_type, BCON_UTF8(supi_id));
+    query = ogs_dbi_subscriber_query(supi);
+    if (!query)
+        return OGS_ERROR;
+
     update = BCON_NEW("$inc",
             "{",
                 OGS_SECURITY_STRING "." OGS_SQN_STRING, BCON_INT64(32),
@@ -299,9 +403,6 @@ out:
     if (query) bson_destroy(query);
     if (update) bson_destroy(update);
 
-    ogs_free(supi_type);
-    ogs_free(supi_id);
-
     return rv;
 }
 
@@ -309,47 +410,21 @@ int ogs_dbi_subscription_data(char *supi,
         ogs_subscription_data_t *subscription_data)
 {
     int rv = OGS_OK;
-    mongoc_cursor_t *cursor = NULL;
-    bson_t *query = NULL;
-    bson_error_t error;
-    const bson_t *document;
+    bson_t *document = NULL;
     bson_iter_t iter;
     bson_iter_t child1_iter, child2_iter, child3_iter;
     bson_iter_t child4_iter, child5_iter, child6_iter;
     const char *utf8 = NULL;
     uint32_t length = 0;
 
-    char *supi_type = NULL;
-    char *supi_id = NULL;
-
     ogs_assert(subscription_data);
     ogs_assert(supi);
 
     memset(subscription_data, 0, sizeof(*subscription_data));
 
-    if (ogs_id_get_type_value(supi, &supi_type, &supi_id) == false) {
-        ogs_error("Invalid supi=%s", supi);
-        return OGS_ERROR;
-    }
-
-    query = BCON_NEW(supi_type, BCON_UTF8(supi_id));
-#if MONGOC_CHECK_VERSION(1, 5, 0)
-    cursor = mongoc_collection_find_with_opts(
-            ogs_mongoc()->collection.subscriber, query, NULL, NULL);
-#else
-    cursor = mongoc_collection_find(ogs_mongoc()->collection.subscriber,
-            MONGOC_QUERY_NONE, 0, 0, 0, query, NULL, NULL);
-#endif
-
-    if (!mongoc_cursor_next(cursor, &document)) {
-        ogs_error("[%s] Cannot find IMSI in DB", supi);
-
-        rv = OGS_ERROR;
-        goto out;
-    }
-
-    if (mongoc_cursor_error(cursor, &error)) {
-        ogs_error("Cursor Failure: %s", error.message);
+    document = ogs_dbi_subscriber_find(supi);
+    if (!document) {
+        ogs_warn("[%s] Cannot find subscriber", supi);
 
         rv = OGS_ERROR;
         goto out;
@@ -370,7 +445,11 @@ int ogs_dbi_subscription_data(char *supi,
 
             bson_iter_recurse(&iter, &child1_iter);
             while (bson_iter_next(&child1_iter)) {
-                ogs_assert(msisdn_index < OGS_MAX_NUM_OF_MSISDN);
+                if (msisdn_index >= OGS_MAX_NUM_OF_MSISDN) {
+                    ogs_error("[%s] Ignore MSISDN; max %d reached",
+                            supi, OGS_MAX_NUM_OF_MSISDN);
+                    break;
+                }
 
                 if (BSON_ITER_HOLDS_UTF8(&child1_iter)) {
                     utf8 = bson_iter_utf8(&child1_iter, &length);
@@ -468,8 +547,11 @@ int ogs_dbi_subscription_data(char *supi,
                 ogs_slice_data_t *slice_data = NULL;
                 bool sst_presence = false;
 
-                ogs_assert(
-                        subscription_data->num_of_slice < OGS_MAX_NUM_OF_SLICE);
+                if (subscription_data->num_of_slice >= OGS_MAX_NUM_OF_SLICE) {
+                    ogs_error("[%s] Ignore Slice; max %d reached",
+                            supi, OGS_MAX_NUM_OF_SLICE);
+                    break;
+                }
 
                 slice_data = &subscription_data->slice[
                                 subscription_data->num_of_slice];
@@ -503,9 +585,12 @@ int ogs_dbi_subscription_data(char *supi,
                         while (bson_iter_next(&child3_iter)) {
                             ogs_session_t *session = NULL;
 
-                            ogs_assert(
-                                slice_data->num_of_session <
-                                    OGS_MAX_NUM_OF_SESS);
+                            if (slice_data->num_of_session >=
+                                    OGS_MAX_NUM_OF_SESS) {
+                                ogs_error("[%s] Ignore Session; max %d reached",
+                                        supi, OGS_MAX_NUM_OF_SESS);
+                                break;
+                            }
                             session = &slice_data->session
                                 [slice_data->num_of_session];
 
@@ -732,6 +817,18 @@ int ogs_dbi_subscription_data(char *supi,
                                     BSON_ITER_HOLDS_ARRAY(&child4_iter)) {
                                     int i;
 
+                                    /*
+                                     * Consumed by the UDR only: UDM sends
+                                     * it to the SMF in
+                                     * SessionManagementSubscriptionData
+                                     * (TS 29.503 ipv4FrameRouteList).
+                                     * The HSS ignores it - S6a cannot
+                                     * carry framed routes, so in EPC the
+                                     * PCRF delivers them over Gx instead
+                                     * (see lib/dbi/session.c and the
+                                     * comment on ogs_session_t in
+                                     * lib/proto/types.h).
+                                     */
                                     if (session->ipv4_framed_routes) {
                                         for (i = 0; i < OGS_MAX_NUM_OF_FRAMED_ROUTES_IN_PDI; i++) {
                                             if (!session->ipv4_framed_routes[i])
@@ -798,6 +895,17 @@ int ogs_dbi_subscription_data(char *supi,
                                 }
                             }
                             slice_data->num_of_session++;
+
+                            /* Every session must have a DNN */
+                            if (!session->name) {
+                                ogs_error("[%s] No DNN in Session", supi);
+
+                                /* Include the current slice in caller cleanup */
+                                subscription_data->num_of_slice++;
+
+                                rv = OGS_ERROR;
+                                goto out;
+                            }
                         }
                     }
                 }
@@ -828,11 +936,7 @@ int ogs_dbi_subscription_data(char *supi,
     }
 
 out:
-    if (query) bson_destroy(query);
-    if (cursor) mongoc_cursor_destroy(cursor);
-
-    ogs_free(supi_type);
-    ogs_free(supi_id);
+    if (document) bson_destroy(document);
 
     return rv;
 }

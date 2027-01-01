@@ -25,6 +25,23 @@
 #include "mme-fd-path.h"
 #include "mme-sm.h"
 
+void mme_send_delete_session_or_update_location_request(
+        enb_ue_t *enb_ue, mme_ue_t *mme_ue)
+{
+    /* TS 23.401 5.3.2.1: authentication/NAS security (5a), optional
+     * EIR check (5b), old bearer deletion (7), then Update Location (8). */
+    if (mme_ue->nas_eps.type == MME_EPS_TYPE_ATTACH_REQUEST &&
+        mme_sess_count(mme_ue)) {
+        mme_ue->attach_session_delete_pending = true;
+        mme_gtp_send_delete_all_sessions(enb_ue, mme_ue,
+                OGS_GTP_DELETE_SEND_UPDATE_LOCATION_REQUEST);
+        if (mme_sess_count(mme_ue))
+            return;
+        mme_ue->attach_session_delete_pending = false;
+    }
+    mme_s6a_send_ulr(enb_ue, mme_ue, 0);
+}
+
 void mme_send_delete_session_or_detach(enb_ue_t *enb_ue, mme_ue_t *mme_ue)
 {
     int r, xact_count;
@@ -38,9 +55,18 @@ void mme_send_delete_session_or_detach(enb_ue_t *enb_ue, mme_ue_t *mme_ue)
         mme_gtp_send_delete_all_sessions(
                 enb_ue, mme_ue, OGS_GTP_DELETE_SEND_DETACH_ACCEPT);
 
-        if (!MME_SESSION_RELEASE_PENDING(mme_ue) &&
-            mme_ue_xact_count(mme_ue, OGS_GTP_LOCAL_ORIGINATOR) ==
+        /*
+         * Keep the original S1 connection until the SGW answers (#5331).
+         * Otherwise a new Attach can delete the same sessions again, and
+         * the Detach response would release that Attach's connection.
+         * The last Delete Session Response or a timeout clears the flag.
+         */
+        if (mme_ue_xact_count(mme_ue, OGS_GTP_LOCAL_ORIGINATOR) !=
                 xact_count) {
+            mme_ue->detach_session_delete_pending = true;
+        } else if (!MME_SESSION_RELEASE_PENDING(mme_ue) &&
+                   !mme_ue->sgs_detach_ack_pending) {
+            /* Otherwise mme_send_detach_accept_on_sgs_ack() sends it. */
             r = nas_eps_send_detach_accept(mme_ue);
             ogs_expect(r == OGS_OK);
             ogs_assert(r != OGS_ERROR);
@@ -61,6 +87,48 @@ void mme_send_delete_session_or_detach(enb_ue_t *enb_ue, mme_ue_t *mme_ue)
      */
     case MME_DETACH_TYPE_HSS_EXPLICIT:
         ogs_debug("Explicit HSS Detach");
+        /*
+         * Subscription withdrawal (Cancel Location) during an Attach that
+         * is still deleting the sessions of the previous registration
+         * (#5334):
+         *
+         *   UE               MME                          SGW      HSS
+         *   |-- Attach ----->|                             |        |
+         *   |                |-- Delete Session Request -->|        |
+         *   |                |   (UPDATE_LOCATION or       |        |
+         *   |                |    HANDLE_PDN_CONNECTIVITY) |        |
+         *   |                |   attach_session_delete_pending = true
+         *   |                |<----------- Cancel Location ---------|
+         *   |<-- Detach -----|   nas_eps.type = DETACH_REQUEST_TO_UE
+         *   |    Request     |                             |        |
+         *   |                |<-- Delete Session Response -|        |
+         *   |                |   last response: clear the flag and
+         *   |                |   do not resume the Attach
+         *
+         * This function is called from mme_s6a_handle_clr(), or from
+         * sgsap_handle_detach_ack() when the UE is also registered in a
+         * VLR. In both cases the Attach has already requested deletion
+         * of every session, so do not send a second request.
+         *
+         * A second NO_ACTION request for the same session would race with
+         * the Attach request. If its response came first, it would remove
+         * the session, and the Attach response would find no session and
+         * return without clearing attach_session_delete_pending. Then
+         * every later Attach would be released in prepare_s1_binding().
+         *
+         * Clearing the flag here instead would not work either. A new
+         * Attach could then pass prepare_s1_binding() and delete the same
+         * sessions again while the SGW is still deleting them.
+         *
+         * So keep the flag until the last Attach response. Its handler
+         * clears the flag and resumes neither Update Location nor PDN
+         * connectivity, because nas_eps.type is no longer ATTACH_REQUEST.
+         */
+        if (mme_ue->attach_session_delete_pending) {
+            ogs_warn("[%s] Subscription withdrawn while deleting "
+                    "old Attach sessions", mme_ue->imsi_bcd);
+            break;
+        }
         mme_gtp_send_delete_all_sessions(
                 enb_ue, mme_ue, OGS_GTP_DELETE_NO_ACTION);
         break;
@@ -129,6 +197,44 @@ void mme_send_delete_session_or_detach(enb_ue_t *enb_ue, mme_ue_t *mme_ue)
     }
 }
 
+/*
+ * Called when the VLR acknowledges the SGs indication of a UE-initiated
+ * Detach. EMM has already started deleting the sessions; this ACK only
+ * releases Detach Accept when TS 29.118 5.5.2.2 requires the MME to wait.
+ */
+void mme_send_detach_accept_on_sgs_ack(mme_ue_t *mme_ue)
+{
+    int r;
+    ogs_assert(mme_ue);
+
+    /* EPS detach (TS 29.118 5.4.2.2) or switch off: nothing waits. */
+    if (!mme_ue->sgs_detach_ack_pending) {
+        ogs_info("[%s] SGs Detach ACK", mme_ue->imsi_bcd);
+        return;
+    }
+    mme_ue->sgs_detach_ack_pending = false;
+
+    /*
+     * A new Attach can start while the ACK is late. Detach Accept would
+     * then go to the new S1 connection and release it (#5331).
+     */
+    if (mme_ue->nas_eps.type != MME_EPS_TYPE_DETACH_REQUEST_FROM_UE) {
+        ogs_warn("[%s] Ignore late SGs Detach ACK [NAS-Type:%d]",
+                mme_ue->imsi_bcd, mme_ue->nas_eps.type);
+        return;
+    }
+
+    /* The last Delete Session Response sends Detach Accept. */
+    if (mme_ue->detach_session_delete_pending ||
+        MME_SESSION_RELEASE_PENDING(mme_ue))
+        return;
+
+    r = nas_eps_send_detach_accept(mme_ue);
+    if (r != OGS_OK)
+        ogs_error("[%s] Cannot send Detach Accept [%d]",
+                mme_ue->imsi_bcd, r);
+}
+
 void mme_send_delete_session_or_mme_ue_context_release(
         enb_ue_t *enb_ue, mme_ue_t *mme_ue)
 {
@@ -154,30 +260,6 @@ void mme_send_delete_session_or_mme_ue_context_release(
         } else {
             ogs_warn("[%s] No S1 Context", mme_ue->imsi_bcd);
         }
-    }
-}
-
-void mme_send_release_access_bearer_or_ue_context_release(enb_ue_t *enb_ue)
-{
-    int r;
-    mme_ue_t *mme_ue = NULL;
-    ogs_assert(enb_ue);
-
-    mme_ue = mme_ue_find_by_id(enb_ue->mme_ue_id);
-    if (mme_ue) {
-        ogs_debug("[%s] Release access bearer request", mme_ue->imsi_bcd);
-        ogs_assert(OGS_OK ==
-            mme_gtp_send_release_access_bearers_request(
-                enb_ue, mme_ue,
-                OGS_GTP_RELEASE_SEND_UE_CONTEXT_RELEASE_COMMAND));
-    } else {
-        ogs_debug("No UE Context");
-        ogs_assert(enb_ue->relcause.group);
-        r = s1ap_send_ue_context_release_command(enb_ue,
-                enb_ue->relcause.group, enb_ue->relcause.cause,
-                S1AP_UE_CTX_REL_S1_CONTEXT_REMOVE, 0);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
     }
 }
 
@@ -225,7 +307,9 @@ void mme_send_after_paging(mme_ue_t *mme_ue, bool failed)
             ogs_assert(r != OGS_ERROR);
         }
         break;
-    case MME_PAGING_TYPE_UPDATE_BEARER:
+    case MME_PAGING_TYPE_UPDATE_BEARER: {
+        ogs_gtp_xact_t *xact = NULL;
+
         bearer = mme_bearer_find_by_id(
                 OGS_POINTER_TO_UINT(mme_ue->paging.data));
         if (!bearer) {
@@ -233,23 +317,16 @@ void mme_send_after_paging(mme_ue_t *mme_ue, bool failed)
             goto cleanup;
         }
 
+        xact = mme_bearer_first_update_xact(bearer);
+        if (!xact) {
+            ogs_error("No Update Bearer transaction [EBI:%d]", bearer->ebi);
+            goto cleanup;
+        }
         if (failed == true) {
             ogs_assert(OGS_OK ==
                 mme_gtp_send_update_bearer_response(
-                    bearer, OGS_GTP2_CAUSE_UNABLE_TO_PAGE_UE));
+                    bearer, xact, OGS_GTP2_CAUSE_UNABLE_TO_PAGE_UE));
         } else {
-            ogs_gtp_xact_t *xact = NULL;
-
-            /* Get the first Entry */
-            ogs_list_for_each_entry(
-                    &bearer->update.xact_list, xact, to_update_node) {
-                break;
-            }
-            if (!xact) {
-                ogs_error("No GTP xact");
-                goto cleanup;
-            }
-
             /*
              * MME must wait for Modify Bearer Context Accept
              * before sending Update Bearer Response,
@@ -258,15 +335,12 @@ void mme_send_after_paging(mme_ue_t *mme_ue, bool failed)
             ogs_timer_start(xact->tm_peer,
                     ogs_local_conf()->time.message.gtp.t3_response_duration);
 
-            r = nas_eps_send_modify_bearer_context_request(bearer,
-                    (xact->update_flags &
-                        OGS_GTP_MODIFY_QOS_UPDATE) ? 1 : 0,
-                    (xact->update_flags &
-                        OGS_GTP_MODIFY_TFT_UPDATE) ? 1 : 0);
+            r = nas_eps_send_modify_bearer_context_request(bearer, xact);
             ogs_expect(r == OGS_OK);
             ogs_assert(r != OGS_ERROR);
         }
         break;
+    }
     case MME_PAGING_TYPE_DELETE_BEARER:
         bearer = mme_bearer_find_by_id(
                 OGS_POINTER_TO_UINT(mme_ue->paging.data));
@@ -295,7 +369,7 @@ void mme_send_after_paging(mme_ue_t *mme_ue, bool failed)
         break;
     case MME_PAGING_TYPE_CS_CALL_SERVICE:
         if (failed == true) {
-            ogs_assert(OGS_OK ==
+            ogs_expect(OGS_OK ==
                 sgsap_send_paging_reject(
                     mme_ue, SGSAP_SGS_CAUSE_UE_UNREACHABLE));
         } else {
@@ -304,11 +378,11 @@ void mme_send_after_paging(mme_ue_t *mme_ue, bool failed)
         break;
     case MME_PAGING_TYPE_SMS_SERVICE:
         if (failed == true) {
-            ogs_assert(OGS_OK ==
+            ogs_expect(OGS_OK ==
                 sgsap_send_paging_reject(
                     mme_ue, SGSAP_SGS_CAUSE_UE_UNREACHABLE));
         } else {
-            ogs_assert(OGS_OK ==
+            ogs_expect(OGS_OK ==
                 sgsap_send_service_request(
                     mme_ue, SGSAP_EMM_CONNECTED_MODE));
         }
@@ -322,7 +396,7 @@ void mme_send_after_paging(mme_ue_t *mme_ue, bool failed)
             ogs_expect(r == OGS_OK);
             ogs_assert(r != OGS_ERROR);
             if (MME_CURRENT_P_TMSI_IS_AVAILABLE(mme_ue)) {
-                ogs_assert(OGS_OK == sgsap_send_detach_indication(mme_ue));
+                ogs_expect(OGS_OK == sgsap_send_detach_indication(mme_ue));
             } else {
                 enb_ue_t *enb_ue = enb_ue_find_by_id(mme_ue->enb_ue_id);
                 if (enb_ue)
@@ -442,8 +516,11 @@ void mme_send_tau_accept_and_check_release(enb_ue_t *enb_ue, mme_ue_t *mme_ue)
 
     r = nas_eps_send_tau_accept(mme_ue,
             mme_ue->tracking_area_update_accept_proc);
-    ogs_expect(r == OGS_OK);
-    ogs_assert(r != OGS_ERROR);
+    if (r != OGS_OK) {
+        ogs_error("[%s] Cannot send TAU Accept", mme_ue->imsi_bcd);
+        /* The normal S1 release below assumes that TAU Accept was sent. */
+        return;
+    }
 
     /*
      * TS 24.301 Ch5.5.3.3
@@ -454,18 +531,20 @@ void mme_send_tau_accept_and_check_release(enb_ue_t *enb_ue, mme_ue_t *mme_ue)
      * This ensures that the UE has acknowledged the new P-TMSI,
      * allowing the TAU procedure to complete successfully
      * and maintaining synchronization between the UE and the network.
+     *
+     * A pending GUTI also keeps the S1 connection, so that the UE can
+     * acknowledge it with TAU Complete.
      */
     ogs_info("[%s] TAU done (sgsap_connected=%d, next_ptmsi=%u)",
          mme_ue->imsi_bcd,
          MME_SGSAP_IS_CONNECTED(mme_ue),
          (unsigned)mme_ue->next.p_tmsi);
     if (!mme_ue->nas_eps.update.active_flag &&
+        !MME_NEXT_GUTI_IS_AVAILABLE(mme_ue) &&
         !MME_NEXT_P_TMSI_IS_AVAILABLE(mme_ue)) {
-        enb_ue->relcause.group = S1AP_Cause_PR_nas;
-        enb_ue->relcause.cause = S1AP_CauseNas_normal_release;
-
         ogs_info("[%s] release access bearer", mme_ue->imsi_bcd);
 
-        mme_send_release_access_bearer_or_ue_context_release(enb_ue);
+        mme_enter_idle_and_send_release_command(enb_ue,
+                S1AP_Cause_PR_nas, S1AP_CauseNas_normal_release);
     }
 }

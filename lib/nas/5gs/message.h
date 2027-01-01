@@ -28,7 +28,7 @@
 /*******************************************************************************
  * This file had been created by nas-message.py script v0.2.0
  * Please do not modify this file but regenerate it via script.
- * Created on: 2026-06-27 11:33:22.436023 by acetcom
+ * Created on: 2026-12-09 16:29:57.088373 by acetcom
  * from r19.6.2/24501-j62-ch8-ch9.docx
  ******************************************************************************/
 
@@ -45,8 +45,6 @@ extern "C" {
 
 #define OGS_NAS_EXTENDED_PROTOCOL_DISCRIMINATOR_5GSM 0x2e
 #define OGS_NAS_EXTENDED_PROTOCOL_DISCRIMINATOR_5GMM 0x7e
-
-#define OGS_NAS_PDU_SESSION_IDENTITY_UNASSIGNED 0
 
 typedef struct ogs_nas_5gmm_header_s {
     uint8_t extended_protocol_discriminator;

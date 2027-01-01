@@ -19,6 +19,52 @@
 
 #include "ngap-build.h"
 
+/*
+ * Convert the GFBR/MFBR of a QoS Flow Profile received from the H-SMF
+ * (GbrQosFlowInformation, TS 29.502).
+ *
+ * With 'qos' set to NULL, the rates are only validated. Issue #5327:
+ * smf_nsmf_handle_update_data_in_vsmf() calls it that way before it
+ * stores the profile, so the NGAP builder below never sees a malformed
+ * rate. The rates are capped at OGS_MAX_BITRATE_NGAP.
+ */
+bool smf_ngap_parse_gbr_qos_flow_info(ogs_qos_t *qos,
+        OpenAPI_gbr_qos_flow_information_t *gbrQosFlowInfo)
+{
+    ogs_assert(gbrQosFlowInfo);
+
+    if (gbrQosFlowInfo->max_fbr_dl &&
+        !ogs_sbi_parse_bitrate(qos ? &qos->mbr.downlink : NULL,
+            gbrQosFlowInfo->max_fbr_dl)) {
+        ogs_error("Invalid gbrQosFlowInfo.maxFbrDl [%s]",
+                gbrQosFlowInfo->max_fbr_dl);
+        return false;
+    }
+    if (gbrQosFlowInfo->max_fbr_ul &&
+        !ogs_sbi_parse_bitrate(qos ? &qos->mbr.uplink : NULL,
+            gbrQosFlowInfo->max_fbr_ul)) {
+        ogs_error("Invalid gbrQosFlowInfo.maxFbrUl [%s]",
+                gbrQosFlowInfo->max_fbr_ul);
+        return false;
+    }
+    if (gbrQosFlowInfo->gua_fbr_dl &&
+        !ogs_sbi_parse_bitrate(qos ? &qos->gbr.downlink : NULL,
+            gbrQosFlowInfo->gua_fbr_dl)) {
+        ogs_error("Invalid gbrQosFlowInfo.guaFbrDl [%s]",
+                gbrQosFlowInfo->gua_fbr_dl);
+        return false;
+    }
+    if (gbrQosFlowInfo->gua_fbr_ul &&
+        !ogs_sbi_parse_bitrate(qos ? &qos->gbr.uplink : NULL,
+            gbrQosFlowInfo->gua_fbr_ul)) {
+        ogs_error("Invalid gbrQosFlowInfo.guaFbrUl [%s]",
+                gbrQosFlowInfo->gua_fbr_ul);
+        return false;
+    }
+
+    return true;
+}
+
 /**
  * Fill common QoS flow level parameters: 5QI, ARP, and optional GBR/MBR.
  */
@@ -64,6 +110,13 @@ static void fill_qos_level_parameters(
     qosCharacteristics->present = NGAP_QosCharacteristics_PR_nonDynamic5QI;
 
     nonDynamic5QI->fiveQI = qos->index;
+
+    /*
+     * TS 38.413 9.3.1.12: GBR QoS Flow Information is present for GBR QoS
+     * flows only (TS 23.501 5.7.2.5).
+     */
+    if (ogs_qos_index_is_non_gbr(qos->index))
+        include_gbr = false;
 
     /* Optional GBR/MBR Information */
     if (include_gbr &&
@@ -486,26 +539,13 @@ ogs_pkbuf_t *ngap_build_pdu_session_resource_modify_request_transfer(
                         ogs_assert_if_reached();
                     }
 
-                    if (qosFlowProfile->gbr_qos_flow_info) {
-                        OpenAPI_gbr_qos_flow_information_t *gbrQosFlowInfo =
-                                qosFlowProfile->gbr_qos_flow_info;
-                        if (gbrQosFlowInfo->max_fbr_dl)
-                            qos.mbr.downlink =
-                                ogs_sbi_bitrate_from_string(
-                                        gbrQosFlowInfo->max_fbr_dl);
-                        if (gbrQosFlowInfo->max_fbr_ul)
-                            qos.mbr.uplink =
-                                ogs_sbi_bitrate_from_string(
-                                        gbrQosFlowInfo->max_fbr_ul);
-                        if (gbrQosFlowInfo->gua_fbr_dl)
-                            qos.gbr.downlink =
-                                ogs_sbi_bitrate_from_string(
-                                        gbrQosFlowInfo->gua_fbr_dl);
-                        if (gbrQosFlowInfo->gua_fbr_ul)
-                            qos.gbr.uplink =
-                                ogs_sbi_bitrate_from_string(
-                                        gbrQosFlowInfo->gua_fbr_ul);
-                    }
+                    /*
+                     * The rates were checked when the profile was
+                     * received, so this cannot fail.
+                     */
+                    if (qosFlowProfile->gbr_qos_flow_info)
+                        ogs_expect(smf_ngap_parse_gbr_qos_flow_info(&qos,
+                                qosFlowProfile->gbr_qos_flow_info));
 
                     QosFlowAddOrModifyRequestItem =
                         CALLOC(1, sizeof(*QosFlowAddOrModifyRequestItem));

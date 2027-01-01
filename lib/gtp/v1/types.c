@@ -20,6 +20,44 @@
 
 #include "ogs-gtp.h"
 
+/* 7.7.2 International Mobile Subscriber Identity (IMSI) */
+int ogs_gtp1_parse_imsi(
+        const ogs_tlv_octet_t *octet, char *imsi_bcd, int *imsi_len)
+{
+    const uint8_t *data = NULL;
+    int len = 0;
+
+    ogs_assert(octet);
+    ogs_assert(imsi_bcd);
+    ogs_assert(imsi_len);
+
+    data = octet->data;
+    if (!data || octet->len != OGS_MAX_IMSI_LEN) {
+        ogs_error("Missing IMSI or invalid IMSI length [%u], expected [%d]",
+                octet->len, OGS_MAX_IMSI_LEN);
+        return OGS_ERROR;
+    }
+
+    /* Only a whole octet of padding is dropped. The 0xf in the high nibble
+     * of an odd-length IMSI is the filler that ogs_buffer_to_bcd() expects. */
+    len = octet->len;
+    while (len > 0 && data[len-1] == 0xff)
+        len--;
+
+    if (len == 0) {
+        ogs_error("Empty IMSI");
+        return OGS_ERROR;
+    }
+
+    if (!ogs_buffer_to_bcd(data, len, imsi_bcd, OGS_MAX_IMSI_BCD_LEN+1)) {
+        ogs_error("Invalid IMSI [len:%d]", len);
+        return OGS_ERROR;
+    }
+    *imsi_len = len;
+
+    return OGS_OK;
+}
+
 /* 7.7.51 User Location Information (ULI) */
 int16_t ogs_gtp1_parse_uli(ogs_gtp1_uli_t *uli, ogs_tlv_octet_t *octet)
 {
@@ -533,9 +571,16 @@ int ogs_gtp1_parse_mm_context(
     CHECK_SPACE_ERR(1);
     decoded->ms_network_capability_len = *ptr++;
     CHECK_SPACE_ERR(decoded->ms_network_capability_len);
+    if (decoded->ms_network_capability_len >
+            sizeof(decoded->ms_network_capability)) {
+        ogs_error("[Gn] MM Context IE: MS Network Capability too long "
+                "[%u > %zu]", decoded->ms_network_capability_len,
+                sizeof(decoded->ms_network_capability));
+        return OGS_ERROR;
+    }
     if (decoded->ms_network_capability_len > 0) {
         memcpy(&decoded->ms_network_capability[0], ptr,
-             ogs_min(decoded->ms_network_capability_len, sizeof(decoded->ms_network_capability)));
+                decoded->ms_network_capability_len);
     }
     ptr += decoded->ms_network_capability_len;
 
@@ -554,13 +599,17 @@ int ogs_gtp1_parse_mm_context(
             return OGS_ERROR;
         decoded->imeisv_len = ptr[1];
         CHECK_SPACE_ERR(2 + decoded->imeisv_len);
-        memcpy(&decoded->imeisv[0], &ptr[2],
-               ogs_min(decoded->imeisv_len, sizeof(decoded->imeisv)));
+        if (decoded->imeisv_len > sizeof(decoded->imeisv)) {
+            ogs_error("[Gn] MM Context IE: IMEISV too long [%u > %zu]",
+                    decoded->imeisv_len, sizeof(decoded->imeisv));
+            return OGS_ERROR;
+        }
+        memcpy(&decoded->imeisv[0], &ptr[2], decoded->imeisv_len);
     }
     ptr += val16;
 
     if ((ptr - (uint8_t *)octet->data) + 1 <= octet->len) {
-        CHECK_SPACE_ERR(*ptr);
+        CHECK_SPACE_ERR(1 + *ptr);
         if (*ptr > 0) {
             /* ptr[0] = Length of Access Restriction Data */
             decoded->nrsrna = ptr[1] & 0x01;
@@ -644,6 +693,9 @@ int ogs_gtp1_build_mm_context(ogs_gtp1_tlv_mm_context_t *octet,
     ptr += sizeof(decoded->drx_param);
 
     if (decoded->ms_network_capability_len != 0) {
+        if (decoded->ms_network_capability_len >
+                sizeof(decoded->ms_network_capability))
+            return OGS_ERROR;
         /* MS Network Capability Length */
         CHECK_SPACE_ERR(1 + decoded->ms_network_capability_len);
         *ptr++ = decoded->ms_network_capability_len;
@@ -655,6 +707,8 @@ int ogs_gtp1_build_mm_context(ogs_gtp1_tlv_mm_context_t *octet,
     }
 
     if (decoded->imeisv_len != 0) {
+        if (decoded->imeisv_len > sizeof(decoded->imeisv))
+            return OGS_ERROR;
         /* Container Len */
         CHECK_SPACE_ERR(2);
         val16 = htobe16(2 + decoded->imeisv_len);
@@ -1002,10 +1056,11 @@ int ogs_gtp1_build_pdp_context(ogs_tlv_octet_t *octet,
     CHECK_SPACE_ERR(1);
     *ptr++ = (decoded->sapi & 0x0f);
 
+    /* Reserve the length octet before encoding each QoS profile. */
     /* Quality of Service Subscribed */
     CHECK_SPACE_ERR(1 + OGS_GTP1_QOS_PROFILE_MAX_LEN);
     rv = ogs_gtp1_build_qos_profile(&qos_sub_tlv_unused, &decoded->qos_sub,
-            ptr, (data + data_len) - (ptr + 1));
+            ptr + 1, (data + data_len) - (ptr + 1));
     if (rv < 0)
         return rv;
     *ptr = rv;
@@ -1014,7 +1069,7 @@ int ogs_gtp1_build_pdp_context(ogs_tlv_octet_t *octet,
     /* Quality of Service Requested */
     CHECK_SPACE_ERR(1 + OGS_GTP1_QOS_PROFILE_MAX_LEN);
     rv = ogs_gtp1_build_qos_profile(&qos_sub_tlv_unused, &decoded->qos_req,
-            ptr, (data + data_len) - (ptr + 1));
+            ptr + 1, (data + data_len) - (ptr + 1));
     if (rv < 0)
         return rv;
     *ptr = rv;
@@ -1023,7 +1078,7 @@ int ogs_gtp1_build_pdp_context(ogs_tlv_octet_t *octet,
     /* Quality of Service Negotiated */
     CHECK_SPACE_ERR(1 + OGS_GTP1_QOS_PROFILE_MAX_LEN);
     rv = ogs_gtp1_build_qos_profile(&qos_sub_tlv_unused, &decoded->qos_neg,
-            ptr, (data + data_len) - (ptr + 1));
+            ptr + 1, (data + data_len) - (ptr + 1));
     if (rv < 0)
         return rv;
     *ptr = rv;
@@ -1096,8 +1151,11 @@ int ogs_gtp1_build_pdp_context(ogs_tlv_octet_t *octet,
     /* APN */
     rv = strlen(decoded->apn);
     CHECK_SPACE_ERR(1 + rv + 1);
-    *ptr = ogs_fqdn_build(
-            (char *)ptr + 1, decoded->apn, rv);
+    rv = ogs_fqdn_build((char *)ptr + 1, (data + data_len) - (ptr + 1),
+            decoded->apn, rv);
+    if (rv < 0)
+        return rv;
+    *ptr = rv;
     ptr += 1 + *ptr;
 
     CHECK_SPACE_ERR(2);

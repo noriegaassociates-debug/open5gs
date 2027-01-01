@@ -24,7 +24,6 @@
 
 #include "s1ap-path.h"
 #include "mme-gtp-path.h"
-#include "mme-dns.h"
 #include "nas-path.h"
 #include "mme-fd-path.h"
 #include "sgsap-path.h"
@@ -58,6 +57,16 @@ static uint8_t esm_cause_from_gtp(uint8_t gtp_cause)
      * ...
      */
     return OGS_NAS_ESM_CAUSE_NETWORK_FAILURE;
+}
+
+static void gtp_update_bearer_xact_delete(ogs_gtp_xact_t *xact)
+{
+    mme_bearer_t *bearer = NULL;
+
+    bearer = mme_bearer_find_by_id(OGS_POINTER_TO_UINT(xact->peer_data));
+    if (bearer && ogs_list_exists(
+                &bearer->update.xact_list, &xact->to_update_node))
+        ogs_list_remove(&bearer->update.xact_list, &xact->to_update_node);
 }
 
 static void gtp_remote_peer_timeout(ogs_gtp_xact_t *xact, void *data)
@@ -194,19 +203,78 @@ static void mme_s11_create_session_fail(
         r = nas_eps_send_attach_reject(enb_ue, mme_ue,
                 OGS_NAS_EMM_CAUSE_NETWORK_FAILURE,
                 OGS_NAS_ESM_CAUSE_NETWORK_FAILURE);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
+        if (r != OGS_OK)
+            ogs_error("nas_eps_send_attach_reject() failed [%d]", r);
     } else if (create_action == OGS_GTP_CREATE_IN_TRACKING_AREA_UPDATE) {
         r = nas_eps_send_tau_reject(enb_ue, mme_ue,
                 OGS_NAS_EMM_CAUSE_NETWORK_FAILURE);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
+        if (r != OGS_OK)
+            ogs_error("nas_eps_send_tau_reject() failed [%d]", r);
     }
 
+    /* Session cleanup is still required if the NAS reject could not be sent. */
     if (enb_ue)
         mme_send_delete_session_or_mme_ue_context_release(enb_ue, mme_ue);
     else
         ogs_error("No S1 Context");
+}
+
+/*
+ * Reject an additional PDN connection of an attached UE.
+ *
+ * Only this PDN fails. The UE keeps its other PDN connections and its S1
+ * connection, unlike in mme_s11_create_session_fail(), which releases all of
+ * them.
+ *
+ * sess is removed here, or later when Delete Session Response is received.
+ * The caller must not use sess after this function returns.
+ */
+static void mme_s11_reject_additional_pdn(
+        enb_ue_t *enb_ue, mme_ue_t *mme_ue, sgw_ue_t *sgw_ue, mme_sess_t *sess,
+        uint8_t session_cause, uint8_t fail_cause, const char *reason)
+{
+    int r;
+
+    ogs_assert(mme_ue);
+    ogs_assert(sgw_ue);
+    ogs_assert(sess);
+
+    ogs_error("[%s] Additional PDN connection failure: %s "
+            "[APN:%s,Session-Cause:%d,Cause:%d]",
+            mme_ue->imsi_bcd, reason ? reason : "Unknown",
+            sess->session ? sess->session->name : "Unknown",
+            session_cause, fail_cause);
+
+    /* Send the reject first. It needs the PTI stored in sess. */
+    r = nas_eps_send_pdn_connectivity_reject(sess,
+            OGS_NAS_ESM_CAUSE_NETWORK_FAILURE,
+            OGS_GTP_CREATE_IN_UPLINK_NAS_TRANSPORT);
+    if (r != OGS_OK)
+        ogs_error("nas_eps_send_pdn_connectivity_reject() failed [%d]", r);
+
+    /*
+     * The SGW rejected the session, so there is nothing to delete there.
+     *
+     * Do not send Delete Session Request in this case. The SGW-C can still be
+     * rolling back the session and would forward the request to the PGW.
+     * If no response came back, the timeout would release the whole UE.
+     */
+    if (!ogs_gtp2_create_session_is_accepted(session_cause)) {
+        MME_SESS_CLEAR(sess);
+        return;
+    }
+
+    /*
+     * The SGW accepted the session, but the MME cannot use it. Delete it in
+     * the SGW and PGW. The session is removed from the MME when
+     * Delete Session Response is received.
+     */
+    r = mme_gtp_send_delete_session_request(
+            enb_ue, sgw_ue, sess, OGS_GTP_DELETE_NO_ACTION);
+    if (r != OGS_OK) {
+        ogs_error("mme_gtp_send_delete_session_request() failed [%d]", r);
+        MME_SESS_CLEAR(sess);
+    }
 }
 
 void mme_s11_handle_create_session_response(
@@ -232,6 +300,7 @@ void mme_s11_handle_create_session_response(
     ogs_gtp2_ambr_t *ambr = NULL;
     uint16_t decoded = 0;
     int create_action = 0;
+    bool additional_pdn = false;
     const char *fail_reason = NULL;
 
     ogs_assert(rsp);
@@ -288,6 +357,27 @@ void mme_s11_handle_create_session_response(
         target_ue = source_ue;
     }
 
+    /*
+     * If an additional PDN connection fails, reject only that PDN and keep
+     * the other PDN connections of the UE. This needs a new session and
+     * at least one other session:
+     *
+     * - A PDN Connectivity Request without an APN reuses the first session of
+     *   the UE (see mme_bearer_find_or_add_by_message()). That session already
+     *   has an SGW S1-U path. Deleting only that session would remove a PDN
+     *   that the UE still considers active.
+     * - Without another session, the UE would stay attached with no PDN.
+     *
+     * The common failure path releases the UE in these cases.
+     *
+     * Check this before the Bearer Contexts are handled below, because they
+     * set the SGW S1-U path of the new session.
+     */
+    additional_pdn =
+        create_action == OGS_GTP_CREATE_IN_UPLINK_NAS_TRANSPORT &&
+        !MME_HAVE_SGW_S1U_PATH(sess) &&
+        mme_sess_count(mme_ue) > 1;
+
     /************************
      * Getting Cause Value
      ************************/
@@ -318,6 +408,19 @@ void mme_s11_handle_create_session_response(
         goto fail;
     }
 
+    /********************
+     * Check Session Cause
+     *
+     * A response that rejects the session may have only the Cause
+     * (TS 29.274 6.1.1). Check it before the IEs of an accepted session.
+     ********************/
+    if (!ogs_gtp2_create_session_is_accepted(session_cause)) {
+        ogs_error("[%s] GTP Cause [VALUE:%d]", mme_ue->imsi_bcd, session_cause);
+        fail_cause = session_cause;
+        fail_reason = "Session Cause not accepted";
+        goto fail;
+    }
+
     /*****************************************
      * Check Mandatory/Conditional IE Missing
      *****************************************/
@@ -326,6 +429,12 @@ void mme_s11_handle_create_session_response(
                 mme_ue->imsi_bcd, session_cause);
         fail_cause = OGS_GTP2_CAUSE_CONDITIONAL_IE_MISSING;
         fail_reason = "Conditional IE missing";
+        goto fail;
+    }
+    if (ogs_gtp2_f_teid_check(&rsp->sender_f_teid_for_control_plane) !=
+            OGS_OK) {
+        fail_cause = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
+        fail_reason = "Invalid S11 TEID";
         goto fail;
     }
 
@@ -366,13 +475,24 @@ void mme_s11_handle_create_session_response(
     }
 
     /********************
-     * Check Cause Value
+     * Check Bearer Cause
      ********************/
     for (i = 0; i < OGS_BEARER_PER_UE; i++) {
         ogs_gtp2_cause_t *cause = NULL;
 
-        if (rsp->bearer_contexts_created[i].cause.presence == 0) {
+        if (rsp->bearer_contexts_created[i].presence == 0) {
             break;
+        }
+        /*
+         * Cause is mandatory in the Bearer Context (TS 29.274 Table 7.2.2-2).
+         * Without it, do not take the bearer as accepted.
+         */
+        if (rsp->bearer_contexts_created[i].cause.presence == 0) {
+            ogs_error("[%s] No Bearer Cause [bearer-index:%d]",
+                    mme_ue->imsi_bcd, i);
+            fail_cause = OGS_GTP2_CAUSE_MANDATORY_IE_MISSING;
+            fail_reason = "No Bearer Cause";
+            goto fail;
         }
         cause = rsp->bearer_contexts_created[i].cause.data;
         ogs_assert(cause);
@@ -387,15 +507,12 @@ void mme_s11_handle_create_session_response(
         }
     }
 
-    if (session_cause != OGS_GTP2_CAUSE_REQUEST_ACCEPTED &&
-        session_cause != OGS_GTP2_CAUSE_REQUEST_ACCEPTED_PARTIALLY &&
-        session_cause !=
-            OGS_GTP2_CAUSE_NEW_PDN_TYPE_DUE_TO_NETWORK_PREFERENCE &&
-        session_cause !=
-            OGS_GTP2_CAUSE_NEW_PDN_TYPE_DUE_TO_SINGLE_ADDRESS_BEARER_ONLY) {
-        ogs_error("[%s] GTP Cause [VALUE:%d]", mme_ue->imsi_bcd, session_cause);
-        fail_cause = session_cause;
-        fail_reason = "Session Cause not accepted";
+    if (rsp->aggregate_maximum_bit_rate.presence &&
+        rsp->aggregate_maximum_bit_rate.len != sizeof(ogs_gtp2_ambr_t)) {
+        ogs_error("Invalid AMBR IE [Length:%d]",
+                rsp->aggregate_maximum_bit_rate.len);
+        fail_cause = OGS_GTP2_CAUSE_INVALID_LENGTH;
+        fail_reason = "Invalid Length";
         goto fail;
     }
 
@@ -406,6 +523,32 @@ void mme_s11_handle_create_session_response(
     if (!session) {
         fail_cause = OGS_GTP2_CAUSE_SYSTEM_FAILURE;
         fail_reason = "No Session";
+        goto fail;
+    }
+
+    /*
+     * Issue #5352
+     *
+     * Bearer Contexts created is mandatory in Create Session Response
+     * (TS 29.274, Table 7.2.2-1), but the loop below stops at the first
+     * absent Bearer Context without an error. If there is none at all,
+     * no bearer is updated and the procedure would continue as accepted:
+     *
+     * - Attach: bearer->sgw_s1u_ip is not set, and
+     *   fill_e_rab_to_be_setup() asserts while building Attach Accept.
+     * - Additional PDN connection: bearer is still NULL, and
+     *   nas_eps_send_activate_default_bearer_context_request() asserts.
+     * - Tracking Area Update and Path Switch: the procedure continues
+     *   without the S1-U address and TEID of the SGW.
+     *
+     * The session Cause was checked above, so a response that rejects
+     * the session, which may omit the Bearer Contexts, does not reach here.
+     */
+    if (rsp->bearer_contexts_created[0].presence == 0) {
+        ogs_error("[%s] No Bearer Context [Cause:%d]",
+                mme_ue->imsi_bcd, session_cause);
+        fail_cause = OGS_GTP2_CAUSE_MANDATORY_IE_MISSING;
+        fail_reason = "Missing Bearer Context";
         goto fail;
     }
 
@@ -435,8 +578,15 @@ void mme_s11_handle_create_session_response(
             goto fail;
         }
 
-        /* EPS Bearer ID */
-        bearer = mme_bearer_find_by_ue_ebi(mme_ue,
+        /*
+         * EPS Bearer ID
+         *
+         * Search only this session. Create Session Request carries only
+         * the bearers of one PDN connection. If the response has an EBI of
+         * another PDN connection, a search in the whole UE would find that
+         * bearer and overwrite its S1-U and S5-U tunnels below.
+         */
+        bearer = mme_bearer_find_by_sess_ebi(sess,
                 rsp->bearer_contexts_created[i].eps_bearer_id.u8);
         if (!bearer) {
             ogs_error("[%s] Unknown EPS Bearer ID [%u]",
@@ -448,6 +598,13 @@ void mme_s11_handle_create_session_response(
         }
 
         /* Data Plane(UL) : SGW-S1U */
+        if (ogs_gtp2_f_teid_check(
+                &rsp->bearer_contexts_created[i].s1_u_enodeb_f_teid) !=
+                OGS_OK) {
+            fail_cause = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
+            fail_reason = "Invalid SGW-S1U TEID";
+            goto fail;
+        }
         sgw_s1u_teid = rsp->bearer_contexts_created[i].s1_u_enodeb_f_teid.data;
         ogs_assert(sgw_s1u_teid);
         bearer->sgw_s1u_teid = be32toh(sgw_s1u_teid->teid);
@@ -459,6 +616,13 @@ void mme_s11_handle_create_session_response(
         }
 
         /* Data Plane(UL) : PGW-S5U */
+        if (ogs_gtp2_f_teid_check(
+                &rsp->bearer_contexts_created[i].s5_s8_u_sgw_f_teid) !=
+                OGS_OK) {
+            fail_cause = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
+            fail_reason = "Invalid PGW-S5U TEID";
+            goto fail;
+        }
         pgw_s5u_teid = rsp->bearer_contexts_created[i].s5_s8_u_sgw_f_teid.data;
         ogs_assert(pgw_s5u_teid);
         bearer->pgw_s5u_teid = be32toh(pgw_s5u_teid->teid);
@@ -499,13 +663,29 @@ void mme_s11_handle_create_session_response(
                         bearer_qos.pre_emption_vulnerability;
     }
 
-    /* Control Plane(UL) : SGW-S11 */
+    /*
+     * Control Plane(UL) : SGW-S11
+     *
+     * All PDN connections of the UE share this TEID. The PGW-S5C check below
+     * can still fail, and a failed additional PDN keeps the other PDN
+     * connections. So store the TEID for an additional PDN only after
+     * that check.
+     *
+     * The other procedures need it now, because their failure path uses it
+     * to send Delete Session Request.
+     */
     sgw_s11_teid = rsp->sender_f_teid_for_control_plane.data;
     ogs_assert(sgw_s11_teid);
-    target_ue->sgw_s11_teid = be32toh(sgw_s11_teid->teid);
+    if (!additional_pdn)
+        target_ue->sgw_s11_teid = be32toh(sgw_s11_teid->teid);
 
     /* Control Plane(UL) : PGW-S5C */
     if (rsp->pgw_s5_s8_s2a_s2b_f_teid_for_pmip_based_interface_or_for_gtp_based_control_plane_interface.presence) {
+        if (ogs_gtp2_f_teid_check(&rsp->pgw_s5_s8_s2a_s2b_f_teid_for_pmip_based_interface_or_for_gtp_based_control_plane_interface) != OGS_OK) {
+            fail_cause = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
+            fail_reason = "Invalid S5C TEID";
+            goto fail;
+        }
         pgw_s5c_teid = rsp->pgw_s5_s8_s2a_s2b_f_teid_for_pmip_based_interface_or_for_gtp_based_control_plane_interface.data;
         ogs_assert(pgw_s5c_teid);
         sess->pgw_s5c_teid = be32toh(pgw_s5c_teid->teid);
@@ -516,6 +696,10 @@ void mme_s11_handle_create_session_response(
             goto fail;
         }
     }
+
+    /* The response of the additional PDN is valid. See SGW-S11 above. */
+    if (additional_pdn)
+        target_ue->sgw_s11_teid = be32toh(sgw_s11_teid->teid);
 
     /* PDN Addresss Allocation */
     if (rsp->pdn_address_allocation.presence) {
@@ -558,24 +742,28 @@ void mme_s11_handle_create_session_response(
         session->ambr.uplink = be32toh(ambr->uplink) * 1000;
     }
 
+    /*
+     * The gateway has created the session, but the UE still needs the
+     * Attach Accept or default bearer request. If it cannot be sent,
+     * the failure path releases the session.
+     */
     if (create_action == OGS_GTP_CREATE_IN_ATTACH_REQUEST) {
-        mme_csmap_t *csmap = mme_csmap_find_by_tai(&mme_ue->tai);
-        mme_ue->csmap = csmap;
+        mme_ue->csmap = mme_csmap_find_by_tai(&mme_ue->tai);
 
-        if (!csmap ||
-            mme_ue->network_access_mode ==
-                OGS_NETWORK_ACCESS_MODE_ONLY_PACKET ||
-            mme_ue->nas_eps.attach.value ==
-                OGS_NAS_ATTACH_TYPE_EPS_ATTACH) {
-            r = nas_eps_send_attach_accept(mme_ue);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
-        } else {
+        if (mme_ue_needs_location_update(mme_ue)) {
             if (OGS_OK != sgsap_send_location_update_request(mme_ue)) {
                 ogs_error("[%s] sgsap_send_location_update_request() failed",
                         mme_ue->imsi_bcd);
                 fail_cause = OGS_GTP2_CAUSE_SYSTEM_FAILURE;
                 fail_reason = "SGs location update failed";
+                goto fail;
+            }
+        } else {
+            r = nas_eps_send_attach_accept(mme_ue);
+            if (r != OGS_OK) {
+                ogs_error("nas_eps_send_attach_accept() failed [%d]", r);
+                fail_cause = OGS_GTP2_CAUSE_SYSTEM_FAILURE;
+                fail_reason = "Cannot send attach accept";
                 goto fail;
             }
         }
@@ -586,8 +774,13 @@ void mme_s11_handle_create_session_response(
     } else if (create_action == OGS_GTP_CREATE_IN_UPLINK_NAS_TRANSPORT) {
         r = nas_eps_send_activate_default_bearer_context_request(
                 bearer, create_action);
-        ogs_expect(r == OGS_OK);
-        ogs_assert(r != OGS_ERROR);
+        if (r != OGS_OK) {
+            ogs_error("nas_eps_send_activate_default_bearer_context_request()"
+                    " failed [%d]", r);
+            fail_cause = OGS_GTP2_CAUSE_SYSTEM_FAILURE;
+            fail_reason = "Cannot send default bearer request";
+            goto fail;
+        }
     } else if (create_action == OGS_GTP_CREATE_IN_PATH_SWITCH_REQUEST) {
 
         GTP_COUNTER_CHECK(mme_ue, GTP_COUNTER_CREATE_SESSION_BY_PATH_SWITCH,
@@ -609,12 +802,12 @@ void mme_s11_handle_create_session_response(
     return;
 
 fail:
-    /* DNS-based selection: try the next PGW candidate before giving up */
-    if (mme_dns_retry_on_csr_failure(sess))
-        return;
-
-    mme_s11_create_session_fail(enb_ue, mme_ue,
-            create_action, fail_cause, fail_reason);
+    if (additional_pdn)
+        mme_s11_reject_additional_pdn(enb_ue, mme_ue, target_ue, sess,
+                session_cause, fail_cause, fail_reason);
+    else
+        mme_s11_create_session_fail(enb_ue, mme_ue,
+                create_action, fail_cause, fail_reason);
     return;
 }
 
@@ -627,6 +820,7 @@ void mme_s11_handle_modify_bearer_response(
     uint8_t session_cause = OGS_GTP2_CAUSE_UNDEFINED_VALUE;
     int modify_action = 0;
 
+    ogs_pool_id_t mme_ue_id;
     mme_ue_t *mme_ue = NULL;
     enb_ue_t *enb_ue = NULL;
     sgw_ue_t *sgw_ue = NULL;
@@ -641,7 +835,8 @@ void mme_s11_handle_modify_bearer_response(
     ogs_assert(xact);
     modify_action = xact->modify_action;
 
-    mme_ue = mme_ue_find_by_id(OGS_POINTER_TO_UINT(xact->data));
+    mme_ue_id = OGS_POINTER_TO_UINT(xact->data);
+    mme_ue = mme_ue_find_by_id(mme_ue_id);
     enb_ue = enb_ue_find_by_id(xact->enb_ue_id);
 
     rv = ogs_gtp_xact_commit(xact);
@@ -649,13 +844,6 @@ void mme_s11_handle_modify_bearer_response(
         ogs_error("ogs_gtp_xact_commit() failed");
         return;
     }
-
-    if (!mme_ue) {
-        ogs_error("MME-UE Context has already been removed");
-        return;
-    }
-    sgw_ue = sgw_ue_find_by_id(mme_ue->sgw_ue_id);
-    ogs_assert(sgw_ue);
 
     /************************
      * Getting Cause Value
@@ -669,6 +857,25 @@ void mme_s11_handle_modify_bearer_response(
     /************************
      * Check MME-UE Context
      ************************/
+    if (!mme_ue) {
+        /*
+         * A re-attach can retire the UE and its S11 TEID before the SGW
+         * acknowledges the old S1-U path. An ordinary bearer update has
+         * no S1 procedure to complete after a successful response.
+         */
+        if (!mme_ue_from_teid && modify_action == 0 &&
+            session_cause == OGS_GTP2_CAUSE_REQUEST_ACCEPTED) {
+            ogs_warn("Late Modify Bearer Response for removed MME-UE[%d]",
+                    mme_ue_id);
+            return;
+        }
+
+        ogs_error("MME-UE Context has already been removed");
+        return;
+    }
+    sgw_ue = sgw_ue_find_by_id(mme_ue->sgw_ue_id);
+    ogs_assert(sgw_ue);
+
     cause_value = OGS_GTP2_CAUSE_REQUEST_ACCEPTED;
 
     if (!mme_ue_from_teid) {
@@ -802,8 +1009,8 @@ void mme_s11_handle_delete_session_response(
      ************************/
     if (!mme_ue_from_teid) {
         /*
-         * In mme_ue_set_imsi(),
-         * OLD MME-UE Context could be switched to NEW MME-UE Context
+         * mme_ue_confirm_imsi() could have switched
+         * OLD MME-UE Context to NEW MME-UE Context
          *
          * OLD/NEW MME-UE Contexts have different MME-S11-TEID.
          * Since MME has NEW MME-S11-TEID and SGW-C has OLD MME-S11-TEID.
@@ -844,16 +1051,41 @@ void mme_s11_handle_delete_session_response(
         /* No Action to be taken after sessions are deleted during
          * MME Initiated detach. S1 will be cleared after receipt
          * of the detach accept from UE */
-    } else if (action == OGS_GTP_DELETE_SEND_AUTHENTICATION_REQUEST) {
-        if (mme_sess_count(mme_ue) == 1) /* Last Session */ {
-            mme_s6a_send_air(enb_ue, mme_ue, NULL);
+    } else if (action == OGS_GTP_DELETE_SEND_UPDATE_LOCATION_REQUEST) {
+        /*
+         * Send Update Location only if the Attach still waits for this
+         * deletion (#5334):
+         * - attach_session_delete_pending is cleared by a GTP timeout.
+         * - nas_eps.type changes from ATTACH_REQUEST when a Cancel
+         *   Location (subscription withdrawal) starts network Detach.
+         *   The flag stays set in that case, because the Detach reuses
+         *   these requests and must still block a new Attach until the
+         *   last response. So the NAS type tells the Detach apart.
+         * - The state and serving eNB-UE check that no other procedure
+         *   or S1 connection has replaced this Attach.
+         */
+        bool continue_attach = mme_ue->attach_session_delete_pending &&
+            mme_ue->nas_eps.type == MME_EPS_TYPE_ATTACH_REQUEST &&
+            OGS_FSM_CHECK(&mme_ue->sm, emm_state_initial_context_setup) &&
+            enb_ue && ENB_UE_IS_SERVING(mme_ue, enb_ue);
+
+        MME_SESS_CLEAR(sess);
+        if (!mme_sess_count(mme_ue)) {
+            mme_ue->attach_session_delete_pending = false;
+            if (continue_attach)
+                mme_s6a_send_ulr(enb_ue, mme_ue, 0);
         }
+        return;
 
     } else if (action == OGS_GTP_DELETE_SEND_DETACH_ACCEPT) {
         if (mme_sess_count(mme_ue) == 1) /* Last Session */ {
-            r = nas_eps_send_detach_accept(mme_ue);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
+            mme_ue->detach_session_delete_pending = false;
+            /* Otherwise mme_send_detach_accept_on_sgs_ack() sends it. */
+            if (!mme_ue->sgs_detach_ack_pending) {
+                r = nas_eps_send_detach_accept(mme_ue);
+                ogs_expect(r == OGS_OK);
+                ogs_assert(r != OGS_ERROR);
+            }
         }
 
     } else if (action ==
@@ -901,15 +1133,40 @@ void mme_s11_handle_delete_session_response(
 
     } else if (action == OGS_GTP_DELETE_HANDLE_PDN_CONNECTIVITY_REQUEST) {
         if (mme_sess_count(mme_ue) == 1) /* Last Session */ {
-            rv = nas_eps_send_emm_to_esm(mme_ue,
-                    &mme_ue->pdn_connectivity_request);
-            if (rv != OGS_OK) {
-                ogs_error("nas_eps_send_emm_to_esm() failed");
-                r = nas_eps_send_attach_reject(enb_ue, mme_ue,
-                        OGS_NAS_EMM_CAUSE_PROTOCOL_ERROR_UNSPECIFIED,
-                        OGS_NAS_ESM_CAUSE_PROTOCOL_ERROR_UNSPECIFIED);
-                ogs_expect(r == OGS_OK);
-                ogs_assert(r != OGS_ERROR);
+            /*
+             * Resume PDN connectivity only if the Attach still waits for
+             * this deletion. Use the same conditions as UPDATE_LOCATION
+             * above (#5334):
+             * - attach_session_delete_pending is cleared by a GTP timeout.
+             * - nas_eps.type changes from ATTACH_REQUEST when a Cancel
+             *   Location (subscription withdrawal) starts network Detach.
+             *   The flag stays set until this last response so that a new
+             *   Attach is blocked meanwhile. Only the NAS type shows that
+             *   the Attach was replaced by the Detach.
+             * - The eNB can release the S1 connection meanwhile, e.g. on
+             *   radio link failure. The UE stays in initial_context_setup
+             *   without an S1 connection, and Attach Accept could not be
+             *   delivered after the ESM procedure.
+             */
+            bool continue_attach = mme_ue->attach_session_delete_pending &&
+                mme_ue->nas_eps.type == MME_EPS_TYPE_ATTACH_REQUEST &&
+                OGS_FSM_CHECK(&mme_ue->sm, emm_state_initial_context_setup) &&
+                enb_ue && ENB_UE_IS_SERVING(mme_ue, enb_ue);
+
+            /* Clear it first. Otherwise the ESM message queued below
+             * is dropped in mme_state_operational(). */
+            mme_ue->attach_session_delete_pending = false;
+            if (continue_attach) {
+                rv = nas_eps_send_emm_to_esm(mme_ue,
+                        &mme_ue->pdn_connectivity_request);
+                if (rv != OGS_OK) {
+                    ogs_error("nas_eps_send_emm_to_esm() failed");
+                    r = nas_eps_send_attach_reject(enb_ue, mme_ue,
+                            OGS_NAS_EMM_CAUSE_PROTOCOL_ERROR_UNSPECIFIED,
+                            OGS_NAS_ESM_CAUSE_PROTOCOL_ERROR_UNSPECIFIED);
+                    ogs_expect(r == OGS_OK);
+                    ogs_assert(r != OGS_ERROR);
+                }
             }
         }
 
@@ -1022,10 +1279,16 @@ void mme_s11_handle_create_bearer_request(
     if (req->bearer_contexts.s1_u_enodeb_f_teid.presence == 0) {
         ogs_error("No SGW-S1U TEID");
         cause_value = OGS_GTP2_CAUSE_CONDITIONAL_IE_MISSING;
+    } else if (ogs_gtp2_f_teid_check(
+                &req->bearer_contexts.s1_u_enodeb_f_teid) != OGS_OK) {
+        cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
     }
     if (req->bearer_contexts.s4_u_sgsn_f_teid.presence == 0) {
         ogs_error("No PGW-S5U TEID");
         cause_value = OGS_GTP2_CAUSE_CONDITIONAL_IE_MISSING;
+    } else if (ogs_gtp2_f_teid_check(
+                &req->bearer_contexts.s4_u_sgsn_f_teid) != OGS_OK) {
+        cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
     }
     if (req->bearer_contexts.bearer_level_qos.presence == 0) {
         ogs_error("No QoS");
@@ -1034,6 +1297,11 @@ void mme_s11_handle_create_bearer_request(
     if (req->bearer_contexts.tft.presence == 0) {
         ogs_error("No TFT");
         cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_MISSING;
+    } else if (req->bearer_contexts.tft.len == 0 ||
+            req->bearer_contexts.tft.len > OGS_NAS_MAX_TRAFFIC_FLOW_TEMPLATE) {
+        /* The TFT is sent to the UE in a NAS LV with a one-octet length */
+        ogs_error("Invalid TFT length [%u]", req->bearer_contexts.tft.len);
+        cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
     }
 
     if (cause_value != OGS_GTP2_CAUSE_REQUEST_ACCEPTED) {
@@ -1125,7 +1393,15 @@ void mme_s11_handle_create_bearer_request(
     bearer->qos.gbr.downlink = bearer_qos.dl_gbr;
     bearer->qos.gbr.uplink = bearer_qos.ul_gbr;
 
-    if (bearer->qos.mbr.downlink || bearer->qos.mbr.uplink ||
+    if (ogs_qos_index_is_non_gbr(bearer->qos.index)) {
+        /*
+         * TS 29.274 8.15: MBR and GBR are zero for a non-GBR bearer, and
+         * TS 36.413 9.2.1.15: GBR QoS Information applies to GBR bearers
+         * only. Do not make up a GBR from an MBR.
+         */
+        memset(&bearer->qos.mbr, 0, sizeof(bearer->qos.mbr));
+        memset(&bearer->qos.gbr, 0, sizeof(bearer->qos.gbr));
+    } else if (bearer->qos.mbr.downlink || bearer->qos.mbr.uplink ||
         bearer->qos.gbr.downlink || bearer->qos.gbr.uplink) {
         if (bearer->qos.mbr.downlink == 0 ||
             bearer->qos.mbr.downlink > OGS_MAX_BITRATE_S1AP)
@@ -1219,6 +1495,14 @@ void mme_s11_handle_update_bearer_request(
             ogs_error("No EPS Bearer ID");
             cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_MISSING;
         }
+        if (req->bearer_contexts.tft.presence == 1 &&
+            (req->bearer_contexts.tft.len == 0 ||
+             req->bearer_contexts.tft.len >
+                OGS_NAS_MAX_TRAFFIC_FLOW_TEMPLATE)) {
+            /* The TFT is sent to the UE in a NAS LV with a one-octet length */
+            ogs_error("Invalid TFT length [%u]", req->bearer_contexts.tft.len);
+            cause_value = OGS_GTP2_CAUSE_MANDATORY_IE_INCORRECT;
+        }
 
         if (cause_value == OGS_GTP2_CAUSE_REQUEST_ACCEPTED) {
             bearer = mme_bearer_find_by_ue_ebi(mme_ue,
@@ -1280,6 +1564,7 @@ void mme_s11_handle_update_bearer_request(
 
     xact->peer_cb = gtp_remote_peer_timeout;
     xact->peer_data = OGS_UINT_TO_POINTER(bearer->id);
+    xact->delete_cb = gtp_update_bearer_xact_delete;
 
     ogs_list_add(&bearer->update.xact_list, &xact->to_update_node);
 
@@ -1301,6 +1586,31 @@ void mme_s11_handle_update_bearer_request(
         bearer->qos.mbr.uplink = bearer_qos.ul_mbr;
         bearer->qos.gbr.downlink = bearer_qos.dl_gbr;
         bearer->qos.gbr.uplink = bearer_qos.ul_gbr;
+
+        /*
+         * Normalize a partially populated MBR/GBR set as in
+         * mme_s11_handle_create_bearer_request(), so that it cannot reach
+         * the asserts in s1ap_build_e_rab_modify_request().
+         * A non-GBR bearer has none (TS 29.274 8.15, TS 36.413 9.2.1.15).
+         */
+        if (ogs_qos_index_is_non_gbr(bearer->qos.index)) {
+            memset(&bearer->qos.mbr, 0, sizeof(bearer->qos.mbr));
+            memset(&bearer->qos.gbr, 0, sizeof(bearer->qos.gbr));
+        } else if (bearer->qos.mbr.downlink || bearer->qos.mbr.uplink ||
+            bearer->qos.gbr.downlink || bearer->qos.gbr.uplink) {
+            if (bearer->qos.mbr.downlink == 0 ||
+                bearer->qos.mbr.downlink > OGS_MAX_BITRATE_S1AP)
+                bearer->qos.mbr.downlink = OGS_MAX_BITRATE_S1AP;
+            if (bearer->qos.mbr.uplink == 0 ||
+                bearer->qos.mbr.uplink > OGS_MAX_BITRATE_S1AP)
+                bearer->qos.mbr.uplink = OGS_MAX_BITRATE_S1AP;
+            if (bearer->qos.gbr.downlink == 0 ||
+                bearer->qos.gbr.downlink > OGS_MAX_BITRATE_S1AP)
+                bearer->qos.gbr.downlink = OGS_MAX_BITRATE_S1AP;
+            if (bearer->qos.gbr.uplink == 0 ||
+                bearer->qos.gbr.uplink > OGS_MAX_BITRATE_S1AP)
+                bearer->qos.gbr.uplink = OGS_MAX_BITRATE_S1AP;
+        }
 
         xact->update_flags |=  OGS_GTP_MODIFY_QOS_UPDATE;
     }
@@ -1330,9 +1640,7 @@ void mme_s11_handle_update_bearer_request(
                     ogs_local_conf()->time.message.gtp.t3_response_duration);
 
             MME_CLEAR_PAGING_INFO(mme_ue);
-            r = nas_eps_send_modify_bearer_context_request(bearer,
-                    req->bearer_contexts.bearer_level_qos.presence,
-                    req->bearer_contexts.tft.presence);
+            r = nas_eps_send_modify_bearer_context_request(bearer, xact);
             ogs_expect(r == OGS_OK);
             ogs_assert(r != OGS_ERROR);
         }
@@ -1342,17 +1650,26 @@ void mme_s11_handle_update_bearer_request(
                 "Both QoS and TFT is NULL");
 
         if (xact->xid & OGS_GTP_CMD_XACT_ID) {
-            /* MME received Bearer Resource Modification Request */
-            r = nas_eps_send_bearer_resource_modification_reject(
-                    mme_ue, sess->pti,
-                    OGS_NAS_ESM_CAUSE_SERVICE_OPTION_NOT_SUPPORTED);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
+            /*
+             * MME received Bearer Resource Modification Request.
+             *
+             * If the transaction of the command has already been removed,
+             * this is a new one without the PTI of the request.
+             */
+            if (xact->procedure_transaction_id.presence) {
+                r = nas_eps_send_bearer_resource_modification_reject(
+                        mme_ue, xact->procedure_transaction_id.u8,
+                        OGS_NAS_ESM_CAUSE_SERVICE_OPTION_NOT_SUPPORTED);
+                ogs_expect(r == OGS_OK);
+                ogs_assert(r != OGS_ERROR);
+            } else {
+                ogs_error("No transaction of Bearer Resource Command");
+            }
         }
 
         ogs_assert(OGS_OK ==
             mme_gtp_send_update_bearer_response(
-                bearer, OGS_GTP2_CAUSE_REQUEST_ACCEPTED));
+                bearer, xact, OGS_GTP2_CAUSE_REQUEST_ACCEPTED));
     }
 }
 
@@ -1515,15 +1832,11 @@ void mme_s11_handle_release_access_bearers_response(
         ogs_gtp_xact_t *xact, mme_ue_t *mme_ue_from_teid,
         ogs_gtp2_release_access_bearers_response_t *rsp)
 {
-    int r, rv;
+    int rv;
     uint8_t cause_value = OGS_GTP2_CAUSE_UNDEFINED_VALUE;
-    int action = 0;
-    enb_ue_t *enb_ue = NULL;
 
     sgw_ue_t *sgw_ue = NULL;;
     mme_ue_t *mme_ue = NULL;
-    mme_sess_t *sess = NULL;
-    mme_bearer_t *bearer = NULL;
 
     ogs_assert(rsp);
 
@@ -1533,11 +1846,8 @@ void mme_s11_handle_release_access_bearers_response(
      * Check Transaction
      ********************/
     ogs_assert(xact);
-    action = xact->release_action;
-    ogs_assert(action);
 
     mme_ue = mme_ue_find_by_id(OGS_POINTER_TO_UINT(xact->data));
-    enb_ue = enb_ue_find_by_id(xact->enb_ue_id);
 
     rv = ogs_gtp_xact_commit(xact);
     if (rv != OGS_OK) {
@@ -1556,7 +1866,7 @@ void mme_s11_handle_release_access_bearers_response(
      * Check MME-UE Context
      ***********************/
     if (!mme_ue_from_teid) {
-        ogs_error("No Context in TEID [ACTION:%d]", action);
+        ogs_error("No Context in TEID");
     }
 
     /********************
@@ -1568,7 +1878,7 @@ void mme_s11_handle_release_access_bearers_response(
 
         cause_value = cause->value;
         if (cause_value != OGS_GTP2_CAUSE_REQUEST_ACCEPTED)
-            ogs_error("GTP Cause [VALUE:%d, ACTION:%d]", cause_value, action);
+            ogs_error("GTP Cause [VALUE:%d]", cause_value);
     }
 
     /********************
@@ -1580,103 +1890,10 @@ void mme_s11_handle_release_access_bearers_response(
     ogs_debug("    MME_S11_TEID[%d] SGW_S11_TEID[%d]",
             mme_ue->mme_s11_teid, sgw_ue->sgw_s11_teid);
 
-    ogs_list_for_each(&mme_ue->sess_list, sess) {
-        ogs_list_for_each(&sess->bearer_list, bearer) {
-            CLEAR_ENB_S1U_PATH(bearer);
-        }
-    }
-
-    if (action == OGS_GTP_RELEASE_SEND_UE_CONTEXT_RELEASE_COMMAND) {
-        if (enb_ue) {
-            ogs_assert(enb_ue->relcause.group);
-            r = s1ap_send_ue_context_release_command(enb_ue,
-                    enb_ue->relcause.group, enb_ue->relcause.cause,
-                    S1AP_UE_CTX_REL_S1_REMOVE_AND_UNLINK, 0);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
-        } else {
-            ogs_error("ENB-S1 Context has already been removed");
-        }
-    } else if (action == OGS_GTP_RELEASE_S1_CONTEXT_REMOVE_BY_LO_CONNREFUSED) {
-    /* enb_ue_unlink() and enb_ue_remove() has already been executed.
-     * So, there is no `enb_ue` context */
-
-    } else if (action == OGS_GTP_RELEASE_S1_CONTEXT_REMOVE_BY_RESET_ALL) {
     /*
-     * TS36.413
-     * 8.7.1.2.1 Reset Procedure Initiated from the MME
-     *
-     * The eNB does not need to wait for the release of radio resources
-     * to be completed before returning the RESET ACKNOWLEDGE message.
-     *
-     * 8.7.1.2.2 Reset Procedure Initiated from the E-UTRAN
-     * After the MME has released all assigned S1 resources and
-     * the UE S1AP IDs for all indicated UE associations which can be used
-     * for new UE-associated logical S1-connections over the S1 interface,
-     * the MME shall respond with the RESET ACKNOWLEDGE message.
+     * Nothing else to do. The UE left the S1 connection when the request was
+     * sent, and may already use a new one with its own S1-U path.
      */
-        if (enb_ue) {
-            mme_enb_t *enb = NULL;
-
-            enb = mme_enb_find_by_id(enb_ue->enb_id);
-
-            enb_ue_deassociate_mme_ue(enb_ue, mme_ue);
-            enb_ue_remove(enb_ue);
-
-            if (enb && ogs_list_count(&enb->enb_ue_list) == 0) {
-                r = s1ap_send_s1_reset_ack(enb, NULL);
-                ogs_expect(r == OGS_OK);
-                ogs_assert(r != OGS_ERROR);
-            }
-        } else {
-            ogs_error("ENB-S1 Context has already been removed");
-        }
-
-    } else if (action == OGS_GTP_RELEASE_S1_CONTEXT_REMOVE_BY_RESET_PARTIAL) {
-        enb_ue_t *iter = NULL;
-
-        if (enb_ue) {
-            mme_enb_t *enb = NULL;
-
-            enb = mme_enb_find_by_id(enb_ue->enb_id);
-
-            enb_ue_deassociate_mme_ue(enb_ue, mme_ue);
-            enb_ue_remove(enb_ue);
-
-            if (enb) {
-                ogs_list_for_each(&enb->enb_ue_list, iter) {
-                    if (iter->part_of_s1_reset_requested == true) {
-                        /* The ENB_UE context
-                         * where PartOfS1_interface was requested
-                         * still remains */
-                        return;
-                    }
-                }
-
-                /* All ENB_UE context
-                 * where PartOfS1_interface was requested
-                 * REMOVED */
-                if (enb->s1_reset_ack) {
-                    r = s1ap_send_to_enb(
-                            enb, enb->s1_reset_ack, S1AP_NON_UE_SIGNALLING);
-                    ogs_expect(r == OGS_OK);
-                    ogs_assert(r != OGS_ERROR);
-
-                    /* Clear S1-Reset Ack Buffer */
-                    enb->s1_reset_ack = NULL;
-                } else {
-                    ogs_error("No S1-Reset Ack buffer [eNB-ID:%llu]",
-                            (unsigned long long)enb->id);
-                }
-            }
-        } else {
-            ogs_error("ENB-S1 Context has already been removed");
-        }
-
-    } else {
-        ogs_fatal("Invalid action = %d", action);
-        ogs_assert_if_reached();
-    }
 }
 
 void mme_s11_handle_downlink_data_notification(
@@ -1934,7 +2151,8 @@ void mme_s11_handle_create_indirect_data_forwarding_tunnel_response(
     ogs_debug("    MME_S11_TEID[%d] SGW_S11_TEID[%d]",
             mme_ue->mme_s11_teid, sgw_ue->sgw_s11_teid);
 
-    for (i = 0; rsp->bearer_contexts[i].presence; i++) {
+    for (i = 0; i < OGS_BEARER_PER_UE &&
+            rsp->bearer_contexts[i].presence; i++) {
         if (rsp->bearer_contexts[i].eps_bearer_id.presence == 0) {
             ogs_error("No EBI");
             return;
@@ -1948,6 +2166,9 @@ void mme_s11_handle_create_indirect_data_forwarding_tunnel_response(
         }
 
         if (rsp->bearer_contexts[i].s4_u_sgsn_f_teid.presence) {
+            if (ogs_gtp2_f_teid_check(
+                    &rsp->bearer_contexts[i].s4_u_sgsn_f_teid) != OGS_OK)
+                return;
             teid = rsp->bearer_contexts[i].s4_u_sgsn_f_teid.data;
             ogs_assert(teid);
 
@@ -1956,6 +2177,9 @@ void mme_s11_handle_create_indirect_data_forwarding_tunnel_response(
             ogs_assert(rv == OGS_OK);
         }
         if (rsp->bearer_contexts[i].s2b_u_epdg_f_teid_5.presence) {
+            if (ogs_gtp2_f_teid_check(
+                    &rsp->bearer_contexts[i].s2b_u_epdg_f_teid_5) != OGS_OK)
+                return;
             teid = rsp->bearer_contexts[i].s2b_u_epdg_f_teid_5.data;
             ogs_assert(teid);
 
@@ -2101,6 +2325,7 @@ void mme_s11_handle_bearer_resource_failure_indication(
 {
     int r, rv;
     uint8_t cause_value = OGS_GTP2_CAUSE_UNDEFINED_VALUE;
+    uint8_t pti;
 
     mme_bearer_t *bearer = NULL;
     mme_sess_t *sess = NULL;
@@ -2120,6 +2345,9 @@ void mme_s11_handle_bearer_resource_failure_indication(
         if (sess)
             mme_ue = mme_ue_find_by_id(sess->mme_ue_id);
     }
+
+    /* Read the PTI of the request before the commit frees the transaction */
+    pti = xact->procedure_transaction_id.u8;
 
     rv = ogs_gtp_xact_commit(xact);
     if (rv != OGS_OK) {
@@ -2170,7 +2398,7 @@ void mme_s11_handle_bearer_resource_failure_indication(
             mme_ue->mme_s11_teid, sgw_ue->sgw_s11_teid);
 
     r = nas_eps_send_bearer_resource_modification_reject(
-            mme_ue, sess->pti, esm_cause_from_gtp(cause_value));
+            mme_ue, pti, esm_cause_from_gtp(cause_value));
     ogs_expect(r == OGS_OK);
     ogs_assert(r != OGS_ERROR);
 

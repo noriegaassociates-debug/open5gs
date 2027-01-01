@@ -1574,25 +1574,25 @@ ogs_pkbuf_t *gsmue_build_pdu_session_establishment_accept(smf_sess_t *sess)
     message.gsm.h.message_type = OGS_NAS_5GS_PDU_SESSION_ESTABLISHMENT_ACCEPT;
 
     /* GSM cause */
-    if (sess->ue_session_type == OGS_PDU_SESSION_TYPE_IPV4V6) {
-        if (sess->session.session_type == OGS_PDU_SESSION_TYPE_IPV4) {
-            pdu_session_establishment_accept->presencemask |=
-                OGS_NAS_5GS_PDU_SESSION_ESTABLISHMENT_ACCEPT_5GSM_CAUSE_PRESENT;
-            *gsm_cause = OGS_5GSM_CAUSE_PDU_SESSION_TYPE_IPV4_ONLY_ALLOWED;
-        } else if (sess->session.session_type == OGS_PDU_SESSION_TYPE_IPV6) {
-            pdu_session_establishment_accept->presencemask |=
-                OGS_NAS_5GS_PDU_SESSION_ESTABLISHMENT_ACCEPT_5GSM_CAUSE_PRESENT;
-            *gsm_cause = OGS_5GSM_CAUSE_PDU_SESSION_TYPE_IPV6_ONLY_ALLOWED;
-        }
+    if (sess->ip_version_limited_gsm_cause) {
+        pdu_session_establishment_accept->presencemask |=
+            OGS_NAS_5GS_PDU_SESSION_ESTABLISHMENT_ACCEPT_5GSM_CAUSE_PRESENT;
+        *gsm_cause = sess->ip_version_limited_gsm_cause;
     }
 
     /* Extended protocol configuration options */
     if (sess->nas.ue_epco.buffer && sess->nas.ue_epco.length) {
         epco_buf = ogs_calloc(OGS_MAX_EPCO_LEN, sizeof(uint8_t));
         ogs_assert(epco_buf);
-        epco_len = smf_pco_build(epco_buf,
+        epco_len = smf_pco_build(epco_buf, OGS_MAX_EPCO_LEN,
                 sess->nas.ue_epco.buffer, sess->nas.ue_epco.length);
-        ogs_assert(epco_len > 0);
+        if (epco_len <= 0) {
+            ogs_error("smf_pco_build() failed");
+            ogs_log_hexdump(OGS_LOG_ERROR,
+                    sess->nas.ue_epco.buffer, sess->nas.ue_epco.length);
+            ogs_free(epco_buf);
+            return NULL;
+        }
         pdu_session_establishment_accept->presencemask |=
             OGS_NAS_5GS_PDU_SESSION_ESTABLISHMENT_ACCEPT_EXTENDED_PROTOCOL_CONFIGURATION_OPTIONS_PRESENT;
         extended_protocol_configuration_options->buffer = epco_buf;
@@ -1602,7 +1602,6 @@ ogs_pkbuf_t *gsmue_build_pdu_session_establishment_accept(smf_sess_t *sess)
     pkbuf = gsmue_encode_n1_sm_info(&message);
     ogs_assert(pkbuf);
 
-cleanup:
     if (epco_buf)
         ogs_free(epco_buf);
 

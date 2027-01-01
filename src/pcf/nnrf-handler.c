@@ -39,8 +39,6 @@ void pcf_nnrf_handle_nf_discover(
 
     ogs_assert(recvmsg);
     ogs_assert(xact);
-    sbi_object = xact->sbi_object;
-    ogs_assert(sbi_object);
     service_name = xact->service_name;
     ogs_assert(service_name);
     target_nf_type = ogs_sbi_service_name_to_nf_type(service_name);
@@ -68,17 +66,30 @@ void pcf_nnrf_handle_nf_discover(
         return;
     }
 
-    if (sbi_object->type == OGS_SBI_OBJ_UE_TYPE) {
+    /*
+     * If the context disappeared during discovery, leave the transaction
+     * to CLIENT_WAIT so it can reply to the original SBI stream.
+     */
+    if (xact->sbi_object_type == OGS_SBI_OBJ_UE_TYPE) {
         pcf_ue_am = pcf_ue_am_find_by_id(sbi_object_id);
-        ogs_assert(pcf_ue_am);
-    } else if (sbi_object->type == OGS_SBI_OBJ_SESS_TYPE) {
+        if (!pcf_ue_am) {
+            ogs_error("UE context [%d] has already been removed", sbi_object_id);
+            return;
+        }
+        sbi_object = &pcf_ue_am->sbi;
+    } else if (xact->sbi_object_type == OGS_SBI_OBJ_SESS_TYPE) {
         sess = pcf_sess_find_by_id(sbi_object_id);
-        ogs_assert(sess);
+        if (!sess) {
+            ogs_error("Session [%d] has already been removed", sbi_object_id);
+            return;
+        }
+        sbi_object = &sess->sbi;
         pcf_ue_sm = pcf_ue_sm_find_by_id(sess->pcf_ue_sm_id);
         ogs_assert(pcf_ue_sm);
     } else {
         ogs_fatal("(NF discover) Not implemented [%s:%d]",
-            OpenAPI_service_name_ToString(service_name), sbi_object->type);
+                OpenAPI_service_name_ToString(service_name),
+                xact->sbi_object_type);
         ogs_assert_if_reached();
     }
 
@@ -97,22 +108,28 @@ void pcf_nnrf_handle_nf_discover(
         /* If BSF is not reachable, we ignore NBSF_MANAGMENT service */
         if (service_name == OpenAPI_service_name_nbsf_management) {
             ogs_sbi_stream_t *stream = NULL;
+            ogs_pool_id_t stream_id = xact->assoc_stream_id;
 
-            ogs_assert(xact->assoc_stream_id >= OGS_MIN_POOL_ID &&
-                    xact->assoc_stream_id <= OGS_MAX_POOL_ID);
-            stream = ogs_sbi_stream_find_by_id(xact->assoc_stream_id);
+            ogs_assert(stream_id >= OGS_MIN_POOL_ID &&
+                    stream_id <= OGS_MAX_POOL_ID);
+
+            /*
+             * Remove the transaction before sending the response.
+             * Sending the response can close the stream, and closing
+             * the stream removes the transaction attached to it.
+             */
+            ogs_sbi_xact_remove(xact);
+
+            stream = ogs_sbi_stream_find_by_id(stream_id);
             if (!stream) {
                 ogs_warn("Associated SBI stream has already been removed [%d]",
-                        xact->assoc_stream_id);
-                ogs_sbi_xact_remove(xact);
+                        stream_id);
                 return;
             }
 
             /* Send Response for SM Policy Association establishment */
             ogs_expect(true ==
                     pcf_sbi_send_smpolicycontrol_create_response(sess, stream));
-
-            ogs_sbi_xact_remove(xact);
         }
         return;
     }

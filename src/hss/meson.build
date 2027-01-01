@@ -20,14 +20,12 @@ libhss_sources = files('''
     hss-fd-path.h
     hss-s6a-path.h
     hss-event.h
-    hss-timer.h
     hss-sm.h
     metrics.h
 
     hss-init.c
     hss-context.c
     hss-event.c
-    hss-timer.c
     hss-sm.c
 
     hss-s6a-path.c
@@ -42,7 +40,7 @@ libhss_sources = files('''
 libhss = static_library('hss',
     sources : libhss_sources,
     dependencies : [libmetrics_dep,
-                    libapp_dep,
+                    libruntime_dep,
                     libcrypt_dep,
                     libdbi_dep,
                     libdiameter_s6a_dep,
@@ -53,7 +51,7 @@ libhss = static_library('hss',
 libhss_dep = declare_dependency(
     link_with : libhss,
     dependencies : [libmetrics_dep,
-                    libapp_dep,
+                    libruntime_dep,
                     libcrypt_dep,
                     libdbi_dep,
                     libdiameter_s6a_dep,
@@ -65,7 +63,7 @@ hss_sources = files('''
     ../main.c
 '''.split())
 
-executable('open5gs-hssd',
+hss_exe = executable('open5gs-hssd',
     sources : hss_sources,
     c_args : '-DDEFAULT_CONFIG_FILENAME="@0@/hss.yaml"'.format(open5gs_sysconfdir),
     include_directories : srcinc,

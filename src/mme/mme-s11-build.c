@@ -18,7 +18,6 @@
  */
 
 #include "mme-context.h"
-#include "mme-dns.h"
 
 #include "mme-s11-build.h"
 
@@ -146,18 +145,13 @@ ogs_pkbuf_t *mme_s11_build_create_session_request(
         ogs_sockaddr_t *pgw_addr = NULL;
         ogs_sockaddr_t *pgw_addr6 = NULL;
 
-        /* DNS-resolved (TS 29.303) PGW address takes precedence over
-         * the statically configured PGW list */
-        pgw_addr = mme_dns_sess_pgw_addr(sess);
-        if (!pgw_addr) {
-            pgw_addr = mme_pgw_addr_find_by_apn_enb(
-                    &mme_self()->pgw_list, AF_INET, sess);
-            pgw_addr6 = mme_pgw_addr_find_by_apn_enb(
-                    &mme_self()->pgw_list, AF_INET6, sess);
-            if (!pgw_addr && !pgw_addr6) {
-                pgw_addr = mme_self()->pgw_addr;
-                pgw_addr6 = mme_self()->pgw_addr6;
-            }
+        pgw_addr = mme_pgw_addr_find_by_apn_enb(
+                &mme_self()->pgw_list, AF_INET, sess);
+        pgw_addr6 = mme_pgw_addr_find_by_apn_enb(
+                &mme_self()->pgw_list, AF_INET6, sess);
+        if (!pgw_addr && !pgw_addr6) {
+            pgw_addr = mme_self()->pgw_addr;
+            pgw_addr6 = mme_self()->pgw_addr6;
         }
 
         rv = ogs_gtp2_sockaddr_to_f_teid(
@@ -168,9 +162,14 @@ ogs_pkbuf_t *mme_s11_build_create_session_request(
         req->pgw_s5_s8_address_for_control_plane_or_pmip.len = len;
     }
 
+    len = ogs_fqdn_build(apn, sizeof(apn),
+            session->name, strlen(session->name));
+    if (len < 0) {
+        ogs_error("APN too long [%s]", session->name);
+        return NULL;
+    }
     req->access_point_name.presence = 1;
-    req->access_point_name.len = ogs_fqdn_build(
-            apn, session->name, strlen(session->name));
+    req->access_point_name.len = len;
     req->access_point_name.data = apn;
 
     req->selection_mode.presence = 1;
@@ -630,7 +629,7 @@ ogs_pkbuf_t *mme_s11_build_create_bearer_response(
         }
         rsp->bearer_contexts.s4_u_sgsn_f_teid.presence = 1;
         rsp->bearer_contexts.s4_u_sgsn_f_teid.data = &sgw_s1u_teid;
-        rsp->bearer_contexts.s4_u_sgsn_f_teid.len = OGS_GTP2_F_TEID_IPV4_LEN;
+        rsp->bearer_contexts.s4_u_sgsn_f_teid.len = len;
 
         /* Bearer Context : Cause */
         rsp->bearer_contexts.cause.presence = 1;

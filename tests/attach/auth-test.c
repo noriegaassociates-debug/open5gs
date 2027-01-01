@@ -19,13 +19,54 @@
 
 #include "test-common.h"
 
+/* The Initial UE Message selects the eNB ID for each attach attempt. */
+static void expect_emm_message(abts_case *tc,
+        ogs_socknode_t *s1ap, test_ue_t *test_ue, uint8_t message_type)
+{
+    uint32_t enb_ue_s1ap_id = test_ue->enb_ue_s1ap_id;
+    ogs_pkbuf_t *recvbuf;
+
+    recvbuf = testenb_s1ap_read(s1ap);
+    ABTS_PTR_NOTNULL(tc, recvbuf);
+    tests1ap_recv(test_ue, recvbuf);
+    ABTS_INT_EQUAL(tc, S1AP_ProcedureCode_id_downlinkNASTransport,
+            test_ue->s1ap_procedure_code);
+    ABTS_INT_EQUAL(tc, enb_ue_s1ap_id, test_ue->enb_ue_s1ap_id);
+    ABTS_INT_EQUAL(tc, message_type, test_ue->emm_message_type);
+}
+
+static void complete_s1_release(abts_case *tc,
+        ogs_socknode_t *s1ap, test_ue_t *test_ue, S1AP_CauseNas_t expected_cause)
+{
+    uint32_t enb_ue_s1ap_id = test_ue->enb_ue_s1ap_id;
+    uint32_t mme_ue_s1ap_id = test_ue->mme_ue_s1ap_id;
+    ogs_pkbuf_t *sendbuf, *recvbuf;
+
+    recvbuf = testenb_s1ap_read(s1ap);
+    ABTS_PTR_NOTNULL(tc, recvbuf);
+    tests1ap_recv(test_ue, recvbuf);
+    ABTS_INT_EQUAL(tc, S1AP_ProcedureCode_id_UEContextRelease,
+            test_ue->s1ap_procedure_code);
+    ABTS_INT_EQUAL(tc, expected_cause, test_ue->s1ap_release_nas_cause);
+    ABTS_INT_EQUAL(tc, enb_ue_s1ap_id, test_ue->enb_ue_s1ap_id);
+    ABTS_INT_EQUAL(tc, mme_ue_s1ap_id, test_ue->mme_ue_s1ap_id);
+
+    sendbuf = test_s1ap_build_ue_context_release_complete(test_ue);
+    ABTS_PTR_NOTNULL(tc, sendbuf);
+    ABTS_INT_EQUAL(tc, OGS_OK, testenb_s1ap_send(s1ap, sendbuf));
+}
+
 static void test1_func(abts_case *tc, void *data)
 {
     int rv;
+    uint8_t active_ksi;
+    uint8_t first_rand[OGS_RAND_LEN];
     ogs_socknode_t *s1ap;
     ogs_socknode_t *gtpu;
     ogs_pkbuf_t *emmbuf;
     ogs_pkbuf_t *esmbuf;
+    ogs_pkbuf_t *first_esmbuf;
+    ogs_pkbuf_t *repeated;
     ogs_pkbuf_t *sendbuf;
     ogs_pkbuf_t *recvbuf;
     ogs_s1ap_message_t message;
@@ -36,7 +77,7 @@ static void test1_func(abts_case *tc, void *data)
     test_bearer_t *bearer = NULL;
 
     uint32_t enb_ue_s1ap_id;
-    uint64_t mme_ue_s1ap_id;
+    uint32_t serving_enb_ue_s1ap_id, serving_mme_ue_s1ap_id;
 
     bson_t *doc = NULL;
 
@@ -107,9 +148,19 @@ static void test1_func(abts_case *tc, void *data)
     test_ue->attach_request_param.tmsi_status = 1;
     test_ue->attach_request_param.mobile_station_classmark_2 = 1;
     test_ue->attach_request_param.additional_update_type = 1;
-    test_ue->attach_request_param.ue_usage_setting = 1;
-    emmbuf = testemm_build_attach_request(test_ue, esmbuf, false, false);
+    /* Keep esmbuf for the second request, as the builder frees its input */
+    first_esmbuf = ogs_pkbuf_copy(esmbuf);
+    ABTS_PTR_NOTNULL(tc, first_esmbuf);
+    emmbuf = testemm_build_attach_request(test_ue, first_esmbuf, false, false);
     ABTS_PTR_NOTNULL(tc, emmbuf);
+
+    /*
+     * The second request also has the Voice domain preference and UE's
+     * usage setting IE. Nothing else differs.
+     */
+    test_ue->attach_request_param.ue_usage_setting = 1;
+    repeated = testemm_build_attach_request(test_ue, esmbuf, false, false);
+    ABTS_PTR_NOTNULL(tc, repeated);
 
     memset(&test_ue->initial_ue_param, 0, sizeof(test_ue->initial_ue_param));
     sendbuf = test_s1ap_build_initial_ue_message(
@@ -122,6 +173,30 @@ static void test1_func(abts_case *tc, void *data)
     recvbuf = testenb_s1ap_read(s1ap);
     ABTS_PTR_NOTNULL(tc, recvbuf);
     tests1ap_recv(test_ue, recvbuf);
+    ABTS_INT_EQUAL(tc, OGS_NAS_EPS_AUTHENTICATION_REQUEST,
+            test_ue->emm_message_type);
+
+    /*
+     * [Issue #5373]
+     * A different Attach Request on the same S1 connection starts
+     * authentication again with a new challenge.
+     */
+    memcpy(first_rand, test_ue->rand, OGS_RAND_LEN);
+    emmbuf = ogs_pkbuf_copy(repeated);
+    ABTS_PTR_NOTNULL(tc, emmbuf);
+    sendbuf = test_s1ap_build_uplink_nas_transport(test_ue, emmbuf);
+    ABTS_PTR_NOTNULL(tc, sendbuf);
+    rv = testenb_s1ap_send(s1ap, sendbuf);
+    ABTS_INT_EQUAL(tc, OGS_OK, rv);
+
+    expect_emm_message(tc, s1ap, test_ue, OGS_NAS_EPS_AUTHENTICATION_REQUEST);
+    ABTS_TRUE(tc, memcmp(first_rand, test_ue->rand, OGS_RAND_LEN) != 0);
+
+    /* The MME now ignores a repeat of the second request, not the first */
+    sendbuf = test_s1ap_build_uplink_nas_transport(test_ue, repeated);
+    ABTS_PTR_NOTNULL(tc, sendbuf);
+    rv = testenb_s1ap_send(s1ap, sendbuf);
+    ABTS_INT_EQUAL(tc, OGS_OK, rv);
 
     /* Send Authentication response */
     emmbuf = testemm_build_authentication_response(test_ue);
@@ -135,6 +210,11 @@ static void test1_func(abts_case *tc, void *data)
     recvbuf = testenb_s1ap_read(s1ap);
     ABTS_PTR_NOTNULL(tc, recvbuf);
     tests1ap_recv(test_ue, recvbuf);
+    ABTS_INT_EQUAL(tc, OGS_NAS_EPS_SECURITY_MODE_COMMAND,
+            test_ue->emm_message_type);
+
+    /* Preserve this active KSI across the failed authentication attempts. */
+    active_ksi = test_ue->nas.ksi;
 
     /* Send Security mode complete */
     test_ue->mobile_identity_imeisv_presence = true;
@@ -272,7 +352,10 @@ static void test1_func(abts_case *tc, void *data)
     ABTS_PTR_NOTNULL(tc, recvbuf);
     tests1ap_recv(test_ue, recvbuf);
 
-    /* Send Attach Request - No Integrity */
+    serving_enb_ue_s1ap_id = test_ue->enb_ue_s1ap_id;
+    serving_mme_ue_s1ap_id = test_ue->mme_ue_s1ap_id;
+
+    /* Send Attach Request with the same IMSI on a new S1 connection. */
     sess->pti = 1;
 
     sess->pdn_connectivity_param.eit = 1;
@@ -295,10 +378,8 @@ static void test1_func(abts_case *tc, void *data)
     rv = testenb_s1ap_send(s1ap, sendbuf);
     ABTS_INT_EQUAL(tc, OGS_OK, rv);
 
-    /* Receive Authentication request */
-    recvbuf = testenb_s1ap_read(s1ap);
-    ABTS_PTR_NOTNULL(tc, recvbuf);
-    tests1ap_recv(test_ue, recvbuf);
+    expect_emm_message(tc, s1ap, test_ue, OGS_NAS_EPS_AUTHENTICATION_REQUEST);
+    ABTS_INT_EQUAL(tc, active_ksi, test_ue->nas.ksi);
 
     /* Send Authentication failure - SYNCH failure */
     emmbuf = testemm_build_authentication_failure(
@@ -309,10 +390,8 @@ static void test1_func(abts_case *tc, void *data)
     rv = testenb_s1ap_send(s1ap, sendbuf);
     ABTS_INT_EQUAL(tc, OGS_OK, rv);
 
-    /* Receive Authentication request */
-    recvbuf = testenb_s1ap_read(s1ap);
-    ABTS_PTR_NOTNULL(tc, recvbuf);
-    tests1ap_recv(test_ue, recvbuf);
+    expect_emm_message(tc, s1ap, test_ue, OGS_NAS_EPS_AUTHENTICATION_REQUEST);
+    ABTS_INT_EQUAL(tc, active_ksi, test_ue->nas.ksi);
 
     /* Send Authentication failure - SYNCH failure */
     emmbuf = testemm_build_authentication_failure(
@@ -323,10 +402,9 @@ static void test1_func(abts_case *tc, void *data)
     rv = testenb_s1ap_send(s1ap, sendbuf);
     ABTS_INT_EQUAL(tc, OGS_OK, rv);
 
-    /* Receive Authentication reject */
-    recvbuf = testenb_s1ap_read(s1ap);
-    ABTS_PTR_NOTNULL(tc, recvbuf);
-    tests1ap_recv(test_ue, recvbuf);
+    expect_emm_message(tc, s1ap, test_ue, OGS_NAS_EPS_AUTHENTICATION_REJECT);
+    ABTS_INT_EQUAL(tc, active_ksi, test_ue->nas.ksi);
+    complete_s1_release(tc, s1ap, test_ue, S1AP_CauseNas_normal_release);
 
     /* Send Attach Request - No Integrity */
     sess->pdn_connectivity_param.eit = 1;
@@ -349,25 +427,8 @@ static void test1_func(abts_case *tc, void *data)
     rv = testenb_s1ap_send(s1ap, sendbuf);
     ABTS_INT_EQUAL(tc, OGS_OK, rv);
 
-    /* Receive OLD UE Context Release Command */
-    enb_ue_s1ap_id = test_ue->enb_ue_s1ap_id;
-
-    recvbuf = testenb_s1ap_read(s1ap);
-    ABTS_PTR_NOTNULL(tc, recvbuf);
-    tests1ap_recv(test_ue, recvbuf);
-
-    /* Send OLD UE Context Release Complete */
-    sendbuf = test_s1ap_build_ue_context_release_complete(test_ue);
-    ABTS_PTR_NOTNULL(tc, sendbuf);
-    rv = testenb_s1ap_send(s1ap, sendbuf);
-    ABTS_INT_EQUAL(tc, OGS_OK, rv);
-
-    test_ue->enb_ue_s1ap_id = enb_ue_s1ap_id;
-
-    /* Receive Authentication request */
-    recvbuf = testenb_s1ap_read(s1ap);
-    ABTS_PTR_NOTNULL(tc, recvbuf);
-    tests1ap_recv(test_ue, recvbuf);
+    expect_emm_message(tc, s1ap, test_ue, OGS_NAS_EPS_AUTHENTICATION_REQUEST);
+    ABTS_INT_EQUAL(tc, active_ksi, test_ue->nas.ksi);
 
     /* Send Authentication failure - MAC failure */
     emmbuf = testemm_build_authentication_failure(
@@ -378,10 +439,9 @@ static void test1_func(abts_case *tc, void *data)
     rv = testenb_s1ap_send(s1ap, sendbuf);
     ABTS_INT_EQUAL(tc, OGS_OK, rv);
 
-    /* Receive Authentication reject */
-    recvbuf = testenb_s1ap_read(s1ap);
-    ABTS_PTR_NOTNULL(tc, recvbuf);
-    tests1ap_recv(test_ue, recvbuf);
+    expect_emm_message(tc, s1ap, test_ue, OGS_NAS_EPS_AUTHENTICATION_REJECT);
+    ABTS_INT_EQUAL(tc, active_ksi, test_ue->nas.ksi);
+    complete_s1_release(tc, s1ap, test_ue, S1AP_CauseNas_normal_release);
 
     /*
      * --- Immediately Re-attach Test ---
@@ -435,25 +495,8 @@ static void test1_func(abts_case *tc, void *data)
     rv = testenb_s1ap_send(s1ap, sendbuf);
     ABTS_INT_EQUAL(tc, OGS_OK, rv);
 
-    /* Receive OLD UE Context Release Command */
-    enb_ue_s1ap_id = test_ue->enb_ue_s1ap_id;
-
-    recvbuf = testenb_s1ap_read(s1ap);
-    ABTS_PTR_NOTNULL(tc, recvbuf);
-    tests1ap_recv(test_ue, recvbuf);
-
-    /* Send OLD UE Context Release Complete */
-    sendbuf = test_s1ap_build_ue_context_release_complete(test_ue);
-    ABTS_PTR_NOTNULL(tc, sendbuf);
-    rv = testenb_s1ap_send(s1ap, sendbuf);
-    ABTS_INT_EQUAL(tc, OGS_OK, rv);
-
-    test_ue->enb_ue_s1ap_id = enb_ue_s1ap_id;
-
-    /* Receive Authentication Request */
-    recvbuf = testenb_s1ap_read(s1ap);
-    ABTS_PTR_NOTNULL(tc, recvbuf);
-    tests1ap_recv(test_ue, recvbuf);
+    expect_emm_message(tc, s1ap, test_ue, OGS_NAS_EPS_AUTHENTICATION_REQUEST);
+    ABTS_INT_EQUAL(tc, active_ksi, test_ue->nas.ksi);
 
     /* Send Authentication failure - MAC failure */
     emmbuf = testemm_build_authentication_failure(
@@ -464,60 +507,21 @@ static void test1_func(abts_case *tc, void *data)
     rv = testenb_s1ap_send(s1ap, sendbuf);
     ABTS_INT_EQUAL(tc, OGS_OK, rv);
 
-    /* Receive Authentication reject */
-    recvbuf = testenb_s1ap_read(s1ap);
-    ABTS_PTR_NOTNULL(tc, recvbuf);
-    tests1ap_recv(test_ue, recvbuf);
+    expect_emm_message(tc, s1ap, test_ue, OGS_NAS_EPS_AUTHENTICATION_REJECT);
+    ABTS_INT_EQUAL(tc, active_ksi, test_ue->nas.ksi);
+    complete_s1_release(tc, s1ap, test_ue, S1AP_CauseNas_normal_release);
 
-    /* Send Detach Request */
-    emmbuf = testemm_build_detach_request(test_ue, 1, true, false);
+    /* Switch off on the original S1 connection after the failed attempts. */
+    test_ue->enb_ue_s1ap_id = serving_enb_ue_s1ap_id;
+    test_ue->mme_ue_s1ap_id = serving_mme_ue_s1ap_id;
+    emmbuf = testemm_build_detach_request(test_ue, true, true, false);
     ABTS_PTR_NOTNULL(tc, emmbuf);
-    sendbuf = test_s1ap_build_initial_ue_message(
-            test_ue, emmbuf, S1AP_RRC_Establishment_Cause_mo_Signalling, true);
+    sendbuf = test_s1ap_build_uplink_nas_transport(test_ue, emmbuf);
     ABTS_PTR_NOTNULL(tc, sendbuf);
     rv = testenb_s1ap_send(s1ap, sendbuf);
     ABTS_INT_EQUAL(tc, OGS_OK, rv);
 
-    /* Receive OLD UE Context Release Command */
-    enb_ue_s1ap_id = test_ue->enb_ue_s1ap_id;
-
-    recvbuf = testenb_s1ap_read(s1ap);
-    ABTS_PTR_NOTNULL(tc, recvbuf);
-    tests1ap_recv(test_ue, recvbuf);
-
-    /* Send OLD UE Context Release Complete */
-    sendbuf = test_s1ap_build_ue_context_release_complete(test_ue);
-    ABTS_PTR_NOTNULL(tc, sendbuf);
-    rv = testenb_s1ap_send(s1ap, sendbuf);
-    ABTS_INT_EQUAL(tc, OGS_OK, rv);
-
-    test_ue->enb_ue_s1ap_id = enb_ue_s1ap_id;
-
-    /* Receive OLD UE Context Release Command */
-    enb_ue_s1ap_id = test_ue->enb_ue_s1ap_id;
-
-    recvbuf = testenb_s1ap_read(s1ap);
-    ABTS_PTR_NOTNULL(tc, recvbuf);
-    tests1ap_recv(test_ue, recvbuf);
-
-    /* Send OLD UE Context Release Complete */
-    sendbuf = test_s1ap_build_ue_context_release_complete(test_ue);
-    ABTS_PTR_NOTNULL(tc, sendbuf);
-    rv = testenb_s1ap_send(s1ap, sendbuf);
-    ABTS_INT_EQUAL(tc, OGS_OK, rv);
-
-    test_ue->enb_ue_s1ap_id = enb_ue_s1ap_id;
-
-    /* Receive UE Context Release Command */
-    recvbuf = testenb_s1ap_read(s1ap);
-    ABTS_PTR_NOTNULL(tc, recvbuf);
-    tests1ap_recv(test_ue, recvbuf);
-
-    /* Send UE Context Release Complete */
-    sendbuf = test_s1ap_build_ue_context_release_complete(test_ue);
-    ABTS_PTR_NOTNULL(tc, sendbuf);
-    rv = testenb_s1ap_send(s1ap, sendbuf);
-    ABTS_INT_EQUAL(tc, OGS_OK, rv);
+    complete_s1_release(tc, s1ap, test_ue, S1AP_CauseNas_detach);
 
     ogs_msleep(300);
 

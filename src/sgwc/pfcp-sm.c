@@ -35,7 +35,7 @@ void sgwc_pfcp_state_initial(ogs_fsm_t *s, sgwc_event_t *e)
     node = e->pfcp_node;
     ogs_assert(node);
 
-    node->t_no_heartbeat = ogs_timer_add(ogs_app()->timer_mgr,
+    node->t_no_heartbeat = ogs_timer_add(ogs_runtime()->timer_mgr,
             sgwc_timer_pfcp_no_heartbeat, node);
     ogs_assert(node->t_no_heartbeat);
 
@@ -198,6 +198,22 @@ void sgwc_pfcp_state_associated(ogs_fsm_t *s, sgwc_event_t *e)
              * locally stored in xact when sending the original request: */
             sess = sgwc_sess_find_by_seid(xact->local_seid);
         }
+        /*
+         * A session belongs to the PFCP node it was established with.
+         * A request for that SEID from any other node is treated
+         * as if the session did not exist, so the handlers reply
+         * with Session context not found (Cause 65).
+         */
+        if (sess && sess->pfcp_node != node) {
+            ogs_error("PFCP-Node mismatch: SGWC-SEID[0x%lx] type [%d] from %s",
+                    (long)message->h.seid, message->h.type,
+                    ogs_sockaddr_to_string_static(node->addr_list));
+            if (sess->pfcp_node)
+                ogs_error("    owner %s",
+                        ogs_sockaddr_to_string_static(
+                            sess->pfcp_node->addr_list));
+            sess = NULL;
+        }
 
         switch (message->h.type) {
         case OGS_PFCP_HEARTBEAT_REQUEST_TYPE:
@@ -273,19 +289,87 @@ void sgwc_pfcp_state_associated(ogs_fsm_t *s, sgwc_event_t *e)
             if ((xact->create_flags &
                         OGS_PFCP_CREATE_RESTORATION_INDICATION)) {
                 ogs_pfcp_session_establishment_response_t *rsp = NULL;
-                ogs_pfcp_f_seid_t *up_f_seid = NULL;
+                ogs_pfcp_f_seid_t up_f_seid;
+                ogs_pool_id_t sess_id;
+                uint64_t local_seid;
+
+                /* Commit releases the transaction. Keep what is needed
+                 * below to identify the session. */
+                sess_id = OGS_POINTER_TO_UINT(xact->data);
+                local_seid = xact->local_seid;
+
+                /* The restoration request is a local transaction: the
+                 * response ends it. Its response timer has already been
+                 * stopped, so without this commit every restored session
+                 * keeps its transaction after each SGW-U restart, whether
+                 * the response is accepted or dropped below. */
+                ogs_pfcp_xact_commit(xact);
+
+                /*
+                 * Issue #5362
+                 *
+                 * The session can be removed while the SGW-U still has to
+                 * answer the restoration request. For example, a Create
+                 * Session Request that reuses the EBI removes the old
+                 * session at once, and a Session Deletion Response can
+                 * arrive before the restoration response.
+                 *
+                 * A new session may also have reused the SEID of the removed
+                 * one. Compare the session ID saved in the transaction, so
+                 * that a late response cannot overwrite the SGW-U SEID of
+                 * that new session.
+                 *
+                 * There is nothing left to restore, so drop the response.
+                 *
+                 * Clang scan-build SA also reported a NULL pointer
+                 * dereference here: sess=NULL if both message->h.seid=0
+                 * and xact->local_seid=0. The check below covers that
+                 * case as well.
+                 */
+                if (!sess || sess->id != sess_id) {
+                    ogs_error("No matching session for PFCP restoration "
+                            "response [ID:%d, SGWC-SEID:0x%llx] from %s",
+                            sess_id, (unsigned long long)local_seid,
+                            ogs_sockaddr_to_string_static(node->addr_list));
+                    break;
+                }
 
                 rsp = &message->pfcp_session_establishment_response;
+
+                /*
+                 * TS 29.244 7.5.3: Cause is mandatory, and the UP F-SEID is
+                 * present only if the SGW-U accepted the request. Check the
+                 * Cause first, so that a rejection is logged with its real
+                 * reason instead of as a missing UP F-SEID.
+                 *
+                 * On failure the session is kept with its old SGW-U SEID, as
+                 * before. It is not released here.
+                 */
+                if (rsp->cause.presence == 0) {
+                    ogs_error("No Cause in PFCP restoration response "
+                            "[ID:%d, SGWC-SEID:0x%llx] from %s",
+                            sess_id, (unsigned long long)local_seid,
+                            ogs_sockaddr_to_string_static(node->addr_list));
+                    break;
+                }
+                if (rsp->cause.u8 != OGS_PFCP_CAUSE_REQUEST_ACCEPTED) {
+                    ogs_error("PFCP session restoration rejected [Cause:%d, "
+                            "ID:%d, SGWC-SEID:0x%llx] from %s",
+                            rsp->cause.u8, sess_id,
+                            (unsigned long long)local_seid,
+                            ogs_sockaddr_to_string_static(node->addr_list));
+                    break;
+                }
                 if (rsp->up_f_seid.presence == 0) {
                     ogs_error("No UP F-SEID");
                     break;
                 }
-                up_f_seid = rsp->up_f_seid.data;
-                ogs_assert(up_f_seid);
-                /* Clang scan-build SA: NULL pointer dereference: sess=NULL if both message->h.seid=0 and
-                 * xact->local_seid=0. */
-                ogs_assert(sess);
-                sess->sgwu_sxa_seid = be64toh(up_f_seid->seid);
+                if (ogs_pfcp_parse_f_seid(
+                            &up_f_seid, &rsp->up_f_seid) == 0) {
+                    ogs_error("Invalid UP F-SEID");
+                    break;
+                }
+                sess->sgwu_sxa_seid = up_f_seid.seid;
             } else {
                 sgwc_sxa_handle_session_establishment_response(
                     sess, xact, e->gtp_message,
@@ -407,7 +491,7 @@ static void node_timeout(ogs_pfcp_xact_t *xact, void *data)
         e = sgwc_event_new(SGWC_EVT_SXA_NO_HEARTBEAT);
         e->pfcp_node = data;
 
-        rv = ogs_queue_push(ogs_app()->queue, e);
+        rv = ogs_queue_push(ogs_runtime()->queue, e);
         if (rv != OGS_OK) {
             ogs_error("ogs_queue_push() failed:%d", (int)rv);
             sgwc_event_free(e);

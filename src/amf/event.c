@@ -66,6 +66,10 @@ const char *amf_event_get_name(amf_event_t *e)
         return "AMF_EVENT_5GMM_MESSAGE";
     case AMF_EVENT_5GMM_TIMER:
         return "AMF_EVENT_5GMM_TIMER";
+    case AMF_EVENT_5GMM_AUTH_FAILURE_REPORT_TIMEOUT:
+        return "AMF_EVENT_5GMM_AUTH_FAILURE_REPORT_TIMEOUT";
+    case AMF_EVENT_5GMM_EIR_FAILURE:
+        return "AMF_EVENT_5GMM_EIR_FAILURE";
     case AMF_EVENT_5GSM_MESSAGE:
         return "AMF_EVENT_5GSM_MESSAGE";
     case AMF_EVENT_5GSM_TIMER:
@@ -100,7 +104,7 @@ void amf_sctp_event_push(int id,
     e->ngap.max_num_of_istreams = max_num_of_istreams;
     e->ngap.max_num_of_ostreams = max_num_of_ostreams;
 
-    rv = ogs_queue_push(ogs_app()->queue, e);
+    rv = ogs_queue_push(ogs_runtime()->queue, e);
     if (rv != OGS_OK) {
         ogs_error("ogs_queue_push() failed:%d", (int)rv);
         ogs_free(e->ngap.addr);
@@ -110,7 +114,7 @@ void amf_sctp_event_push(int id,
     }
 #if HAVE_USRSCTP
     else {
-        ogs_pollset_notify(ogs_app()->pollset);
+        ogs_pollset_notify(ogs_runtime()->pollset);
     }
 #endif
 }

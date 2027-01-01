@@ -45,10 +45,13 @@ $ sudo systemctl enable mongod (ensure to automatically start it on system boot)
 ### Setting up TUN device (not persistent after rebooting)
 ---
 
-Create the TUN device with the interface name `ogstun`.
+Create `ogstun` from the account that will run the UPF or tests. On Linux
+kernels that restrict access to ownerless TUN devices, this lets the UPF
+attach without `CAP_NET_ADMIN`. The shell expands `$(id -u)` before `sudo`
+runs the command.
 
 ```bash
-$ sudo ip tuntap add name ogstun mode tun
+$ sudo ip tuntap add name ogstun mode tun user "$(id -u)"
 $ sudo ip addr add 10.45.0.1/16 dev ogstun
 $ sudo ip addr add 2001:db8:cafe::1/48 dev ogstun
 $ sudo ip link set ogstun up
@@ -64,7 +67,7 @@ $ sudo ip link set ogstun up
 Install the common dependencies for building the source code.
 
 ```bash
-$ sudo apt install python3-pip python3-setuptools python3-wheel ninja-build build-essential flex bison git cmake libsctp-dev libc-ares-dev libgnutls28-dev libgcrypt-dev libssl-dev libmongoc-dev libbson-dev libyaml-dev libnghttp2-dev libmicrohttpd-dev libcurl4-gnutls-dev libnghttp2-dev libtins-dev libtalloc-dev meson
+$ sudo apt install python3-pip python3-setuptools python3-wheel ninja-build build-essential flex bison git cmake libsctp-dev libgnutls28-dev libgcrypt-dev libssl-dev libmongoc-dev libbson-dev libyaml-dev libnghttp2-dev libmicrohttpd-dev libcurl4-gnutls-dev libnghttp2-dev libtins-dev libtalloc-dev meson
 ```
 
 Install libidn-dev or libidn11-dev depending on your system

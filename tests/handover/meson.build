@@ -28,4 +28,9 @@ testapp_handover_exe = executable('handover',
     c_args : testunit_core_cc_flags,
     dependencies : libtestapp_dep)
 
-test('handover', testapp_handover_exe, is_parallel : false, suite: 'app')
+integration_tests += [
+    ['handover-epc', testapp_handover_exe, ['epc-x2-test', 'epc-s1-test'],
+        ['handover', 'epc'], test_app_runtime],
+    ['handover-5gc', testapp_handover_exe, ['5gc-xn-test', '5gc-n2-test'],
+        ['handover', '5gc'], test_app_runtime],
+]

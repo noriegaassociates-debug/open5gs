@@ -19,6 +19,43 @@
 
 #include "ogs-gtp.h"
 
+/* 8.4 Cause */
+
+/*
+ * Return OGS_GTP2_CAUSE_UNDEFINED_VALUE (0) if there is no Cause.
+ *
+ * The value 0 is reserved, and a received Cause with it is invalid
+ * (TS 29.274 Table 8.4-1). The caller handles both cases in the same way.
+ */
+uint8_t ogs_gtp2_cause_value(ogs_gtp2_tlv_cause_t *octet)
+{
+    ogs_gtp2_cause_t *cause = NULL;
+
+    ogs_assert(octet);
+
+    if (!octet->presence)
+        return OGS_GTP2_CAUSE_UNDEFINED_VALUE;
+
+    cause = octet->data;
+    ogs_assert(cause);
+
+    return cause->value;
+}
+
+/* Whether the session Cause of Create Session Response accepts the session */
+bool ogs_gtp2_create_session_is_accepted(uint8_t cause_value)
+{
+    switch (cause_value) {
+    case OGS_GTP2_CAUSE_REQUEST_ACCEPTED:
+    case OGS_GTP2_CAUSE_REQUEST_ACCEPTED_PARTIALLY:
+    case OGS_GTP2_CAUSE_NEW_PDN_TYPE_DUE_TO_NETWORK_PREFERENCE:
+    case OGS_GTP2_CAUSE_NEW_PDN_TYPE_DUE_TO_SINGLE_ADDRESS_BEARER_ONLY:
+        return true;
+    default:
+        return false;
+    }
+}
+
 /* 8.13 Protocol Configuration Options (PCO)
  * 10.5.6.3 Protocol configuration options in 3GPP TS 24.008 */
 
@@ -471,6 +508,15 @@ int16_t ogs_gtp2_parse_tft(ogs_gtp2_tft_t *tft, ogs_tlv_octet_t *octet)
                     (unsigned char *)octet->data+size+len,
                     sizeof(tft->pf[i].content.component[j].ipv6.prefixlen));
                 len += sizeof(tft->pf[i].content.component[j].ipv6.prefixlen);
+
+                if (tft->pf[i].content.component[j].ipv6.prefixlen >
+                        OGS_IPV6_128_PREFIX_LEN) {
+                    ogs_error("TFT: pf[%d].component[%d]."
+                            "ipv6.prefixlen[%d] > %d", i, j,
+                            tft->pf[i].content.component[j].ipv6.prefixlen,
+                            OGS_IPV6_128_PREFIX_LEN);
+                    return size;
+                }
                 break;
             case OGS_PACKET_FILTER_IPV6_LOCAL_ADDRESS_TYPE:
             case OGS_PACKET_FILTER_IPV6_REMOTE_ADDRESS_TYPE:
@@ -763,6 +809,11 @@ int16_t ogs_gtp2_parse_uli(ogs_gtp2_uli_t *uli, ogs_tlv_octet_t *octet)
 
     memset(uli, 0, sizeof(ogs_gtp2_uli_t));
 
+    if (octet->len < 1) {
+        ogs_error("ULI IE too short [%u]", octet->len);
+        return 0;
+    }
+
     uli->flags = source->flags;
     size++;
 
@@ -933,6 +984,44 @@ int16_t ogs_gtp2_build_uli(
     octet->len = size;
 
     return octet->len;
+}
+
+/* 8.22 Fully Qualified TEID (F-TEID) */
+
+/*
+ * F-TEID is decoded as OGS_TLV_VAR_STR, so the IE length is whatever the
+ * peer sent. Check that the value holds the TEID and every address
+ * announced by the V4/V6 flags before it is used as ogs_gtp2_f_teid_t.
+ */
+int ogs_gtp2_f_teid_check(ogs_gtp2_tlv_f_teid_t *octet)
+{
+    ogs_gtp2_f_teid_t *f_teid = NULL;
+    uint32_t len = OGS_GTP2_F_TEID_HDR_LEN;
+
+    ogs_assert(octet);
+
+    if (!octet->presence || !octet->data || !octet->len) {
+        ogs_error("No F-TEID");
+        return OGS_ERROR;
+    }
+
+    f_teid = octet->data;
+    if (!f_teid->ipv4 && !f_teid->ipv6) {
+        ogs_error("No IPv4 or IPv6 in F-TEID");
+        return OGS_ERROR;
+    }
+
+    if (f_teid->ipv4)
+        len += OGS_IPV4_LEN;
+    if (f_teid->ipv6)
+        len += OGS_IPV6_LEN;
+
+    if (octet->len < len) {
+        ogs_error("Invalid F-TEID length [%d < %d]", octet->len, len);
+        return OGS_ERROR;
+    }
+
+    return OGS_OK;
 }
 
 int16_t ogs_gtp2_parse_node_identifier(

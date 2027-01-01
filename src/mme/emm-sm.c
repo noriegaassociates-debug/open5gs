@@ -22,6 +22,7 @@
 #include "s1ap-handler.h"
 #include "mme-gn-handler.h"
 #include "mme-fd-path.h"
+#include "mme-s13-handler.h"
 #include "emm-handler.h"
 #include "emm-build.h"
 #include "esm-handler.h"
@@ -36,24 +37,6 @@
 
 #undef OGS_LOG_DOMAIN
 #define OGS_LOG_DOMAIN __emm_log_domain
-
-#define MME_RESTORE_CONTEXT_ON_FAILURE(mme_ue, s) do {                  \
-    if ((mme_ue)->can_restore_context) {                                \
-        /* Restore context if allowed */                                \
-        mme_ue_restore_memento((mme_ue), &((mme_ue)->memento));         \
-        (mme_ue)->security_context_available = 1;                       \
-        (mme_ue)->mac_failed = 0;                                       \
-        if (!OGS_FSM_CHECK(&mme_ue->sm, emm_state_registered))          \
-            OGS_FSM_TRAN((s), &emm_state_registered);                   \
-        ogs_warn("[%s] Failure in transaction; restoring context and "  \
-                 "transitioning to REGISTERED.", (mme_ue)->imsi_bcd);   \
-    } else {                                                            \
-        /* Transition to exception state if not allowed */              \
-        OGS_FSM_TRAN((s), &emm_state_exception);                        \
-        ogs_warn("[%s] Failure in transaction; no context "             \
-                 "restoration.", (mme_ue)->imsi_bcd);                   \
-    }                                                                   \
-} while (0)
 
 typedef enum {
     EMM_COMMON_STATE_DEREGISTERED,
@@ -94,6 +77,7 @@ void emm_state_de_registered(ogs_fsm_t *s, mme_event_t *e)
 
     switch (e->id) {
     case OGS_FSM_ENTRY_SIG:
+        mme_ue_unpublish_next_guti(mme_ue);
         CLEAR_SERVICE_INDICATOR(mme_ue);
         CLEAR_MME_UE_ALL_TIMERS(mme_ue);
         break;
@@ -284,7 +268,7 @@ void emm_state_registered(ogs_fsm_t *s, mme_event_t *e)
              */
             mme_ue->detach_type = MME_DETACH_TYPE_MME_IMPLICIT;
             if (MME_CURRENT_P_TMSI_IS_AVAILABLE(mme_ue)) {
-                ogs_assert(OGS_OK == sgsap_send_detach_indication(mme_ue));
+                ogs_expect(OGS_OK == sgsap_send_detach_indication(mme_ue));
             } else {
                 mme_send_delete_session_or_detach(
                         enb_ue_find_by_id(mme_ue->enb_ue_id), mme_ue);
@@ -321,6 +305,7 @@ static void common_register_state(ogs_fsm_t *s, mme_event_t *e,
     int r, rv, xact_count = 0;
 
     mme_ue_t *mme_ue = NULL;
+    mme_ue_t *imsi_owner = NULL;
     enb_ue_t *enb_ue = NULL;
     mme_sgsn_t *sgsn = NULL;
     ogs_nas_eps_message_t *message = NULL;
@@ -437,8 +422,11 @@ static void common_register_state(ogs_fsm_t *s, mme_event_t *e,
             CLEAR_S1_CONTEXT(mme_ue);
 
             r = s1ap_send_initial_context_setup_request(mme_ue);
-            ogs_expect(r == OGS_OK);
-            ogs_assert(r != OGS_ERROR);
+            if (r != OGS_OK) {
+                ogs_error("[%s] Cannot send Initial Context Setup Request "
+                        "for Service Request", mme_ue->imsi_bcd);
+                break;
+            }
             OGS_FSM_TRAN(s, &emm_state_registered);
             break;
         }
@@ -452,6 +440,18 @@ static void common_register_state(ogs_fsm_t *s, mme_event_t *e,
                 ogs_expect(r == OGS_OK);
                 ogs_assert(r != OGS_ERROR);
                 MME_RESTORE_CONTEXT_ON_FAILURE(mme_ue, s);
+                break;
+            }
+
+            /*
+             * TS 24.301 5.4.4.2: the MME sends IDENTITY REQUEST only for a
+             * UE whose IMSI it does not have.  A response from a UE whose
+             * IMSI is known answers no request (7.4); ignore it instead of
+             * relabelling this context with the IMSI in the message.
+             */
+            if (MME_UE_HAVE_IMSI(mme_ue)) {
+                ogs_error("[%s] Unexpected Identity response",
+                        mme_ue->imsi_bcd);
                 break;
             }
 
@@ -472,19 +472,39 @@ static void common_register_state(ogs_fsm_t *s, mme_event_t *e,
                 break;
             }
 
-            mme_gtp_send_delete_all_sessions(enb_ue, mme_ue,
-                    OGS_GTP_DELETE_SEND_AUTHENTICATION_REQUEST);
-
-            if (!MME_SESSION_RELEASE_PENDING(mme_ue) &&
-                mme_ue_xact_count(mme_ue, OGS_GTP_LOCAL_ORIGINATOR) ==
-                    xact_count) {
-                mme_s6a_send_air(enb_ue, mme_ue, NULL);
+            /* An Attach with an unknown GUTI may first reveal the IMSI
+             * here. Apply the same rule before starting another AIR. */
+            imsi_owner = mme_ue_find_by_imsi(mme_ue->imsi, mme_ue->imsi_len);
+            if (imsi_owner && imsi_owner != mme_ue &&
+                OGS_FSM_CHECK(&imsi_owner->sm, emm_state_authentication) &&
+                ECM_CONNECTED(imsi_owner)) {
+                ogs_warn("[UE:%d] Stop Attach after Identity Response "
+                        "while UE [%d] is authenticating on another connection",
+                        mme_ue->id, imsi_owner->id);
+                MME_RESTORE_CONTEXT_ON_FAILURE(mme_ue, s);
+                break;
             }
+
+            mme_s6a_send_air(enb_ue, mme_ue, NULL);
 
             OGS_FSM_TRAN(s, &emm_state_authentication);
             break;
 
         case OGS_NAS_EPS_ATTACH_REQUEST:
+            /*
+             * TS 24.301 4.4.4.3: once the secure exchange of NAS messages is
+             * established on the connection, discard one in an Uplink NAS
+             * Transport that is not integrity protected or that fails the
+             * integrity check, as DETACH REQUEST below.
+             */
+            if (mme_ue->integrity_verified &&
+                e->s1ap_code == S1AP_ProcedureCode_id_uplinkNASTransport &&
+                (!h.integrity_protected || !SECURITY_CONTEXT_IS_VALID(mme_ue))) {
+                ogs_warn("[%s] Discard unverified Attach request",
+                        mme_ue->imsi_bcd);
+                break;
+            }
+
             ogs_info("[%s] Attach request", mme_ue->imsi_bcd);
             rv = emm_handle_attach_request(
                     enb_ue, mme_ue, &message->emm.attach_request, e->pkbuf);
@@ -503,6 +523,7 @@ static void common_register_state(ogs_fsm_t *s, mme_event_t *e,
             }
 
             if (h.integrity_protected && SECURITY_CONTEXT_IS_VALID(mme_ue)) {
+                mme_ue->can_restore_context = false;
                 /*
                  * If the OLD ENB_UE is being maintained in MME-UE Context,
                  * it deletes the S1 Context after exchanging
@@ -513,9 +534,17 @@ static void common_register_state(ogs_fsm_t *s, mme_event_t *e,
                 mme_gtp_send_delete_all_sessions(enb_ue, mme_ue,
                     OGS_GTP_DELETE_HANDLE_PDN_CONNECTIVITY_REQUEST);
 
-                if (!MME_SESSION_RELEASE_PENDING(mme_ue) &&
-                    mme_ue_xact_count(mme_ue, OGS_GTP_LOCAL_ORIGINATOR) ==
+                if (mme_ue_xact_count(mme_ue, OGS_GTP_LOCAL_ORIGINATOR) !=
                         xact_count) {
+                    /*
+                     * Hold other NAS messages until the old sessions are
+                     * deleted, as for an authenticated Attach. Otherwise
+                     * a Detach Request deletes the same sessions again and
+                     * the Detach waits for a response that finds no
+                     * session (#5331).
+                     */
+                    mme_ue->attach_session_delete_pending = true;
+                } else if (!MME_SESSION_RELEASE_PENDING(mme_ue)) {
                     rv = nas_eps_send_emm_to_esm(mme_ue,
                             &mme_ue->pdn_connectivity_request);
                     if (rv != OGS_OK) {
@@ -533,14 +562,7 @@ static void common_register_state(ogs_fsm_t *s, mme_event_t *e,
                 OGS_FSM_TRAN(s, &emm_state_initial_context_setup);
 
             } else {
-                mme_gtp_send_delete_all_sessions(enb_ue, mme_ue,
-                    OGS_GTP_DELETE_SEND_AUTHENTICATION_REQUEST);
-
-                if (!MME_SESSION_RELEASE_PENDING(mme_ue) &&
-                    mme_ue_xact_count(mme_ue, OGS_GTP_LOCAL_ORIGINATOR) ==
-                        xact_count) {
-                    mme_s6a_send_air(enb_ue, mme_ue, NULL);
-                }
+                mme_s6a_send_air(enb_ue, mme_ue, NULL);
 
                 OGS_FSM_TRAN(s, &emm_state_authentication);
 
@@ -548,6 +570,15 @@ static void common_register_state(ogs_fsm_t *s, mme_event_t *e,
             break;
 
         case OGS_NAS_EPS_TRACKING_AREA_UPDATE_REQUEST:
+            /* TS 24.301 4.4.4.3: discard it, as ATTACH REQUEST above */
+            if (mme_ue->integrity_verified &&
+                e->s1ap_code == S1AP_ProcedureCode_id_uplinkNASTransport &&
+                (!h.integrity_protected || !SECURITY_CONTEXT_IS_VALID(mme_ue))) {
+                ogs_warn("[%s] Discard unverified Tracking area update request",
+                        mme_ue->imsi_bcd);
+                break;
+            }
+
             ogs_info("[%s] Tracking area update request", mme_ue->imsi_bcd);
             rv = emm_handle_tau_request(enb_ue, mme_ue,
                     &message->emm.tracking_area_update_request, e->pkbuf);
@@ -559,7 +590,7 @@ static void common_register_state(ogs_fsm_t *s, mme_event_t *e,
 
             if (emm_tau_request_ue_comes_from_gb_or_iu(&message->emm.tracking_area_update_request)) {
                 ogs_info("TAU request : UE comes from SGSN, attempt retrieving context");
-                guti_to_rai_ptmsi(&mme_ue->next.guti, &rai, NULL);
+                guti_to_rai_ptmsi(&mme_ue->old_guti, &rai, NULL);
                 sgsn = mme_sgsn_find_by_routing_address(&rai, 0xffff);
                 if (!sgsn) {
                     ogs_plmn_id_t plmn_id;
@@ -706,15 +737,9 @@ static void common_register_state(ogs_fsm_t *s, mme_event_t *e,
 
             /* Update CSMAP from Tracking area update request */
             mme_ue->csmap = mme_csmap_find_by_tai(&mme_ue->tai);
-            if (mme_ue->csmap &&
-                mme_ue->network_access_mode ==
-                    OGS_NETWORK_ACCESS_MODE_PACKET_AND_CIRCUIT &&
-                (mme_ue->nas_eps.update.value ==
-                 OGS_NAS_EPS_UPDATE_TYPE_COMBINED_TA_LA_UPDATING ||
-                 mme_ue->nas_eps.update.value ==
-                 OGS_NAS_EPS_UPDATE_TYPE_COMBINED_TA_LA_UPDATING_WITH_IMSI_ATTACH)) {
+            if (mme_ue_needs_location_update(mme_ue)) {
 
-                ogs_assert(OGS_OK ==
+                ogs_expect(OGS_OK ==
                     sgsap_send_location_update_request(mme_ue));
 
             } else {
@@ -756,9 +781,11 @@ static void common_register_state(ogs_fsm_t *s, mme_event_t *e,
                 }
             }
 
+            /*
+             * A TAU aborted on T3450 expiry leaves its GUTI pending.
+             * The TAU Accept offers it again, so wait for TAU Complete.
+             */
             if (MME_NEXT_GUTI_IS_AVAILABLE(mme_ue)) {
-                ogs_fatal("MME does not create new GUTI");
-                ogs_assert_if_reached();
                 OGS_FSM_TRAN(s, &emm_state_initial_context_setup);
             } else {
                 OGS_FSM_TRAN(s, &emm_state_registered);
@@ -766,6 +793,19 @@ static void common_register_state(ogs_fsm_t *s, mme_event_t *e,
             break;
 
         case OGS_NAS_EPS_EXTENDED_SERVICE_REQUEST:
+            /*
+             * TS 24.301 4.4.4.3: an EXTENDED SERVICE REQUEST is processed
+             * only if integrity protected. Discard an unverified one in an
+             * Uplink NAS Transport, as ATTACH REQUEST above; as an initial
+             * message, it is rejected below as one that fails the check.
+             */
+            if (e->s1ap_code == S1AP_ProcedureCode_id_uplinkNASTransport &&
+                (!h.integrity_protected || !SECURITY_CONTEXT_IS_VALID(mme_ue))) {
+                ogs_warn("[%s] Discard unverified Extended service request",
+                        mme_ue->imsi_bcd);
+                break;
+            }
+
             ogs_info("[%s] Extended service request", mme_ue->imsi_bcd);
 
             rv = emm_handle_extended_service_request(
@@ -796,10 +836,29 @@ static void common_register_state(ogs_fsm_t *s, mme_event_t *e,
                 break;
             }
 
-            if (!SECURITY_CONTEXT_IS_VALID(mme_ue)) {
+            if (!h.integrity_protected || !SECURITY_CONTEXT_IS_VALID(mme_ue)) {
                 ogs_error("No Security Context : IMSI[%s]", mme_ue->imsi_bcd);
                 r = nas_eps_send_service_reject(enb_ue, mme_ue,
                     OGS_NAS_EMM_CAUSE_UE_IDENTITY_CANNOT_BE_DERIVED_BY_THE_NETWORK);
+                ogs_expect(r == OGS_OK);
+                ogs_assert(r != OGS_ERROR);
+                MME_RESTORE_CONTEXT_ON_FAILURE(mme_ue, s);
+                break;
+            }
+
+            /*
+             * An Extended Service Request for CS fallback needs an active
+             * EPS bearer: the idle branch below builds an
+             * INITIAL CONTEXT SETUP REQUEST, whose mandatory E-RAB list is
+             * empty when every bearer is inactive (for example after the UE
+             * rejected the default bearer activation in ATTACH COMPLETE).
+             * As with Service Request and TAU, reject this case before
+             * starting CS fallback.
+             */
+            if (!ACTIVE_EPS_BEARERS_IS_AVAIABLE(mme_ue)) {
+                ogs_error("No active EPS bearers : IMSI[%s]", mme_ue->imsi_bcd);
+                r = nas_eps_send_service_reject(enb_ue, mme_ue,
+                        OGS_NAS_EMM_CAUSE_NO_EPS_BEARER_CONTEXT_ACTIVATED);
                 ogs_expect(r == OGS_OK);
                 ogs_assert(r != OGS_ERROR);
                 MME_RESTORE_CONTEXT_ON_FAILURE(mme_ue, s);
@@ -822,10 +881,8 @@ static void common_register_state(ogs_fsm_t *s, mme_event_t *e,
                         OGS_NAS_EMM_CAUSE_UE_IDENTITY_CANNOT_BE_DERIVED_BY_THE_NETWORK);
                     ogs_expect(r == OGS_OK);
                     ogs_assert(r != OGS_ERROR);
-                    enb_ue->relcause.group = S1AP_Cause_PR_nas;
-                    enb_ue->relcause.cause = S1AP_CauseNas_normal_release;
-                    mme_send_release_access_bearer_or_ue_context_release(
-                            enb_ue);
+                    mme_enter_idle_and_send_release_command(enb_ue,
+                            S1AP_Cause_PR_nas, S1AP_CauseNas_normal_release);
                     break;
                 }
 
@@ -835,13 +892,13 @@ static void common_register_state(ogs_fsm_t *s, mme_event_t *e,
                     OGS_NAS_SERVICE_TYPE_CS_FALLBACK_EMERGENCY_CALL_FROM_UE) {
                     ogs_debug("    MO-CSFB-INDICATION[%d]",
                             mme_ue->nas_eps.service.value);
-                    ogs_assert(OGS_OK ==
+                    ogs_expect(OGS_OK ==
                         sgsap_send_mo_csfb_indication(mme_ue));
                 } else if (mme_ue->nas_eps.service.value ==
                         OGS_NAS_SERVICE_TYPE_CS_FALLBACK_TO_UE) {
                     ogs_debug("    SERVICE_REQUEST[%d]",
                             mme_ue->nas_eps.service.value);
-                    ogs_assert(OGS_OK ==
+                    ogs_expect(OGS_OK ==
                         sgsap_send_service_request(mme_ue, SGSAP_EMM_IDLE_MODE)
                     );
                 } else {
@@ -856,8 +913,9 @@ static void common_register_state(ogs_fsm_t *s, mme_event_t *e,
                 }
 
                 r = s1ap_send_initial_context_setup_request(mme_ue);
-                ogs_expect(r == OGS_OK);
-                ogs_assert(r != OGS_ERROR);
+                if (r != OGS_OK)
+                    ogs_error("[%s] Cannot send Initial Context Setup Request "
+                            "for Extended Service Request", mme_ue->imsi_bcd);
 
             } else if (e->s1ap_code ==
                     S1AP_ProcedureCode_id_uplinkNASTransport) {
@@ -878,13 +936,13 @@ static void common_register_state(ogs_fsm_t *s, mme_event_t *e,
                     OGS_NAS_SERVICE_TYPE_CS_FALLBACK_EMERGENCY_CALL_FROM_UE) {
                     ogs_debug("    MO-CSFB-INDICATION[%d]",
                             mme_ue->nas_eps.service.value);
-                    ogs_assert(OGS_OK ==
+                    ogs_expect(OGS_OK ==
                         sgsap_send_mo_csfb_indication(mme_ue));
                 } else if (mme_ue->nas_eps.service.value ==
                         OGS_NAS_SERVICE_TYPE_CS_FALLBACK_TO_UE) {
                     ogs_debug("    SERVICE_REQUEST[%d]",
                             mme_ue->nas_eps.service.value);
-                    ogs_assert(OGS_OK ==
+                    ogs_expect(OGS_OK ==
                         sgsap_send_service_request(
                             mme_ue, SGSAP_EMM_CONNECTED_MODE));
                 } else {
@@ -912,6 +970,24 @@ static void common_register_state(ogs_fsm_t *s, mme_event_t *e,
             break;
 
         case OGS_NAS_EPS_DETACH_REQUEST:
+            /*
+             * TS 24.301 4.4.4.3: discard an attached UE's DETACH REQUEST
+             * that is not integrity protected or that fails the integrity
+             * check, as the authentication and security mode states do.
+             */
+            if (state == EMM_COMMON_STATE_REGISTERED &&
+                (!h.integrity_protected || !SECURITY_CONTEXT_IS_VALID(mme_ue))) {
+                ogs_warn("[%s] Discard unverified Detach", mme_ue->imsi_bcd);
+                MME_RESTORE_CONTEXT_ON_FAILURE(mme_ue, s);
+                break;
+            }
+            if (SECURITY_CONTEXT_IS_VALID(mme_ue) &&
+                !emm_check_ksi(mme_ue,
+                    message->emm.detach_request_from_ue.detach_type.tsc,
+                    message->emm.detach_request_from_ue.detach_type.
+                        nas_key_set_identifier))
+                break;
+
             ogs_info("[%s] Detach request", mme_ue->imsi_bcd);
             rv = emm_handle_detach_request(
                     enb_ue, mme_ue, &message->emm.detach_request_from_ue);
@@ -946,16 +1022,28 @@ static void common_register_state(ogs_fsm_t *s, mme_event_t *e,
              */
             CLEAR_S1_CONTEXT(mme_ue);
 
+            /* Delete sessions without waiting for the SGs ACK (#5331).
+             * Only Detach Accept may wait for it. */
+            mme_ue->sgs_detach_ack_pending = false;
             if (MME_CURRENT_P_TMSI_IS_AVAILABLE(mme_ue)) {
-                ogs_assert(OGS_OK == sgsap_send_detach_indication(mme_ue));
-            } else {
-                mme_send_delete_session_or_detach(enb_ue, mme_ue);
+                ogs_expect(OGS_OK == sgsap_send_detach_indication(mme_ue));
+                mme_ue->sgs_detach_ack_pending =
+                    MME_DETACH_ACCEPT_WAITS_FOR_SGS_ACK(mme_ue);
             }
+            mme_send_delete_session_or_detach(enb_ue, mme_ue);
 
             OGS_FSM_TRAN(s, &emm_state_de_registered);
             break;
 
         case OGS_NAS_EPS_DETACH_ACCEPT:
+            /* TS 24.301 4.4.4.3: discard it, as DETACH REQUEST above */
+            if (state == EMM_COMMON_STATE_REGISTERED &&
+                (!h.integrity_protected || !SECURITY_CONTEXT_IS_VALID(mme_ue))) {
+                ogs_warn("[%s] Discard unverified Detach accept",
+                        mme_ue->imsi_bcd);
+                break;
+            }
+
             ogs_info("[%s] Detach accept", mme_ue->imsi_bcd);
 
             CLEAR_MME_UE_TIMER(mme_ue->t3422);
@@ -970,10 +1058,17 @@ static void common_register_state(ogs_fsm_t *s, mme_event_t *e,
             break;
 
         case OGS_NAS_EPS_UPLINK_NAS_TRANSPORT:
+            /* TS 24.301 4.4.4.3: no exception for this message; discard it */
+            if (!h.integrity_protected || !SECURITY_CONTEXT_IS_VALID(mme_ue)) {
+                ogs_warn("[%s] Discard unverified Uplink NAS Transport",
+                        mme_ue->imsi_bcd);
+                break;
+            }
+
             ogs_debug("Uplink NAS Transport");
             ogs_debug("    IMSI[%s]", mme_ue->imsi_bcd);
             if (MME_SGSAP_IS_CONNECTED(mme_ue)) {
-                ogs_assert(OGS_OK ==
+                ogs_expect(OGS_OK ==
                     sgsap_send_uplink_unitdata(mme_ue, &message->emm.
                         uplink_nas_transport.nas_message_container));
             } else {
@@ -1050,14 +1145,12 @@ static void common_register_state(ogs_fsm_t *s, mme_event_t *e,
             if (MME_NEXT_P_TMSI_IS_AVAILABLE(mme_ue)) {
                 mme_ue_confirm_p_tmsi(mme_ue);
 
-                ogs_assert(OGS_OK ==
+                ogs_expect(OGS_OK ==
                     sgsap_send_tmsi_reallocation_complete(mme_ue));
 
                 if (!mme_ue->nas_eps.update.active_flag) {
-                    enb_ue->relcause.group = S1AP_Cause_PR_nas;
-                    enb_ue->relcause.cause = S1AP_CauseNas_normal_release;
-                    mme_send_release_access_bearer_or_ue_context_release(
-                            enb_ue);
+                    mme_enter_idle_and_send_release_command(enb_ue,
+                            S1AP_Cause_PR_nas, S1AP_CauseNas_normal_release);
                 }
             }
             break;
@@ -1073,12 +1166,53 @@ static void common_register_state(ogs_fsm_t *s, mme_event_t *e,
     }
 }
 
+/*
+ * TS 24.301 4.4.4.3, NOTE 2: a plain Detach can cancel a first
+ * Attach before secure NAS exchange. Protect a verified connection
+ * even if a new challenge has cleared the NAS security context.
+ */
+static bool detach_requires_integrity(const mme_ue_t *mme_ue)
+{
+    mme_ue_t *owner;
+
+    if (mme_ue->integrity_verified || mme_ue->can_restore_context)
+        return true;
+
+    /* EMM waits for S13 in initial context setup, after security mode. */
+    if (mme_ue->eir_check_pending ||
+        OGS_FSM_CHECK(&mme_ue->sm, emm_state_initial_context_setup))
+        return true;
+
+    if (!MME_UE_HAVE_IMSI(mme_ue))
+        return false;
+
+    owner = mme_ue_find_by_imsi(mme_ue->imsi, mme_ue->imsi_len);
+    return owner && owner != mme_ue;
+}
+
+static bool check_detach_request(const mme_ue_t *mme_ue,
+        ogs_nas_security_header_type_t h, const ogs_nas_eps_message_t *message)
+{
+    const ogs_nas_detach_type_t *type =
+        &message->emm.detach_request_from_ue.detach_type;
+
+    if (!h.integrity_protected && detach_requires_integrity(mme_ue))
+        return false;
+
+    /* Without a valid security context, only a plain cancellation is possible. */
+    if (!SECURITY_CONTEXT_IS_VALID(mme_ue))
+        return !h.integrity_protected;
+
+    return emm_check_ksi(mme_ue, type->tsc, type->nas_key_set_identifier);
+}
+
 void emm_state_authentication(ogs_fsm_t *s, mme_event_t *e)
 {
-    int r, rv, xact_count;
+    int r, rv;
     mme_ue_t *mme_ue = NULL;
     enb_ue_t *enb_ue = NULL;
     ogs_nas_eps_message_t *message = NULL;
+    ogs_nas_security_header_type_t h;
 
     ogs_nas_eps_authentication_failure_t *authentication_failure = NULL;
 
@@ -1113,14 +1247,12 @@ void emm_state_authentication(ogs_fsm_t *s, mme_event_t *e)
             break;
         }
 
-        xact_count = mme_ue_xact_count(mme_ue, OGS_GTP_LOCAL_ORIGINATOR);
-
         switch (message->emm.h.message_type) {
         case OGS_NAS_EPS_AUTHENTICATION_RESPONSE:
             rv = emm_handle_authentication_response(enb_ue, mme_ue,
                     &message->emm.authentication_response);
             if (rv != OGS_OK) {
-                ogs_error("emm_handle_authentication_response() failed");
+                ogs_warn("emm_handle_authentication_response() failed");
                 r = nas_eps_send_authentication_reject(mme_ue);
                 ogs_expect(r == OGS_OK);
                 ogs_assert(r != OGS_ERROR);
@@ -1180,6 +1312,30 @@ void emm_state_authentication(ogs_fsm_t *s, mme_event_t *e)
             break;
 
         case OGS_NAS_EPS_ATTACH_REQUEST:
+            /*
+             * TS 24.301 5.5.1.2.7: if the UE repeats the same ATTACH
+             * REQUEST before the MME has accepted or rejected the first
+             * one, continue the first procedure and ignore the second
+             * request. A new AIR would clear XRES, so the answer to the
+             * first challenge would fail.
+             *
+             * hash_mme is the hash of the request being authenticated.
+             *
+             * A different request starts a new procedure. So does the same
+             * request in an INITIAL UE MESSAGE, because the first challenge
+             * was sent on the previous S1 connection.
+             */
+            if (e->s1ap_code == S1AP_ProcedureCode_id_uplinkNASTransport) {
+                uint8_t hash_mme[OGS_HASH_MME_LEN];
+
+                ogs_kdf_hash_mme(e->pkbuf->data, e->pkbuf->len, hash_mme);
+                if (memcmp(mme_ue->hash_mme, hash_mme, sizeof(hash_mme)) == 0) {
+                    ogs_warn("[UE:%d] Ignore repeated Attach request "
+                            "during authentication", mme_ue->id);
+                    break;
+                }
+            }
+
             ogs_warn("[%s] Attach request", mme_ue->imsi_bcd);
             rv = emm_handle_attach_request(
                     enb_ue, mme_ue, &message->emm.attach_request, e->pkbuf);
@@ -1189,14 +1345,7 @@ void emm_state_authentication(ogs_fsm_t *s, mme_event_t *e)
                 break;
             }
 
-            mme_gtp_send_delete_all_sessions(enb_ue, mme_ue,
-                OGS_GTP_DELETE_SEND_AUTHENTICATION_REQUEST);
-
-            if (!MME_SESSION_RELEASE_PENDING(mme_ue) &&
-                mme_ue_xact_count(mme_ue, OGS_GTP_LOCAL_ORIGINATOR) ==
-                    xact_count) {
-                mme_s6a_send_air(enb_ue, mme_ue, NULL);
-            }
+            mme_s6a_send_air(enb_ue, mme_ue, NULL);
 
             OGS_FSM_TRAN(s, &emm_state_authentication);
             break;
@@ -1205,7 +1354,15 @@ void emm_state_authentication(ogs_fsm_t *s, mme_event_t *e)
                     mme_ue->imsi_bcd, message->emm.emm_status.emm_cause);
             break;
         case OGS_NAS_EPS_DETACH_REQUEST:
-            ogs_warn("[%s] Detach request", mme_ue->imsi_bcd);
+            h.type = e->nas_type;
+            if (!check_detach_request(mme_ue, h, message)) {
+                ogs_warn("[UE:%d] Discard unverified Detach request "
+                        "during authentication", mme_ue->id);
+                break;
+            }
+
+            ogs_info("[UE:%d] Detach request during authentication",
+                    mme_ue->id);
             rv = emm_handle_detach_request(
                     enb_ue, mme_ue, &message->emm.detach_request_from_ue);
             if (rv != OGS_OK) {
@@ -1239,11 +1396,15 @@ void emm_state_authentication(ogs_fsm_t *s, mme_event_t *e)
              */
             CLEAR_S1_CONTEXT(mme_ue);
 
+            /* Delete sessions without waiting for the SGs ACK (#5331).
+             * Only Detach Accept may wait for it. */
+            mme_ue->sgs_detach_ack_pending = false;
             if (MME_CURRENT_P_TMSI_IS_AVAILABLE(mme_ue)) {
-                ogs_assert(OGS_OK == sgsap_send_detach_indication(mme_ue));
-            } else {
-                mme_send_delete_session_or_detach(enb_ue, mme_ue);
+                ogs_expect(OGS_OK == sgsap_send_detach_indication(mme_ue));
+                mme_ue->sgs_detach_ack_pending =
+                    MME_DETACH_ACCEPT_WAITS_FOR_SGS_ACK(mme_ue);
             }
+            mme_send_delete_session_or_detach(enb_ue, mme_ue);
 
             OGS_FSM_TRAN(s, &emm_state_de_registered);
             break;
@@ -1285,7 +1446,7 @@ void emm_state_authentication(ogs_fsm_t *s, mme_event_t *e)
 
 void emm_state_security_mode(ogs_fsm_t *s, mme_event_t *e)
 {
-    int r, rv, xact_count;
+    int r, rv;
     mme_ue_t *mme_ue = NULL;
     enb_ue_t *enb_ue = NULL;
     ogs_nas_eps_message_t *message = NULL;
@@ -1325,8 +1486,6 @@ void emm_state_security_mode(ogs_fsm_t *s, mme_event_t *e)
             break;
         }
 
-        xact_count = mme_ue_xact_count(mme_ue, OGS_GTP_LOCAL_ORIGINATOR);
-
         if (message->emm.h.security_header_type
                 == OGS_NAS_SECURITY_HEADER_FOR_SERVICE_REQUEST_MESSAGE) {
             ogs_debug("Service request");
@@ -1334,7 +1493,7 @@ void emm_state_security_mode(ogs_fsm_t *s, mme_event_t *e)
                     OGS_NAS_EMM_CAUSE_SECURITY_MODE_REJECTED_UNSPECIFIED);
             ogs_expect(r == OGS_OK);
             ogs_assert(r != OGS_ERROR);
-            OGS_FSM_TRAN(s, &emm_state_exception);
+            MME_RESTORE_CONTEXT_ON_FAILURE(mme_ue, s);
             break;
         }
 
@@ -1342,8 +1501,6 @@ void emm_state_security_mode(ogs_fsm_t *s, mme_event_t *e)
         case OGS_NAS_EPS_SECURITY_MODE_COMPLETE:
             ogs_debug("Security mode complete");
             ogs_debug("    IMSI[%s]", mme_ue->imsi_bcd);
-
-            CLEAR_MME_UE_TIMER(mme_ue->t3460);
 
         /*
          * TS24.301
@@ -1367,20 +1524,37 @@ void emm_state_security_mode(ogs_fsm_t *s, mme_event_t *e)
                 break;
             }
 
+            /* TS 24.301 4.4.5: discard an unciphered message that shall
+             * have been ciphered, as this one is (5.4.3.3), with EEA0 too. */
+            if (h.ciphered == 0) {
+                ogs_error("[%s] Not Ciphered", mme_ue->imsi_bcd);
+                break;
+            }
+
             if (!SECURITY_CONTEXT_IS_VALID(mme_ue)) {
                 ogs_error("[%s] No Security Context", mme_ue->imsi_bcd);
                 break;
             }
 
-            /*
-             * If the OLD ENB_UE is being maintained in MME-UE Context,
-             * it deletes the S1 Context after exchanging
-             * the UEContextReleaseCommand/Complete with the eNB
-             */
-            CLEAR_S1_CONTEXT(mme_ue);
+            CLEAR_MME_UE_TIMER(mme_ue->t3460);
 
-            emm_handle_security_mode_complete(
+            rv = emm_handle_security_mode_complete(
                     enb_ue, mme_ue, &message->emm.security_mode_complete);
+            if (rv != OGS_OK) {
+                ogs_error("[UE:%d] Cannot process Security Mode Complete [%d]",
+                        mme_ue->id, rv);
+                MME_RESTORE_CONTEXT_ON_FAILURE(mme_ue, s);
+                break;
+            }
+
+            /*
+             * AKA alone is too early. A Security Mode Reject must leave the
+             * serving UE intact. Confirm the IMSI and take its sessions only
+             * now, before CLEAR_S1_CONTEXT releases the old connection.
+             */
+            mme_ue_confirm_imsi(mme_ue);
+            mme_ue->can_restore_context = false;
+            CLEAR_S1_CONTEXT(mme_ue);
 
             ogs_kdf_kenb(mme_ue->kasme, mme_ue->ul_count.i32,
                     mme_ue->kenb);
@@ -1392,13 +1566,23 @@ void emm_state_security_mode(ogs_fsm_t *s, mme_event_t *e)
 
              /* Special path when SGSN (Gn interface) is involved: */
             if (mme_ue->gn.gtp_xact_id != OGS_INVALID_POOL_ID) {
+                mme_sess_t *sess;
                 ogs_gtp_xact_t *gtp_xact = ogs_gtp_xact_find_by_id(mme_ue->gn.gtp_xact_id);
                 if (!gtp_xact) {
                     ogs_warn("Not xact found!");
                     OGS_FSM_TRAN(s, &emm_state_exception);
                     break;
                 }
-                uint8_t pti = OGS_POINTER_TO_UINT(gtp_xact->data);
+                sess = mme_sess_find_by_id(OGS_POINTER_TO_UINT(gtp_xact->data));
+                if (!sess || sess->mme_ue_id != mme_ue->id) {
+                    ogs_error("Gn session is no longer available");
+                    rv = mme_gtp1_send_sgsn_context_ack(mme_ue,
+                            OGS_GTP1_CAUSE_SYSTEM_FAILURE, gtp_xact);
+                    ogs_expect(rv == OGS_OK);
+                    mme_ue->gn.gtp_xact_id = OGS_INVALID_POOL_ID;
+                    OGS_FSM_TRAN(s, &emm_state_exception);
+                    break;
+                }
                 rv = mme_gtp1_send_sgsn_context_ack(mme_ue, OGS_GTP1_CAUSE_REQUEST_ACCEPTED, gtp_xact);
                 if (rv != OGS_OK) {
                     ogs_warn("Tx SGSN Context Request failed(%d)", rv);
@@ -1407,15 +1591,11 @@ void emm_state_security_mode(ogs_fsm_t *s, mme_event_t *e)
                 }
                 mme_ue->gn.gtp_xact_id = OGS_INVALID_POOL_ID;
 
-                mme_sess_t *sess = mme_sess_find_by_pti(mme_ue, pti);
-                ogs_assert(sess);
                 mme_gtp_send_create_session_request(enb_ue, sess,
                                                     OGS_GTP_CREATE_IN_TRACKING_AREA_UPDATE);
                 OGS_FSM_TRAN(s, &emm_state_initial_context_setup);
                 break;
             }
-
-            mme_s6a_send_ulr(enb_ue, mme_ue, 0);
 
             if (MME_NEXT_GUTI_IS_AVAILABLE(mme_ue)) {
                 OGS_FSM_TRAN(s, &emm_state_initial_context_setup);
@@ -1424,13 +1604,21 @@ void emm_state_security_mode(ogs_fsm_t *s, mme_event_t *e)
                 ogs_assert_if_reached();
                 OGS_FSM_TRAN(s, &emm_state_registered);
             }
+
+            /* TS 24.301 5.5.1.2.8 f: retain the old bearers until
+             * the already attached UE has been authenticated. */
+            if (mme_s13_check_wanted(mme_ue))
+                mme_s13_start_check(enb_ue, mme_ue);
+            else
+                mme_send_delete_session_or_update_location_request(
+                        enb_ue, mme_ue);
             break;
         case OGS_NAS_EPS_SECURITY_MODE_REJECT:
             ogs_warn("Security mode reject : IMSI[%s] Cause[%d]",
                     mme_ue->imsi_bcd,
                     message->emm.security_mode_reject.emm_cause);
             CLEAR_MME_UE_TIMER(mme_ue->t3460);
-            OGS_FSM_TRAN(s, &emm_state_exception);
+            MME_RESTORE_CONTEXT_ON_FAILURE(mme_ue, s);
             break;
         case OGS_NAS_EPS_ATTACH_REQUEST:
             ogs_warn("[%s] Attach request", mme_ue->imsi_bcd);
@@ -1438,18 +1626,11 @@ void emm_state_security_mode(ogs_fsm_t *s, mme_event_t *e)
                     enb_ue, mme_ue, &message->emm.attach_request, e->pkbuf);
             if (rv != OGS_OK) {
                 ogs_error("emm_handle_attach_request() failed");
-                OGS_FSM_TRAN(s, emm_state_exception);
+                MME_RESTORE_CONTEXT_ON_FAILURE(mme_ue, s);
                 break;
             }
 
-            mme_gtp_send_delete_all_sessions(enb_ue, mme_ue,
-                OGS_GTP_DELETE_SEND_AUTHENTICATION_REQUEST);
-
-            if (!MME_SESSION_RELEASE_PENDING(mme_ue) &&
-                mme_ue_xact_count(mme_ue, OGS_GTP_LOCAL_ORIGINATOR) ==
-                    xact_count) {
-                mme_s6a_send_air(enb_ue, mme_ue, NULL);
-            }
+            mme_s6a_send_air(enb_ue, mme_ue, NULL);
 
             OGS_FSM_TRAN(s, &emm_state_authentication);
             break;
@@ -1459,19 +1640,27 @@ void emm_state_security_mode(ogs_fsm_t *s, mme_event_t *e)
                     OGS_NAS_EMM_CAUSE_SECURITY_MODE_REJECTED_UNSPECIFIED);
             ogs_expect(r == OGS_OK);
             ogs_assert(r != OGS_ERROR);
-            OGS_FSM_TRAN(s, &emm_state_exception);
+            MME_RESTORE_CONTEXT_ON_FAILURE(mme_ue, s);
             break;
         case OGS_NAS_EPS_EMM_STATUS:
             ogs_warn("EMM STATUS : IMSI[%s] Cause[%d]",
                     mme_ue->imsi_bcd, message->emm.emm_status.emm_cause);
             break;
         case OGS_NAS_EPS_DETACH_REQUEST:
-            ogs_warn("[%s] Detach request", mme_ue->imsi_bcd);
+            h.type = e->nas_type;
+            if (!check_detach_request(mme_ue, h, message)) {
+                ogs_warn("[UE:%d] Discard unverified Detach request "
+                        "during security mode", mme_ue->id);
+                break;
+            }
+
+            ogs_info("[UE:%d] Detach request during security mode",
+                    mme_ue->id);
             rv = emm_handle_detach_request(
                     enb_ue, mme_ue, &message->emm.detach_request_from_ue);
             if (rv != OGS_OK) {
                 ogs_error("emm_handle_detach_request() failed");
-                OGS_FSM_TRAN(s, emm_state_exception);
+                MME_RESTORE_CONTEXT_ON_FAILURE(mme_ue, s);
                 break;
             }
 
@@ -1480,7 +1669,7 @@ void emm_state_security_mode(ogs_fsm_t *s, mme_event_t *e)
                 ogs_assert(OGS_OK ==
                     nas_eps_send_service_reject(enb_ue, mme_ue,
                     OGS_NAS_EMM_CAUSE_UE_IDENTITY_CANNOT_BE_DERIVED_BY_THE_NETWORK));
-                OGS_FSM_TRAN(s, &emm_state_exception);
+                MME_RESTORE_CONTEXT_ON_FAILURE(mme_ue, s);
                 break;
             }
 
@@ -1489,7 +1678,7 @@ void emm_state_security_mode(ogs_fsm_t *s, mme_event_t *e)
                 ogs_assert(OGS_OK ==
                     nas_eps_send_service_reject(enb_ue, mme_ue,
                     OGS_NAS_EMM_CAUSE_UE_IDENTITY_CANNOT_BE_DERIVED_BY_THE_NETWORK));
-                OGS_FSM_TRAN(s, &emm_state_exception);
+                MME_RESTORE_CONTEXT_ON_FAILURE(mme_ue, s);
                 break;
             }
 
@@ -1500,11 +1689,15 @@ void emm_state_security_mode(ogs_fsm_t *s, mme_event_t *e)
              */
             CLEAR_S1_CONTEXT(mme_ue);
 
+            /* Delete sessions without waiting for the SGs ACK (#5331).
+             * Only Detach Accept may wait for it. */
+            mme_ue->sgs_detach_ack_pending = false;
             if (MME_CURRENT_P_TMSI_IS_AVAILABLE(mme_ue)) {
-                ogs_assert(OGS_OK == sgsap_send_detach_indication(mme_ue));
-            } else {
-                mme_send_delete_session_or_detach(enb_ue, mme_ue);
+                ogs_expect(OGS_OK == sgsap_send_detach_indication(mme_ue));
+                mme_ue->sgs_detach_ack_pending =
+                    MME_DETACH_ACCEPT_WAITS_FOR_SGS_ACK(mme_ue);
             }
+            mme_send_delete_session_or_detach(enb_ue, mme_ue);
 
             OGS_FSM_TRAN(s, &emm_state_de_registered);
             break;
@@ -1520,7 +1713,6 @@ void emm_state_security_mode(ogs_fsm_t *s, mme_event_t *e)
                     mme_timer_cfg(MME_TIMER_T3460)->max_count) {
                 ogs_warn("Retransmission of IMSI[%s] failed. "
                         "Stop retransmission", mme_ue->imsi_bcd);
-                OGS_FSM_TRAN(&mme_ue->sm, &emm_state_exception);
 
                 r = nas_eps_send_attach_reject(
                         enb_ue_find_by_id(mme_ue->enb_ue_id), mme_ue,
@@ -1528,6 +1720,7 @@ void emm_state_security_mode(ogs_fsm_t *s, mme_event_t *e)
                         OGS_NAS_ESM_CAUSE_PROTOCOL_ERROR_UNSPECIFIED);
                 ogs_expect(r == OGS_OK);
                 ogs_assert(r != OGS_ERROR);
+                MME_RESTORE_CONTEXT_ON_FAILURE(mme_ue, s);
             } else {
                 mme_ue->t3460.retry_count++;
                 r = nas_eps_send_security_mode_command(mme_ue);
@@ -1549,7 +1742,7 @@ void emm_state_security_mode(ogs_fsm_t *s, mme_event_t *e)
 
 void emm_state_initial_context_setup(ogs_fsm_t *s, mme_event_t *e)
 {
-    int r, rv, xact_count;
+    int r, rv;
     mme_ue_t *mme_ue = NULL;
     enb_ue_t *enb_ue = NULL;
     ogs_nas_eps_message_t *message = NULL;
@@ -1567,8 +1760,16 @@ void emm_state_initial_context_setup(ogs_fsm_t *s, mme_event_t *e)
     case OGS_FSM_ENTRY_SIG:
         break;
     case OGS_FSM_EXIT_SIG:
+        /* An EIR answer belongs only to this attach procedure */
+        mme_ue->eir_check_pending = false;
+        mme_ue->attach_session_delete_pending = false;
         break;
     case MME_EVENT_EMM_MESSAGE:
+        if (mme_ue->attach_session_delete_pending) {
+            ogs_error("[%s] NAS message while deleting old Attach sessions",
+                    mme_ue->imsi_bcd);
+            break;
+        }
         message = e->nas_message;
         ogs_assert(message);
 
@@ -1584,8 +1785,6 @@ void emm_state_initial_context_setup(ogs_fsm_t *s, mme_event_t *e)
             ogs_log_hexdump(OGS_LOG_ERROR, e->pkbuf->data, e->pkbuf->len);
             break;
         }
-
-        xact_count = mme_ue_xact_count(mme_ue, OGS_GTP_LOCAL_ORIGINATOR);
 
         if (message->emm.h.security_header_type
                 == OGS_NAS_SECURITY_HEADER_FOR_SERVICE_REQUEST_MESSAGE) {
@@ -1654,7 +1853,7 @@ void emm_state_initial_context_setup(ogs_fsm_t *s, mme_event_t *e)
             /* Confirm P-TMSI */
             if (MME_NEXT_P_TMSI_IS_AVAILABLE(mme_ue)) {
                 mme_ue_confirm_p_tmsi(mme_ue);
-                ogs_assert(OGS_OK ==
+                ogs_expect(OGS_OK ==
                     sgsap_send_tmsi_reallocation_complete(mme_ue));
             }
 
@@ -1708,14 +1907,12 @@ void emm_state_initial_context_setup(ogs_fsm_t *s, mme_event_t *e)
             if (MME_NEXT_P_TMSI_IS_AVAILABLE(mme_ue)) {
                 mme_ue_confirm_p_tmsi(mme_ue);
 
-                ogs_assert(OGS_OK ==
+                ogs_expect(OGS_OK ==
                     sgsap_send_tmsi_reallocation_complete(mme_ue));
 
                 if (!mme_ue->nas_eps.update.active_flag) {
-                    enb_ue->relcause.group = S1AP_Cause_PR_nas;
-                    enb_ue->relcause.cause = S1AP_CauseNas_normal_release;
-                    mme_send_release_access_bearer_or_ue_context_release(
-                            enb_ue);
+                    mme_enter_idle_and_send_release_command(enb_ue,
+                            S1AP_Cause_PR_nas, S1AP_CauseNas_normal_release);
                 }
             }
 
@@ -1723,6 +1920,16 @@ void emm_state_initial_context_setup(ogs_fsm_t *s, mme_event_t *e)
             break;
 
         case OGS_NAS_EPS_ATTACH_REQUEST:
+            /* TS 24.301 4.4.4.3: discard it, as ATTACH COMPLETE above */
+            h.type = e->nas_type;
+            if (mme_ue->integrity_verified &&
+                e->s1ap_code == S1AP_ProcedureCode_id_uplinkNASTransport &&
+                (!h.integrity_protected || !SECURITY_CONTEXT_IS_VALID(mme_ue))) {
+                ogs_warn("[%s] Discard unverified Attach request",
+                        mme_ue->imsi_bcd);
+                break;
+            }
+
             ogs_warn("[%s] Attach request", mme_ue->imsi_bcd);
             rv = emm_handle_attach_request(
                     enb_ue, mme_ue, &message->emm.attach_request, e->pkbuf);
@@ -1732,14 +1939,7 @@ void emm_state_initial_context_setup(ogs_fsm_t *s, mme_event_t *e)
                 break;
             }
 
-            mme_gtp_send_delete_all_sessions(enb_ue, mme_ue,
-                OGS_GTP_DELETE_SEND_AUTHENTICATION_REQUEST);
-
-            if (!MME_SESSION_RELEASE_PENDING(mme_ue) &&
-                mme_ue_xact_count(mme_ue, OGS_GTP_LOCAL_ORIGINATOR) ==
-                    xact_count) {
-                mme_s6a_send_air(enb_ue, mme_ue, NULL);
-            }
+            mme_s6a_send_air(enb_ue, mme_ue, NULL);
 
             OGS_FSM_TRAN(s, &emm_state_authentication);
             break;
@@ -1749,7 +1949,15 @@ void emm_state_initial_context_setup(ogs_fsm_t *s, mme_event_t *e)
                     mme_ue->imsi_bcd, message->emm.emm_status.emm_cause);
             break;
         case OGS_NAS_EPS_DETACH_REQUEST:
-            ogs_warn("[%s] Detach request", mme_ue->imsi_bcd);
+            h.type = e->nas_type;
+            if (!check_detach_request(mme_ue, h, message)) {
+                ogs_warn("[UE:%d] Discard unverified Detach request "
+                        "during initial context setup", mme_ue->id);
+                break;
+            }
+
+            ogs_info("[UE:%d] Detach request during initial context setup",
+                    mme_ue->id);
             rv = emm_handle_detach_request(
                     enb_ue, mme_ue, &message->emm.detach_request_from_ue);
             if (rv != OGS_OK) {
@@ -1783,11 +1991,15 @@ void emm_state_initial_context_setup(ogs_fsm_t *s, mme_event_t *e)
              */
             CLEAR_S1_CONTEXT(mme_ue);
 
+            /* Delete sessions without waiting for the SGs ACK (#5331).
+             * Only Detach Accept may wait for it. */
+            mme_ue->sgs_detach_ack_pending = false;
             if (MME_CURRENT_P_TMSI_IS_AVAILABLE(mme_ue)) {
-                ogs_assert(OGS_OK == sgsap_send_detach_indication(mme_ue));
-            } else {
-                mme_send_delete_session_or_detach(enb_ue, mme_ue);
+                ogs_expect(OGS_OK == sgsap_send_detach_indication(mme_ue));
+                mme_ue->sgs_detach_ack_pending =
+                    MME_DETACH_ACCEPT_WAITS_FOR_SGS_ACK(mme_ue);
             }
+            mme_send_delete_session_or_detach(enb_ue, mme_ue);
 
             OGS_FSM_TRAN(s, &emm_state_de_registered);
             break;
@@ -1807,7 +2019,31 @@ void emm_state_initial_context_setup(ogs_fsm_t *s, mme_event_t *e)
                     mme_timer_cfg(MME_TIMER_T3450)->max_count) {
                 ogs_warn("Retransmission of IMSI[%s] failed. "
                         "Stop retransmission", mme_ue->imsi_bcd);
-                OGS_FSM_TRAN(&mme_ue->sm, &emm_state_exception);
+
+                /*
+                 * TS 24.301, 5.5.1.2.7(c): an aborted attach enters
+                 * EMM-DEREGISTERED. 5.5.3.2.7(c): an aborted tracking area
+                 * update keeps the UE context and both GUTIs, and enters
+                 * EMM-IDLE.
+                 */
+                if (mme_ue->nas_eps.type != MME_EPS_TYPE_TAU_REQUEST) {
+                    OGS_FSM_TRAN(&mme_ue->sm, &emm_state_exception);
+                    break;
+                }
+
+                CLEAR_MME_UE_TIMER(mme_ue->t3450);
+                OGS_FSM_TRAN(s, &emm_state_registered);
+
+                enb_ue = enb_ue_find_by_id(mme_ue->enb_ue_id);
+                if (!enb_ue) {
+                    ogs_timer_start(mme_ue->t_mobile_reachable.timer,
+                            ogs_time_from_sec(
+                                mme_self()->time.t3412.value + 240));
+                    break;
+                }
+
+                mme_enter_idle_and_send_release_command(enb_ue,
+                        S1AP_Cause_PR_nas, S1AP_CauseNas_normal_release);
             } else {
                 ogs_pkbuf_t *emmbuf = NULL;
 
@@ -1825,6 +2061,13 @@ void emm_state_initial_context_setup(ogs_fsm_t *s, mme_event_t *e)
                     ogs_pkbuf_free(emmbuf);
                     return;
                 }
+                emmbuf = nas_eps_security_protect(mme_ue,
+                    OGS_NAS_SECURITY_HEADER_INTEGRITY_PROTECTED_AND_CIPHERED,
+                    emmbuf);
+                if (!emmbuf) {
+                    ogs_error("nas_eps_security_protect() failed");
+                    return;
+                }
 
                 ogs_timer_start(mme_ue->t3450.timer,
                         mme_timer_cfg(MME_TIMER_T3450)->duration);
@@ -1833,6 +2076,10 @@ void emm_state_initial_context_setup(ogs_fsm_t *s, mme_event_t *e)
                         enb_ue_find_by_id(mme_ue->enb_ue_id), emmbuf);
                 ogs_expect(r == OGS_OK);
                 ogs_assert(r != OGS_ERROR);
+                if (r == OGS_OK &&
+                    mme_ue->nas_eps.type == MME_EPS_TYPE_ATTACH_REQUEST &&
+                    MME_NEXT_GUTI_IS_AVAILABLE(mme_ue))
+                    mme_ue_publish_next_guti(mme_ue);
             }
             break;
         default:
@@ -1906,6 +2153,7 @@ void emm_state_exception(ogs_fsm_t *s, mme_event_t *e)
 
     switch (e->id) {
     case OGS_FSM_ENTRY_SIG:
+        mme_ue_unpublish_next_guti(mme_ue);
         CLEAR_SERVICE_INDICATOR(mme_ue);
         CLEAR_MME_UE_ALL_TIMERS(mme_ue);
         break;
@@ -1955,6 +2203,7 @@ void emm_state_exception(ogs_fsm_t *s, mme_event_t *e)
             }
 
             if (h.integrity_protected && SECURITY_CONTEXT_IS_VALID(mme_ue)) {
+                mme_ue->can_restore_context = false;
                 /*
                  * If the OLD ENB_UE is being maintained in MME-UE Context,
                  * it deletes the S1 Context after exchanging
@@ -1965,9 +2214,17 @@ void emm_state_exception(ogs_fsm_t *s, mme_event_t *e)
                 mme_gtp_send_delete_all_sessions(enb_ue, mme_ue,
                     OGS_GTP_DELETE_HANDLE_PDN_CONNECTIVITY_REQUEST);
 
-                if (!MME_SESSION_RELEASE_PENDING(mme_ue) &&
-                    mme_ue_xact_count(mme_ue, OGS_GTP_LOCAL_ORIGINATOR) ==
+                if (mme_ue_xact_count(mme_ue, OGS_GTP_LOCAL_ORIGINATOR) !=
                         xact_count) {
+                    /*
+                     * Hold other NAS messages until the old sessions are
+                     * deleted, as for an authenticated Attach. Otherwise
+                     * a Detach Request deletes the same sessions again and
+                     * the Detach waits for a response that finds no
+                     * session (#5331).
+                     */
+                    mme_ue->attach_session_delete_pending = true;
+                } else if (!MME_SESSION_RELEASE_PENDING(mme_ue)) {
                     rv = nas_eps_send_emm_to_esm(mme_ue,
                             &mme_ue->pdn_connectivity_request);
                     if (rv != OGS_OK) {
@@ -1985,14 +2242,7 @@ void emm_state_exception(ogs_fsm_t *s, mme_event_t *e)
                 OGS_FSM_TRAN(s, &emm_state_initial_context_setup);
 
             } else {
-                mme_gtp_send_delete_all_sessions(enb_ue, mme_ue,
-                    OGS_GTP_DELETE_SEND_AUTHENTICATION_REQUEST);
-
-                if (!MME_SESSION_RELEASE_PENDING(mme_ue) &&
-                    mme_ue_xact_count(mme_ue, OGS_GTP_LOCAL_ORIGINATOR) ==
-                        xact_count) {
-                    mme_s6a_send_air(enb_ue, mme_ue, NULL);
-                }
+                mme_s6a_send_air(enb_ue, mme_ue, NULL);
 
                 OGS_FSM_TRAN(s, &emm_state_authentication);
 

@@ -68,11 +68,13 @@ void sgwc_state_operational(ogs_fsm_t *s, sgwc_event_t *e)
 
     ogs_gtp_xact_t *gtp_xact = NULL;
     ogs_gtp2_message_t gtp_message;
+    ogs_gtp2_sender_f_teid_t sender_f_teid;
     ogs_gtp_node_t *gnode = NULL;
 
     ogs_pfcp_node_t *pfcp_node = NULL;
     ogs_pfcp_xact_t *pfcp_xact = NULL;
     ogs_pfcp_message_t *pfcp_message = NULL;
+    ogs_pkbuf_t *gtpbuf = NULL;
 
     sgwc_sm_debug(e);
 
@@ -95,7 +97,8 @@ void sgwc_state_operational(ogs_fsm_t *s, sgwc_event_t *e)
         ogs_assert(pfcp_node);
         ogs_assert(OGS_FSM_STATE(&pfcp_node->sm));
 
-        rv = ogs_pfcp_xact_receive(pfcp_node, &pfcp_message->h, &pfcp_xact);
+        rv = ogs_pfcp_xact_receive(pfcp_node,
+                &pfcp_message->h, &pfcp_message->from, &pfcp_xact);
         if (rv != OGS_OK) {
             ogs_pkbuf_free(recvbuf);
             ogs_pfcp_message_free(pfcp_message);
@@ -105,8 +108,16 @@ void sgwc_state_operational(ogs_fsm_t *s, sgwc_event_t *e)
         e->pfcp_xact_id = pfcp_xact ? pfcp_xact->id : OGS_INVALID_POOL_ID;
 
         e->gtp_message = NULL;
-        if (pfcp_xact->gtpbuf) {
-            rv = ogs_gtp2_parse_msg(&gtp_message, pfcp_xact->gtpbuf);
+
+        /*
+         * The handlers called below may commit the transaction, which
+         * releases it. Do not read pfcp_xact after the dispatch: keep the
+         * buffer pointer here. Releasing the transaction does not free
+         * this buffer, so it is still freed once below.
+         */
+        gtpbuf = pfcp_xact->gtpbuf;
+        if (gtpbuf) {
+            rv = ogs_gtp2_parse_msg(&gtp_message, gtpbuf);
             e->gtp_message = &gtp_message;
         }
 
@@ -115,8 +126,8 @@ void sgwc_state_operational(ogs_fsm_t *s, sgwc_event_t *e)
             ogs_error("PFCP state machine exception");
         }
 
-        if (pfcp_xact->gtpbuf)
-            ogs_pkbuf_free(pfcp_xact->gtpbuf);
+        if (gtpbuf)
+            ogs_pkbuf_free(gtpbuf);
         ogs_pkbuf_free(recvbuf);
         ogs_pfcp_message_free(pfcp_message);
         break;
@@ -173,6 +184,20 @@ void sgwc_state_operational(ogs_fsm_t *s, sgwc_event_t *e)
         case OGS_GTP2_CREATE_SESSION_REQUEST_TYPE:
             if (gtp_message.h.teid == 0) {
                 ogs_expect(!sgwc_ue);
+
+                /* Without a node for our Requests, do not add a UE. */
+                gnode = ogs_gtp2_node_for_request(
+                        &sgwc_self()->mme_s11_list, gnode);
+                if (!gnode) {
+                    ogs_error("ogs_gtp2_node_for_request() failed");
+                    ogs_gtp2_sender_f_teid(&sender_f_teid, &gtp_message);
+                    ogs_gtp2_send_error_message(
+                            gtp_xact, sender_f_teid.teid,
+                            OGS_GTP2_CREATE_SESSION_RESPONSE_TYPE,
+                            OGS_GTP2_CAUSE_NO_RESOURCES_AVAILABLE);
+                    break;
+                }
+
                 sgwc_ue = sgwc_ue_add_by_message(&gtp_message);
                 if (sgwc_ue)
                     OGS_SETUP_GTP_NODE(sgwc_ue, gnode);

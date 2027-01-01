@@ -1011,7 +1011,8 @@ static void smf_gy_cca_cb(void *data, struct msg **msg)
     struct session *session = NULL;
     struct avp *avp, *avpch1;
     struct avp_hdr *hdr;
-    unsigned long dur;
+    unsigned long dur = 0;
+    bool have_duration = false;
     int error = 0;
     int new;
     struct msg *req = NULL;
@@ -1082,11 +1083,11 @@ static void smf_gy_cca_cb(void *data, struct msg **msg)
     gy_message->cca.result_code = ER_DIAMETER_SUCCESS;
 
     /* Value of CC-Request-Number */
-    ret = fd_msg_search_avp(*msg, ogs_diam_gy_cc_request_number, &avp);
+    ret = ogs_diam_msg_search_avp(*msg, ogs_diam_gy_cc_request_number, &avp);
     ogs_assert(ret == 0);
     if (!avp && req) {
         /* Attempt searching for CC-Request-* in original request */
-        ret = fd_msg_search_avp(req, ogs_diam_gy_cc_request_number, &avp);
+        ret = ogs_diam_msg_search_avp(req, ogs_diam_gy_cc_request_number, &avp);
         ogs_assert(ret == 0);
     }
     if (!avp) {
@@ -1116,7 +1117,7 @@ static void smf_gy_cca_cb(void *data, struct msg **msg)
     }
 
     /* Value of Result Code */
-    ret = fd_msg_search_avp(*msg, ogs_diam_result_code, &avp);
+    ret = ogs_diam_msg_search_avp(*msg, ogs_diam_result_code, &avp);
     ogs_assert(ret == 0);
     if (avp) {
         ret = fd_msg_avp_hdr(avp, &hdr);
@@ -1125,7 +1126,7 @@ static void smf_gy_cca_cb(void *data, struct msg **msg)
         gy_message->err = &gy_message->result_code;
         ogs_debug("    Result Code: %d", hdr->avp_value->i32);
     } else {
-        ret = fd_msg_search_avp(*msg, ogs_diam_experimental_result, &avp);
+        ret = ogs_diam_msg_search_avp(*msg, ogs_diam_experimental_result, &avp);
         ogs_assert(ret == 0);
         if (avp) {
             ret = fd_avp_search_avp(
@@ -1147,7 +1148,7 @@ static void smf_gy_cca_cb(void *data, struct msg **msg)
     }
 
     /* Value of Origin-Host */
-    ret = fd_msg_search_avp(*msg, ogs_diam_origin_host, &avp);
+    ret = ogs_diam_msg_search_avp(*msg, ogs_diam_origin_host, &avp);
     ogs_assert(ret == 0);
     if (avp) {
         ret = fd_msg_avp_hdr(avp, &hdr);
@@ -1161,7 +1162,7 @@ static void smf_gy_cca_cb(void *data, struct msg **msg)
     }
 
     /* Value of Origin-Realm */
-    ret = fd_msg_search_avp(*msg, ogs_diam_origin_realm, &avp);
+    ret = ogs_diam_msg_search_avp(*msg, ogs_diam_origin_realm, &avp);
     ogs_assert(ret == 0);
     if (avp) {
         ret = fd_msg_avp_hdr(avp, &hdr);
@@ -1175,11 +1176,11 @@ static void smf_gy_cca_cb(void *data, struct msg **msg)
     }
 
     /* Value of CC-Request-Type */
-    ret = fd_msg_search_avp(*msg, ogs_diam_gy_cc_request_type, &avp);
+    ret = ogs_diam_msg_search_avp(*msg, ogs_diam_gy_cc_request_type, &avp);
     ogs_assert(ret == 0);
     if (!avp && req) {
         /* Attempt searching for CC-Request-* in original request */
-        ret = fd_msg_search_avp(req, ogs_diam_gy_cc_request_type, &avp);
+        ret = ogs_diam_msg_search_avp(req, ogs_diam_gy_cc_request_type, &avp);
         ogs_assert(ret == 0);
     }
     if (!avp) {
@@ -1202,6 +1203,11 @@ static void smf_gy_cca_cb(void *data, struct msg **msg)
     while (avp) {
         ret = fd_msg_avp_hdr(avp, &hdr);
         ogs_assert(ret == 0);
+        if (!ogs_diam_avp_is_resolved(avp)) {
+            fd_msg_browse(avp, MSG_BRW_NEXT, &avp, NULL);
+            continue;
+        }
+
         switch (hdr->avp_code) {
         case AC_SESSION_ID:
         case AC_ORIGIN_HOST:
@@ -1232,6 +1238,11 @@ static void smf_gy_cca_cb(void *data, struct msg **msg)
             while (avpch1) {
                 ret = fd_msg_avp_hdr(avpch1, &hdr);
                 ogs_assert(ret == 0);
+                if (!ogs_diam_avp_is_resolved(avpch1)) {
+                    fd_msg_browse(avpch1, MSG_BRW_NEXT, &avpch1, NULL);
+                    continue;
+                }
+
                 switch (hdr->avp_code) {
                 case AC_RESULT_CODE:
                     gy_message->cca.result_code = hdr->avp_value->u32;
@@ -1276,7 +1287,7 @@ static void smf_gy_cca_cb(void *data, struct msg **msg)
         fd_msg_browse(avp, MSG_BRW_NEXT, &avp, NULL);
     }
 
-    /* Send event to SMF if no errors */
+    /* Prepare the event if no errors */
     if (!error) {
         e = smf_event_new(SMF_EVT_GY_MESSAGE);
         if (!e) {
@@ -1291,58 +1302,15 @@ static void smf_gy_cca_cb(void *data, struct msg **msg)
             e->pfcp_xact_id = sess_data->xact_data[req_slot].id;
         else
             e->gtp_xact_id = sess_data->xact_data[req_slot].id;
-
-        rv = ogs_queue_push(ogs_app()->queue, e);
-        if (rv != OGS_OK) {
-            ogs_error("ogs_queue_push() failed:%d", (int)rv);
-            ogs_event_free(e);
-            error++;
-            goto cleanup;
-        } else {
-            ogs_pollset_notify(ogs_app()->pollset);
-            /* Transfer ownership of gy_message to event */
-            gy_message = NULL;
-        }
     }
 
 cleanup:
-    /* Free gy_message if it wasn't transferred to event */
-    if (gy_message) {
-        ogs_free(gy_message);
-    }
-
-    /* Update statistics */
-    ogs_assert(pthread_mutex_lock(&ogs_diam_stats_self()->stats_lock) == 0);
+    /* Display timing information */
     if (sess_data) {
         dur = ((ts.tv_sec - sess_data->ts.tv_sec) * 1000000) +
             ((ts.tv_nsec - sess_data->ts.tv_nsec) / 1000);
-        if (ogs_diam_stats_self()->stats.nb_recv) {
-            /* Ponderate in the avg */
-            ogs_diam_stats_self()->stats.avg =
-                (ogs_diam_stats_self()->stats.avg *
-                 ogs_diam_stats_self()->stats.nb_recv + dur) /
-                (ogs_diam_stats_self()->stats.nb_recv + 1);
-            /* Min, max */
-            if (dur < ogs_diam_stats_self()->stats.shortest)
-                ogs_diam_stats_self()->stats.shortest = dur;
-            if (dur > ogs_diam_stats_self()->stats.longest)
-                ogs_diam_stats_self()->stats.longest = dur;
-        } else {
-            ogs_diam_stats_self()->stats.shortest = dur;
-            ogs_diam_stats_self()->stats.longest = dur;
-            ogs_diam_stats_self()->stats.avg = dur;
-        }
-    }
+        have_duration = true;
 
-    if (error)
-        ogs_diam_stats_self()->stats.nb_errs++;
-    else
-        ogs_diam_stats_self()->stats.nb_recv++;
-
-    ogs_assert(pthread_mutex_unlock(&ogs_diam_stats_self()->stats_lock) == 0);
-
-    /* Display timing information */
-    if (sess_data) {
         if (ts.tv_nsec > sess_data->ts.tv_nsec)
             ogs_trace("in %d.%06ld sec",
                     (int)(ts.tv_sec - sess_data->ts.tv_sec),
@@ -1369,6 +1337,51 @@ cleanup:
             ogs_assert(ret == 0);
             ogs_assert(sess_data == NULL);
         }
+    }
+
+    /* Publish only after the Diameter state is available to the FSM. */
+    if (e) {
+        rv = ogs_queue_push(ogs_runtime()->queue, e);
+        if (rv != OGS_OK) {
+            ogs_error("ogs_queue_push() failed:%d", (int)rv);
+            ogs_event_free(e);
+            error++;
+        } else {
+            gy_message = NULL; /* Transfer ownership to event */
+            ogs_pollset_notify(ogs_runtime()->pollset);
+        }
+    }
+
+    /* Update statistics */
+    ogs_assert(pthread_mutex_lock(&ogs_diam_stats_self()->stats_lock) == 0);
+    if (have_duration) {
+        if (ogs_diam_stats_self()->stats.nb_recv) {
+            /* Ponderate in the avg */
+            ogs_diam_stats_self()->stats.avg =
+                (ogs_diam_stats_self()->stats.avg *
+                 ogs_diam_stats_self()->stats.nb_recv + dur) /
+                (ogs_diam_stats_self()->stats.nb_recv + 1);
+            /* Min, max */
+            if (dur < ogs_diam_stats_self()->stats.shortest)
+                ogs_diam_stats_self()->stats.shortest = dur;
+            if (dur > ogs_diam_stats_self()->stats.longest)
+                ogs_diam_stats_self()->stats.longest = dur;
+        } else {
+            ogs_diam_stats_self()->stats.shortest = dur;
+            ogs_diam_stats_self()->stats.longest = dur;
+            ogs_diam_stats_self()->stats.avg = dur;
+        }
+    }
+
+    if (error)
+        ogs_diam_stats_self()->stats.nb_errs++;
+    else
+        ogs_diam_stats_self()->stats.nb_recv++;
+    ogs_assert(pthread_mutex_unlock(&ogs_diam_stats_self()->stats_lock) == 0);
+
+    /* Free gy_message if it wasn't transferred to event */
+    if (gy_message) {
+        ogs_free(gy_message);
     }
 
     /* Free the message */
@@ -1449,14 +1462,14 @@ static int smf_gy_rar_cb(struct msg **msg, struct avp *avp,
 
     e->sess_id = sess->id;
     e->gy_message = gy_message;
-    rv = ogs_queue_push(ogs_app()->queue, e);
+    rv = ogs_queue_push(ogs_runtime()->queue, e);
     if (rv != OGS_OK) {
         ogs_error("ogs_queue_push() failed:%d", (int)rv);
         ogs_event_free(e);
         result_code = OGS_DIAM_OUT_OF_SPACE;
         goto error_out;
     } else {
-        ogs_pollset_notify(ogs_app()->pollset);
+        ogs_pollset_notify(ogs_runtime()->pollset);
         /* Transfer ownership of gy_message to event */
         gy_message = NULL;
     }
@@ -1511,14 +1524,8 @@ error_out:
     }
 
     /* Set appropriate error result code */
-    if (result_code == OGS_DIAM_UNKNOWN_SESSION_ID) {
-        ret = fd_msg_rescode_set(ans,
-                    (char *)"DIAMETER_UNKNOWN_SESSION_ID", NULL, NULL, 1);
-        ogs_assert(ret == 0);
-    } else {
-        ret = ogs_diam_message_experimental_rescode_set(ans, result_code);
-        ogs_assert(ret == 0);
-    }
+    ret = ogs_diam_message_result_code_set(ans, result_code);
+    ogs_assert(ret == 0);
 
     /* Store session state (may be NULL) */
     ret = fd_sess_state_store(smf_gy_reg, session, &sess_data);
@@ -1537,7 +1544,7 @@ int smf_gy_init(void)
     struct disp_when data;
 
     ogs_thread_mutex_init(&sess_state_mutex);
-    ogs_pool_init(&sess_state_pool, ogs_app()->pool.sess);
+    ogs_pool_init(&sess_state_pool, ogs_runtime()->pool.sess);
 
     /* Install objects definitions for this application */
     ret = ogs_diam_gy_init();
@@ -1598,6 +1605,11 @@ static int decode_granted_service_unit(
     while (avpch2) {
         ret = fd_msg_avp_hdr(avpch2, &hdr);
         ogs_assert(ret == 0);
+        if (!ogs_diam_avp_is_resolved(avpch2)) {
+            fd_msg_browse(avpch2, MSG_BRW_NEXT, &avpch2, NULL);
+            continue;
+        }
+
         switch (hdr->avp_code) {
         case OGS_DIAM_GY_AVP_CODE_CC_TIME:
             su->cc_time_present = true;
@@ -1644,6 +1656,11 @@ static int decode_final_unit_indication(
     while (avpch2) {
         ret = fd_msg_avp_hdr(avpch2, &hdr);
         ogs_assert(ret == 0);
+        if (!ogs_diam_avp_is_resolved(avpch2)) {
+            fd_msg_browse(avpch2, MSG_BRW_NEXT, &avpch2, NULL);
+            continue;
+        }
+
         switch (hdr->avp_code) {
         case OGS_DIAM_GY_AVP_CODE_FINAL_UNIT_ACTION:
             fu->cc_final_action_present = true;

@@ -183,9 +183,17 @@ void mme_gn_handle_sgsn_context_request(
 
     if (req->imsi.presence) {
         char imsi_bcd[OGS_MAX_IMSI_BCD_LEN+1];
-        ogs_buffer_to_bcd(req->imsi.data, req->imsi.len, imsi_bcd);
+        int imsi_len = 0;
+
+        if (ogs_gtp1_parse_imsi(&req->imsi, imsi_bcd, &imsi_len) != OGS_OK) {
+            ogs_error("[Gn] Rx SGSN Context Request with invalid IMSI "
+                    "[len:%d]!", req->imsi.len);
+            mme_gtp1_send_sgsn_context_response(
+                    NULL, OGS_GTP1_CAUSE_MANDATORY_IE_INCORRECT, xact);
+            return;
+        }
         ogs_debug("    IMSI[%s]", imsi_bcd);
-        mme_ue = mme_ue_find_by_imsi(req->imsi.data, req->imsi.len);
+        mme_ue = mme_ue_find_by_imsi(req->imsi.data, imsi_len);
         if (!mme_ue)
             ogs_warn("[Gn] Rx SGSN Context Request: Unknown UE with IMSI[%s]", imsi_bcd);
     } else if (req->packet_tmsi.presence) { /* P-TMSI */
@@ -247,13 +255,28 @@ static mme_sess_t *mme_ue_session_from_gtp1_pdp_ctx(mme_ue_t *mme_ue, const ogs_
     mme_sess_t *sess = NULL;
     mme_bearer_t *bearer = NULL;
     const ogs_gtp1_qos_profile_decoded_t *qos_pdec = &gtp1_pdp_ctx->qos_sub;
-    uint8_t pti = 1; /* Default PTI : 1 */
     uint8_t qci = 0;
     ogs_session_t *ogs_sess;
 
     ogs_sess = mme_session_find_by_apn(mme_ue, gtp1_pdp_ctx->apn);
+    if (!ogs_sess && mme_ue->num_of_session >= OGS_MAX_NUM_OF_SESS) {
+        ogs_error("No room for Gn APN [%s]", gtp1_pdp_ctx->apn);
+        return NULL;
+    }
+
+    /* A PTI identifies a NAS procedure. Use the APN to find a retained PDN. */
+    sess = mme_sess_find_by_apn(mme_ue, gtp1_pdp_ctx->apn);
+    if (!sess) {
+        sess = mme_sess_add(mme_ue,
+                OGS_NAS_PROCEDURE_TRANSACTION_IDENTITY_UNASSIGNED);
+        if (!sess) {
+            ogs_error("[%s] Failed to restore Gn session for APN [%s]",
+                    mme_ue->imsi_bcd, gtp1_pdp_ctx->apn);
+            return NULL;
+        }
+    }
+
     if (!ogs_sess) {
-        ogs_assert(mme_ue->num_of_session < OGS_MAX_NUM_OF_SESS);
         ogs_sess = &mme_ue->session[mme_ue->num_of_session];
         mme_ue->num_of_session++;
         ogs_sess->name = ogs_strdup(gtp1_pdp_ctx->apn);
@@ -274,13 +297,9 @@ static mme_sess_t *mme_ue_session_from_gtp1_pdp_ctx(mme_ue_t *mme_ue, const ogs_
         ogs_sess->ambr.uplink = qos_pdec->dec_mbr_kbps_ul * 1000;
     }
 
-    sess = mme_sess_find_by_pti(mme_ue, pti);
-    if (!sess) {
-        sess = mme_sess_add(mme_ue, pti);
-        ogs_assert(sess);
-    }
-
-    sess->session = ogs_sess;
+    mme_sess_set_session(sess, ogs_sess);
+    if (!sess->session->session_type)
+        sess->session->session_type = gtp1_pdp_ctx->pdp_type_num[0];
     sess->pgw_s5c_teid = gtp1_pdp_ctx->ul_teic;
     sess->pgw_s5c_ip = gtp1_pdp_ctx->ggsn_address_c;
     ogs_ip_to_paa(&gtp1_pdp_ctx->pdp_address[0], &sess->paa);
@@ -321,30 +340,44 @@ static mme_sess_t *mme_ue_session_from_gtp1_pdp_ctx(mme_ue_t *mme_ue, const ogs_
     return sess;
 }
 
-/* TS 29.060 7.5.4 SGSN Context Response */
+/*
+ * TS 29.060 7.5.4 SGSN Context Response
+ *
+ * Returns OGS_OK if the authentication of the UE has been started, or
+ * OGS_ERROR if the procedure has failed. On failure, the TAU has already been
+ * rejected and the SGSN has been informed, where this was possible. The caller
+ * only has to change the EMM state.
+ *
+ * mme_ue is NULL if the UE has been removed in the meantime.
+ * teid is the TEID in the header of the response.
+ */
 int mme_gn_handle_sgsn_context_response(
-        ogs_gtp_xact_t *xact, mme_ue_t *mme_ue, ogs_gtp1_sgsn_context_response_t *resp)
+        ogs_gtp_xact_t *xact, mme_ue_t *mme_ue, uint32_t teid,
+        ogs_gtp1_sgsn_context_response_t *resp)
 {
     int rv;
     int gtp1_cause, emm_cause = OGS_NAS_EMM_CAUSE_NETWORK_FAILURE;
     char imsi_bcd[OGS_MAX_IMSI_BCD_LEN+1];
+    int imsi_len = 0;
+    char imeisv_bcd[OGS_MAX_IMEISV_BCD_LEN+1];
+    ogs_nas_mobile_identity_imeisv_t *imeisv = NULL;
     ogs_gtp1_mm_context_decoded_t gtp1_mm_ctx;
     ogs_gtp1_pdp_context_decoded_t gtp1_pdp_ctx;
     enb_ue_t *enb_ue = NULL;
     mme_sess_t *sess = NULL;
-    uint8_t ret_cause = OGS_GTP1_CAUSE_REQUEST_ACCEPTED;
 
     ogs_debug("[Gn] Rx SGSN Context Response");
 
+    /* Commit first. No check below may skip it. */
     rv = ogs_gtp_xact_commit(xact);
     if (rv != OGS_OK) {
         ogs_error("ogs_gtp_xact_commit() failed");
-        return OGS_GTP1_CAUSE_SYSTEM_FAILURE;
+        return OGS_ERROR;
     }
 
     if (!mme_ue) {
         ogs_error("MME-UE Context has already been removed");
-        return OGS_GTP1_CAUSE_IMSI_IMEI_NOT_KNOWN;
+        return OGS_ERROR;
     }
 
     enb_ue = enb_ue_find_by_id(mme_ue->enb_ue_id);
@@ -370,7 +403,7 @@ int mme_gn_handle_sgsn_context_response(
     if (resp->cause.u8 != OGS_GTP1_CAUSE_REQUEST_ACCEPTED) {
         ogs_error("[Gn] Rx SGSN Context Response cause:%u", resp->cause.u8);
         rv = nas_eps_send_tau_reject(enb_ue, mme_ue, emm_cause);
-        return OGS_GTP1_CAUSE_SYSTEM_FAILURE;
+        return OGS_ERROR;
     }
 
     if (!resp->imsi.presence) {
@@ -379,10 +412,13 @@ int mme_gn_handle_sgsn_context_response(
         goto nack_and_reject;
     }
 
-    ogs_buffer_to_bcd(resp->imsi.data, resp->imsi.len, imsi_bcd);
+    if (ogs_gtp1_parse_imsi(&resp->imsi, imsi_bcd, &imsi_len) != OGS_OK) {
+        ogs_error("[Gn] Rx SGSN Context Response with invalid IMSI [len:%d]!",
+                resp->imsi.len);
+        gtp1_cause = OGS_GTP1_CAUSE_MANDATORY_IE_INCORRECT;
+        goto nack_and_reject;
+    }
     ogs_info("    IMSI[%s]", imsi_bcd);
-    mme_ue_set_imsi(mme_ue, imsi_bcd,
-            MME_UE_IMSI_FROM_SGSN_CONTEXT_RESPONSE);
 
     if (!resp->tunnel_endpoint_identifier_control_plane.presence) {
         ogs_error("[Gn] Rx SGSN Context Response with no Tunnel Endpoint Identifier Control Plane!");
@@ -391,6 +427,22 @@ int mme_gn_handle_sgsn_context_response(
     }
 
     mme_ue->gn.sgsn_gn_teid = resp->tunnel_endpoint_identifier_control_plane.u32;
+
+    /* TS 29.060 8.2: The SGSN shall use the TEID that we have sent in the
+     * request. Check it before the IMSI of the response is used below, because
+     * mme_ue_confirm_imsi() removes the old UE context with the same IMSI. */
+    if (teid != xact->local_teid) {
+        ogs_error("[Gn] Rx SGSN Context Response with invalid TEID "
+                "[0x%x, expected:0x%x]", teid, xact->local_teid);
+        gtp1_cause = OGS_GTP1_CAUSE_SYSTEM_FAILURE;
+        goto nack_and_reject;
+    }
+
+    if (!enb_ue) {
+        ogs_error("ENB-S1 Context has already been removed");
+        gtp1_cause = OGS_GTP1_CAUSE_SYSTEM_FAILURE;
+        goto nack_and_reject;
+    }
 
     if (!resp->mm_context.presence) {
         ogs_error("[Gn] Rx SGSN Context Response with no MM Context!");
@@ -418,12 +470,38 @@ int mme_gn_handle_sgsn_context_response(
         goto nack_and_reject;
     }
 
-    if (gtp1_mm_ctx.imeisv_len > 0) {
-        memcpy(&mme_ue->nas_mobile_identity_imeisv, &gtp1_mm_ctx.imeisv[0],
-               ogs_min(gtp1_mm_ctx.imeisv_len, sizeof(mme_ue->nas_mobile_identity_imeisv)));
-    } else {
+    if (mme_ue_set_imsi(mme_ue, imsi_bcd) != OGS_OK) {
+        ogs_error("[Gn] Cannot set IMSI from SGSN Context Response [UE:%d]",
+                mme_ue->id);
+        gtp1_cause = OGS_GTP1_CAUSE_MANDATORY_IE_INCORRECT;
+        goto nack_and_reject;
+    }
+    /* Replace the old UE context now. The sessions of the SGSN are added to
+     * this UE below. */
+    mme_ue_confirm_imsi(mme_ue);
+
+    /*
+     * Forget the IMEISV of an earlier procedure first. If the SGSN sends none
+     * or an invalid one, the previous one must not be sent to another SGSN.
+     */
+    memset(&mme_ue->nas_mobile_identity_imeisv, 0,
+            sizeof(mme_ue->nas_mobile_identity_imeisv));
+
+    imeisv = (ogs_nas_mobile_identity_imeisv_t *)gtp1_mm_ctx.imeisv;
+    if (gtp1_mm_ctx.imeisv_len == 0) {
         /* 3GPP TS 23.401 D3.6: we need to request IMEI to the UE over EUTRAN */
-        ret_cause = OGS_GTP1_CAUSE_REQUEST_IMEI;
+        ogs_info("[Gn] No IMEISV in SGSN Context Response [UE:%d]", mme_ue->id);
+    } else if (imeisv->type != OGS_NAS_MOBILE_IDENTITY_IMEISV ||
+                ogs_nas_imeisv_to_bcd(imeisv, gtp1_mm_ctx.imeisv_len,
+                    imeisv_bcd) != OGS_OK) {
+        /* The IMEISV is optional. Go on as if the SGSN had sent none.
+         * imeisv_bcd is only used to check the digits. */
+        ogs_error("[Gn] Ignore invalid IMEISV in SGSN Context Response "
+                "[UE:%d,type:%d,len:%d]", mme_ue->id,
+                imeisv->type, gtp1_mm_ctx.imeisv_len);
+    } else {
+        memcpy(&mme_ue->nas_mobile_identity_imeisv, imeisv,
+                sizeof(mme_ue->nas_mobile_identity_imeisv));
     }
 
     mme_ue->ms_network_capability.length = gtp1_mm_ctx.ms_network_capability_len;
@@ -432,6 +510,8 @@ int mme_gn_handle_sgsn_context_response(
              ogs_min(gtp1_mm_ctx.ms_network_capability_len, sizeof(mme_ue->ms_network_capability) - 1));
     /* TODO: how to fill first byte of mme_ue->ms_network_capability ? */
 
+    /* The KASME derived from the SGSN context is a mapped EPS context. */
+    mme_ue->nas_eps.mme.tsc = 1;
     mme_ue->nas_eps.mme.ksi = gtp1_mm_ctx.ksi;
     /* 3GPP TS 33.401 A.10, A.11: */
     mme_ue->noncemme = ogs_random32();
@@ -454,16 +534,17 @@ int mme_gn_handle_sgsn_context_response(
         gtp1_cause = OGS_GTP1_CAUSE_SYSTEM_FAILURE;
         goto nack_and_reject;
     }
-    /* Store sess id to be able to retrieve it later on from xact: */
-    xact->data = OGS_UINT_TO_POINTER(sess->pti);
+    xact->data = OGS_UINT_TO_POINTER(sess->id);
 
-    return ret_cause;
+    mme_s6a_send_air_from_gn(enb_ue, mme_ue, xact);
+
+    return OGS_OK;
 
 nack_and_reject:
     rv = mme_gtp1_send_sgsn_context_ack(mme_ue, gtp1_cause, xact);
     ogs_info("[%s] TAU Reject [OGS_NAS_EMM_CAUSE:%d]", mme_ue->imsi_bcd, emm_cause);
     rv = nas_eps_send_tau_reject(enb_ue, mme_ue, emm_cause);
-    return OGS_GTP1_CAUSE_SYSTEM_FAILURE;
+    return OGS_ERROR;
 }
 
 /* TS 29.060 7.5.5 SGSN Context Acknowledge */
@@ -526,6 +607,7 @@ void mme_gn_handle_ran_information_relay(
     ogs_eps_tai_t *target_tai;
     S1AP_Global_ENB_ID_t *global_ENB_ID = NULL;
     uint32_t target_enb_id;
+    ogs_plmn_id_t target_plmn_id;
     mme_enb_t *target_enb = NULL;
     int rv;
 
@@ -578,7 +660,19 @@ void mme_gn_handle_ran_information_relay(
         goto cleanup;
     }
 
-    ogs_s1ap_ENB_ID_to_uint32(global_ENB_ID->eNB_ID, &target_enb_id);
+    if (ogs_s1ap_ENB_ID_to_uint32(
+                global_ENB_ID->eNB_ID, &target_enb_id) != OGS_OK) {
+        ogs_warn("[Gn] Rx RAN Information Relay: invalid or unsupported eNB-ID");
+        goto cleanup;
+    }
+
+    if (!global_ENB_ID->pLMNidentity.buf ||
+            global_ENB_ID->pLMNidentity.size != sizeof(target_plmn_id)) {
+        ogs_error("[Gn] Rx RAN Information Relay: invalid PLMN Identity");
+        goto cleanup;
+    }
+    memcpy(&target_plmn_id, global_ENB_ID->pLMNidentity.buf,
+            sizeof(target_plmn_id));
 
     ogs_debug("    Target : ENB_ID[%s:%d], TAC[%d]",
               global_ENB_ID->eNB_ID->present ==
@@ -587,9 +681,13 @@ void mme_gn_handle_ran_information_relay(
                   S1AP_ENB_ID_PR_macroENB_ID ? "Macro" : "Others",
               target_enb_id, target_tai->tac);
 
-    target_enb = mme_enb_find_by_enb_id(target_enb_id);
+    target_enb = mme_enb_find_by_enb_id(
+            &target_plmn_id, global_ENB_ID->eNB_ID->present, target_enb_id);
     if (target_enb == NULL) {
-        ogs_warn("[Gn] Rx RAN Information Relay: cannot find target eNB-id[0x%x]", target_enb_id);
+        ogs_warn("[Gn] Rx RAN Information Relay: "
+                "cannot find target eNB-id[%d:0x%x] PLMN[0x%06x]",
+                global_ENB_ID->eNB_ID->present, target_enb_id,
+                ogs_plmn_id_hexdump(&target_plmn_id));
         goto cleanup;
     }
 

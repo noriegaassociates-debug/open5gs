@@ -36,7 +36,7 @@ void bsf_context_init(void)
 
     ogs_log_install_domain(&__bsf_log_domain, "bsf", ogs_core()->log.level);
 
-    ogs_pool_init(&bsf_sess_pool, ogs_app()->pool.sess);
+    ogs_pool_init(&bsf_sess_pool, ogs_runtime()->pool.sess);
 
     self.ipv4addr_hash = ogs_hash_make();
     ogs_assert(self.ipv4addr_hash);
@@ -84,7 +84,7 @@ int bsf_context_parse_config(void)
     ogs_yaml_iter_t root_iter;
     int idx = 0;
 
-    document = ogs_app()->document;
+    document = ogs_config()->document;
     ogs_assert(document);
 
     rv = bsf_context_prepare();
@@ -93,14 +93,20 @@ int bsf_context_parse_config(void)
     ogs_yaml_iter_init(&root_iter, document);
     while (ogs_yaml_iter_next(&root_iter)) {
         const char *root_key = ogs_yaml_iter_key(&root_iter);
-        ogs_assert(root_key);
+        if (!root_key) {
+            ogs_error("Invalid top-level configuration key");
+            return OGS_ERROR;
+        }
         if ((!strcmp(root_key, "bsf")) &&
-            (idx++ == ogs_app()->config_section_id)) {
+            (idx++ == ogs_config()->section_id)) {
             ogs_yaml_iter_t bsf_iter;
             ogs_yaml_iter_recurse(&root_iter, &bsf_iter);
             while (ogs_yaml_iter_next(&bsf_iter)) {
                 const char *bsf_key = ogs_yaml_iter_key(&bsf_iter);
-                ogs_assert(bsf_key);
+                if (!bsf_key) {
+                    ogs_error("Invalid key in bsf");
+                    return OGS_ERROR;
+                }
                 if (!strcmp(bsf_key, "default")) {
                     /* handle config in sbi library */
                 } else if (!strcmp(bsf_key, "sbi")) {
@@ -135,7 +141,7 @@ bsf_sess_t *bsf_sess_add_by_ip_address(
     ogs_pool_alloc(&bsf_sess_pool, &sess);
     if (!sess) {
         ogs_error("Maximum number of session[%lld] reached",
-            (long long)ogs_app()->pool.sess);
+            (long long)ogs_runtime()->pool.sess);
         return NULL;
     }
     memset(sess, 0, sizeof *sess);
@@ -317,8 +323,16 @@ bsf_sess_t *bsf_sess_find_by_snssai_and_dnn(ogs_s_nssai_t *s_nssai, char *dnn)
 
 bsf_sess_t *bsf_sess_find_by_binding_id(char *binding_id)
 {
+    uint32_t index;
+
     ogs_assert(binding_id);
-    return bsf_sess_find(atoll(binding_id));
+
+    if (ogs_sbi_resource_index_from_string(&index, binding_id) == false) {
+        ogs_error("Invalid Binding ID [%s]", binding_id);
+        return NULL;
+    }
+
+    return bsf_sess_find(index);
 }
 
 bsf_sess_t *bsf_sess_find_by_ipv4addr(

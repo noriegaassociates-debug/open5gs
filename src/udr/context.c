@@ -67,7 +67,7 @@ int udr_context_parse_config(void)
     ogs_yaml_iter_t root_iter;
     int idx = 0;
 
-    document = ogs_app()->document;
+    document = ogs_config()->document;
     ogs_assert(document);
 
     rv = udr_context_prepare();
@@ -76,14 +76,20 @@ int udr_context_parse_config(void)
     ogs_yaml_iter_init(&root_iter, document);
     while (ogs_yaml_iter_next(&root_iter)) {
         const char *root_key = ogs_yaml_iter_key(&root_iter);
-        ogs_assert(root_key);
+        if (!root_key) {
+            ogs_error("Invalid top-level configuration key");
+            return OGS_ERROR;
+        }
         if ((!strcmp(root_key, "udr")) &&
-            (idx++ == ogs_app()->config_section_id)) {
+            (idx++ == ogs_config()->section_id)) {
             ogs_yaml_iter_t udr_iter;
             ogs_yaml_iter_recurse(&root_iter, &udr_iter);
             while (ogs_yaml_iter_next(&udr_iter)) {
                 const char *udr_key = ogs_yaml_iter_key(&udr_iter);
-                ogs_assert(udr_key);
+                if (!udr_key) {
+                    ogs_error("Invalid key in udr");
+                    return OGS_ERROR;
+                }
                 if (!strcmp(udr_key, "default")) {
                     /* handle config in sbi library */
                 } else if (!strcmp(udr_key, "sbi")) {

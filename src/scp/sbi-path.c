@@ -373,9 +373,14 @@ static int request_handler(ogs_sbi_request_t *request, void *data)
             }
         } else if (!strcasecmp(key,
                     OGS_SBI_CUSTOM_DISCOVERY_REQUESTER_FEATURES)) {
-            if (val)
-                discovery_option->requester_features =
-                    ogs_uint64_from_string_hexadecimal(val);
+            if (val) {
+                /* An invalid value leaves 0, so no feature narrows discovery */
+                discovery_option->requester_features = 0;
+                if (ogs_sbi_supported_features_from_string(
+                            &discovery_option->requester_features,
+                            val) == false)
+                    ogs_error("Invalid requester-features [%s]", val);
+            }
         } else {
             /* ':scheme' and ':authority' will be automatically filled in later */
         }
@@ -781,7 +786,7 @@ static int request_handler(ogs_sbi_request_t *request, void *data)
     e->h.sbi.request = request;
     e->h.sbi.data = data;
 
-    rv = ogs_queue_push(ogs_app()->queue, e);
+    rv = ogs_queue_push(ogs_runtime()->queue, e);
     if (rv != OGS_OK) {
         ogs_error("ogs_queue_push() failed:%d", (int)rv);
 
@@ -887,8 +892,6 @@ static int nf_discover_handler(
     ogs_sbi_client_t *sepp_client = NULL;
 
     ogs_assert(assoc);
-    request = assoc->request;
-    ogs_assert(request);
     service_name = assoc->service_name;
     ogs_assert(service_name);
 
@@ -972,6 +975,25 @@ static int nf_discover_handler(
     }
 
     ogs_nnrf_disc_handle_nf_discover_search_result(message.SearchResult);
+
+    /*
+     * [Issue #5369]
+     *
+     * The stream owns the request. If the requester has closed the stream
+     * while the SCP was waiting for the NRF, the request has been freed, so
+     * do not touch assoc->request before this check.
+     *
+     * The search result is stored above in any case. Later requests can use
+     * it. Without a stream, no error is sent in the cleanup below.
+     */
+    if (!stream) {
+        strerror = ogs_msprintf("Requester is gone during NF discovery");
+        res_status = OGS_SBI_HTTP_STATUS_GATEWAY_TIMEOUT;
+        goto cleanup;
+    }
+
+    request = assoc->request;
+    ogs_assert(request);
 
     nf_instance = ogs_sbi_nf_instance_find_by_discovery_param(
             target_nf_type, requester_nf_type, discovery_option);
@@ -1128,6 +1150,14 @@ static int sepp_discover_handler(
     }
 
     ogs_nnrf_disc_handle_nf_discover_search_result(message.SearchResult);
+
+    /* [Issue #5369] The request is freed with its stream.
+     * See nf_discover_handler(). */
+    if (!stream) {
+        strerror = ogs_msprintf("Requester is gone during SEPP discovery");
+        res_status = OGS_SBI_HTTP_STATUS_GATEWAY_TIMEOUT;
+        goto cleanup;
+    }
 
     /*****************************
      * Check if SEPP is discovered

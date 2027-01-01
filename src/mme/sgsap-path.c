@@ -81,7 +81,12 @@ int sgsap_send_to_vlr_with_sid(
     ogs_assert(vlr);
     ogs_assert(pkbuf);
     sock = vlr->sock;
-    ogs_assert(sock);
+    if (!sock) {
+        /* The SGs association can be lost at any time. */
+        ogs_error("VLR is not connected");
+        ogs_pkbuf_free(pkbuf);
+        return OGS_ERROR;
+    }
 
     ogs_debug("    StreamNO[%d] VLR-IP[%s]",
             stream_no, ogs_sockaddr_to_string_static(vlr->sa_list));
@@ -98,7 +103,15 @@ int sgsap_send_to_vlr(mme_ue_t *mme_ue, ogs_pkbuf_t *pkbuf)
 
     ogs_assert(mme_ue);
     csmap = mme_ue->csmap;
-    ogs_assert(csmap);
+    if (!csmap) {
+        /*
+         * The UE can move to a tracking area without a VLR while it is
+         * being paged for the VLR that served it before.
+         */
+        ogs_error("[%s] No VLR serves the UE", mme_ue->imsi_bcd);
+        ogs_pkbuf_free(pkbuf);
+        return OGS_ERROR;
+    }
     vlr = csmap->vlr;
     ogs_assert(vlr);
 

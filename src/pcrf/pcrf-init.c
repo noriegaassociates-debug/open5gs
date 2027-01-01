@@ -32,7 +32,7 @@ int pcrf_initialize(void)
     int rv;
 
 #define APP_NAME "pcrf"
-    rv = ogs_app_parse_local_conf(APP_NAME);
+    rv = ogs_config_parse_local_conf(APP_NAME);
     if (rv != OGS_OK) return rv;
 
     pcrf_metrics_init();
@@ -41,7 +41,7 @@ int pcrf_initialize(void)
     pcrf_event_init();
 
     rv = ogs_log_config_domain(
-            ogs_app()->logger.domain, ogs_app()->logger.level);
+            ogs_config()->logger.domain, ogs_config()->logger.level);
     if (rv != OGS_OK) return rv;
 
     rv = ogs_metrics_context_parse_config(APP_NAME);
@@ -52,9 +52,24 @@ int pcrf_initialize(void)
 
     ogs_metrics_context_open(ogs_metrics_self());
 
-    if (ogs_app()->db_uri) {
-        rv = ogs_dbi_init(ogs_app()->db_uri);
-        if (rv != OGS_OK) return rv;
+    if (!ogs_dbi_policy_self()->policy_presence &&
+            !ogs_config()->subscriber_file && !ogs_config()->db_uri) {
+        ogs_error("No policies and no subscribers: "
+                "set policy_file, subscriber_file or db_uri in '%s'",
+                ogs_config()->file);
+        return OGS_ERROR;
+    }
+
+    rv = ogs_dbi_subscriber_file_init(ogs_config()->subscriber_file);
+    if (rv != OGS_OK) {
+        ogs_error("ogs_dbi_subscriber_file_init() failed");
+        return rv;
+    }
+
+    rv = ogs_dbi_mongodb_init(ogs_config()->db_uri);
+    if (rv != OGS_OK) {
+        ogs_error("ogs_dbi_mongodb_init() failed");
+        return rv;
     }
 
     rv = pcrf_fd_init();
@@ -78,9 +93,8 @@ void pcrf_terminate(void)
 
     pcrf_fd_final();
 
-    if (ogs_app()->db_uri) {
-        ogs_dbi_final();
-    }
+    ogs_dbi_mongodb_final();
+    ogs_dbi_subscriber_file_final();
 
     pcrf_context_final();
     pcrf_event_final();
@@ -97,8 +111,8 @@ static void pcrf_main(void *data)
     ogs_fsm_init(&pcrf_sm, pcrf_state_initial, pcrf_state_final, 0);
 
     for ( ;; ) {
-        ogs_pollset_poll(ogs_app()->pollset,
-                ogs_timer_mgr_next(ogs_app()->timer_mgr));
+        ogs_pollset_poll(ogs_runtime()->pollset,
+                ogs_timer_mgr_next(ogs_runtime()->timer_mgr));
 
         /*
          * After ogs_pollset_poll(), ogs_timer_mgr_expire() must be called.
@@ -111,12 +125,12 @@ static void pcrf_main(void *data)
          * because 'if rv == OGS_DONE' statement is exiting and
          * not calling ogs_timer_mgr_expire().
          */
-        ogs_timer_mgr_expire(ogs_app()->timer_mgr);
+        ogs_timer_mgr_expire(ogs_runtime()->timer_mgr);
 
         for ( ;; ) {
             pcrf_event_t *e = NULL;
 
-            rv = ogs_queue_trypop(ogs_app()->queue, (void**)&e);
+            rv = ogs_queue_trypop(ogs_runtime()->queue, (void**)&e);
             ogs_assert(rv != OGS_ERROR);
 
             if (rv == OGS_DONE)

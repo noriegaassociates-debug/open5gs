@@ -43,14 +43,11 @@ typedef struct ogs_mongoc_s {
     void *client;
     void *database;
 
-#if MONGOC_CHECK_VERSION(1, 9, 0)
-    mongoc_change_stream_t *stream;
-#endif
-
     char *masked_db_uri;
 
     struct {
         void *subscriber;
+        void *eir;
     } collection;
 } ogs_mongoc_t;
 
@@ -58,11 +55,13 @@ int ogs_mongoc_init(const char *db_uri);
 void ogs_mongoc_final(void);
 ogs_mongoc_t *ogs_mongoc(void);
 
-int ogs_dbi_init(const char *db_uri);
-void ogs_dbi_final(void);
-
-int ogs_dbi_collection_watch_init(void);
-int ogs_dbi_poll_change_stream(void);
+/*
+ * Connect to MongoDB. Do nothing if db_uri is NULL. Then, the collections stay
+ * NULL, and MongoDB must not be used. An empty db_uri is an error.
+ * ogs_dbi_mongodb_final() is safe without ogs_dbi_mongodb_init().
+ */
+int ogs_dbi_mongodb_init(const char *db_uri);
+void ogs_dbi_mongodb_final(void);
 
 #ifdef __cplusplus
 }

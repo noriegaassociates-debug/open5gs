@@ -33,7 +33,7 @@ $ mongod --dbpath ./data/db
 Create the TUN device. Interface name will be `ogstun`.
 ```bash
 $ sudo apk add iproute2
-$ sudo ip tuntap add name ogstun mode tun
+$ sudo ip tuntap add name ogstun mode tun user "$(id -u)"
 $ ip link show
 ```
 
@@ -59,7 +59,7 @@ $ ip link show
 
 Install the depedencies for building the source code.
 ```bash
-$ sudo apk add alpine-sdk bison flex git cmake meson bash sudo linux-headers bsd-compat-headers yaml-dev lksctp-tools-dev gnutls-dev libgcrypt-dev libidn-dev c-ares-dev mongo-c-driver-dev libmicrohttpd-dev curl-dev nghttp2-dev talloc-dev
+$ sudo apk add alpine-sdk bison flex git cmake meson bash sudo linux-headers bsd-compat-headers yaml-dev lksctp-tools-dev gnutls-dev libgcrypt-dev libidn-dev mongo-c-driver-dev libmicrohttpd-dev curl-dev nghttp2-dev talloc-dev
 ```
 
 Git clone.

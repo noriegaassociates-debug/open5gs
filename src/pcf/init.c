@@ -29,7 +29,7 @@ int pcf_initialize(void)
     int rv;
 
 #define APP_NAME "pcf"
-    rv = ogs_app_parse_local_conf(APP_NAME);
+    rv = ogs_config_parse_local_conf(APP_NAME);
     if (rv != OGS_OK) return rv;
 
     pcf_metrics_init();
@@ -38,7 +38,7 @@ int pcf_initialize(void)
     pcf_context_init();
 
     rv = ogs_log_config_domain(
-            ogs_app()->logger.domain, ogs_app()->logger.level);
+            ogs_config()->logger.domain, ogs_config()->logger.level);
     if (rv != OGS_OK) return rv;
 
     rv = ogs_sbi_context_parse_config(APP_NAME, "nrf", "scp");
@@ -52,9 +52,24 @@ int pcf_initialize(void)
 
     ogs_metrics_context_open(ogs_metrics_self());
 
-    if (ogs_app()->db_uri) {
-        rv = ogs_dbi_init(ogs_app()->db_uri);
-        if (rv != OGS_OK) return rv;
+    if (!ogs_dbi_policy_self()->policy_presence &&
+            !ogs_config()->subscriber_file && !ogs_config()->db_uri) {
+        ogs_error("No policies and no subscribers: "
+                "set policy_file, subscriber_file or db_uri in '%s'",
+                ogs_config()->file);
+        return OGS_ERROR;
+    }
+
+    rv = ogs_dbi_subscriber_file_init(ogs_config()->subscriber_file);
+    if (rv != OGS_OK) {
+        ogs_error("ogs_dbi_subscriber_file_init() failed");
+        return rv;
+    }
+
+    rv = ogs_dbi_mongodb_init(ogs_config()->db_uri);
+    if (rv != OGS_OK) {
+        ogs_error("ogs_dbi_mongodb_init() failed");
+        return rv;
     }
 
     rv = pcf_sbi_open();
@@ -68,46 +83,20 @@ int pcf_initialize(void)
     return OGS_OK;
 }
 
-static ogs_timer_t *t_termination_holding = NULL;
-
-static void event_termination(void)
-{
-    ogs_sbi_nf_instance_t *nf_instance = NULL;
-
-    /* Sending NF Instance De-registration to NRF */
-    ogs_list_for_each(&ogs_sbi_self()->nf_instance_list, nf_instance)
-        ogs_sbi_nf_fsm_fini(nf_instance);
-
-    /* Gracefully shutdown the server by sending GOAWAY to each session. */
-    ogs_sbi_server_graceful_shutdown_all();
-
-    /* Starting holding timer */
-    t_termination_holding = ogs_timer_add(ogs_app()->timer_mgr, NULL, NULL);
-    ogs_assert(t_termination_holding);
-#define TERMINATION_HOLDING_TIME ogs_time_from_msec(300)
-    ogs_timer_start(t_termination_holding, TERMINATION_HOLDING_TIME);
-
-    /* Sending termination event to the queue */
-    ogs_queue_term(ogs_app()->queue);
-    ogs_pollset_notify(ogs_app()->pollset);
-}
-
 void pcf_terminate(void)
 {
     if (!initialized) return;
 
-    /* Daemon terminating */
-    event_termination();
+    ogs_queue_term(ogs_runtime()->queue);
+    ogs_pollset_notify(ogs_runtime()->pollset);
     ogs_thread_destroy(thread);
-    ogs_timer_delete(t_termination_holding);
 
     pcf_sbi_close();
 
     ogs_metrics_context_close(ogs_metrics_self());
 
-    if (ogs_app()->db_uri) {
-        ogs_dbi_final();
-    }
+    ogs_dbi_mongodb_final();
+    ogs_dbi_subscriber_file_final();
 
     pcf_context_final();
     ogs_sbi_context_final();
@@ -123,8 +112,8 @@ static void pcf_main(void *data)
     ogs_fsm_init(&pcf_sm, pcf_state_initial, pcf_state_final, 0);
 
     for ( ;; ) {
-        ogs_pollset_poll(ogs_app()->pollset,
-                ogs_timer_mgr_next(ogs_app()->timer_mgr));
+        ogs_pollset_poll(ogs_runtime()->pollset,
+                ogs_timer_mgr_next(ogs_runtime()->timer_mgr));
 
         /*
          * After ogs_pollset_poll(), ogs_timer_mgr_expire() must be called.
@@ -137,12 +126,12 @@ static void pcf_main(void *data)
          * because 'if rv == OGS_DONE' statement is exiting and
          * not calling ogs_timer_mgr_expire().
          */
-        ogs_timer_mgr_expire(ogs_app()->timer_mgr);
+        ogs_timer_mgr_expire(ogs_runtime()->timer_mgr);
 
         for ( ;; ) {
             pcf_event_t *e = NULL;
 
-            rv = ogs_queue_trypop(ogs_app()->queue, (void**)&e);
+            rv = ogs_queue_trypop(ogs_runtime()->queue, (void**)&e);
             ogs_assert(rv != OGS_ERROR);
 
             if (rv == OGS_DONE)
@@ -157,6 +146,7 @@ static void pcf_main(void *data)
         }
     }
 done:
-
+    ogs_sbi_nf_fsm_fini_all();
+    ogs_sbi_graceful_shutdown();
     ogs_fsm_fini(&pcf_sm, 0);
 }

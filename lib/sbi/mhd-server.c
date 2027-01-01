@@ -45,8 +45,6 @@ static ogs_sbi_server_t *server_from_stream(ogs_sbi_stream_t *stream);
 static ogs_pool_id_t id_from_stream(ogs_sbi_stream_t *stream);
 static void *stream_find_by_id(ogs_pool_id_t id);
 
-static void xact_attach(ogs_sbi_stream_t *stream, ogs_sbi_xact_t *xact);
-static void xact_detach(ogs_sbi_xact_t *xact);
 
 const ogs_sbi_server_actions_t ogs_mhd_server_actions = {
     server_init,
@@ -63,8 +61,8 @@ const ogs_sbi_server_actions_t ogs_mhd_server_actions = {
     id_from_stream,
     stream_find_by_id,
 
-    xact_attach,
-    xact_detach,
+    /* This backend does not expose a verified TLS client certificate. */
+    NULL, /* peer_certificate */
 };
 
 static void run(short when, ogs_socket_t fd, void *data);
@@ -116,15 +114,6 @@ typedef struct ogs_sbi_session_s {
      */
     ogs_timer_t             *timer;
 
-    /*
-     * Outbound SBI transactions originated by this session. Drained
-     * on session_remove() so response timers are returned to the
-     * pool immediately when the inbound HTTP connection goes away.
-     * See the matching xact_list on the HTTP/2 backend (stream_s in
-     * lib/sbi/nghttp2-server.c).
-     */
-    ogs_list_t              xact_list;
-
     void *data;
 } ogs_sbi_session_t;
 
@@ -150,16 +139,18 @@ static ogs_sbi_session_t *session_add(ogs_sbi_server_t *server,
     ogs_assert(connection);
 
     ogs_pool_id_calloc(&session_pool, &sbi_sess);
-    ogs_assert(sbi_sess);
+    if (!sbi_sess) {
+        ogs_error("Maximum number of sessions [%d] reached",
+                ogs_pool_size(&session_pool));
+        return NULL;
+    }
 
     sbi_sess->server = server;
     sbi_sess->request = request;
     sbi_sess->connection = connection;
 
-    ogs_list_init(&sbi_sess->xact_list);
-
     sbi_sess->timer = ogs_timer_add(
-            ogs_app()->timer_mgr, session_timer_expired,
+            ogs_runtime()->timer_mgr, session_timer_expired,
             OGS_UINT_TO_POINTER(sbi_sess->id));
     if (!sbi_sess->timer) {
         ogs_error("ogs_timer_add() failed");
@@ -177,73 +168,6 @@ static ogs_sbi_session_t *session_add(ogs_sbi_server_t *server,
     return sbi_sess;
 }
 
-static void xact_attach(ogs_sbi_stream_t *stream, ogs_sbi_xact_t *xact)
-{
-    ogs_sbi_session_t *sbi_sess = (ogs_sbi_session_t *)stream;
-
-    ogs_assert(sbi_sess);
-    ogs_assert(xact);
-
-    /*
-     * Invariant: the server-layer wrapper (ogs_sbi_server_attach_xact)
-     * already filtered out the already-attached case. Reaching the
-     * backend with to_stream_list set is a programming error.
-     */
-    ogs_assert(!xact->to_stream_list);
-
-    /*
-     * Cache the list head so xact_detach() can unlink in O(1).
-     * to_stream_list serves as both attachment flag and cached head.
-     */
-    ogs_list_add(&sbi_sess->xact_list, &xact->to_stream_node);
-    xact->to_stream_list = &sbi_sess->xact_list;
-}
-
-static void xact_detach(ogs_sbi_xact_t *xact)
-{
-    ogs_assert(xact);
-
-    /*
-     * Invariant: the server-layer wrapper (ogs_sbi_server_detach_xact)
-     * already filtered out the not-attached case. Reaching the
-     * backend with to_stream_list cleared is a programming error.
-     */
-    ogs_assert(xact->to_stream_list);
-
-    ogs_list_remove(xact->to_stream_list, &xact->to_stream_node);
-
-    xact->to_stream_list = NULL;
-    xact->assoc_stream_id = OGS_INVALID_POOL_ID;
-}
-
-/*
- * Cancel outbound SBI transactions originated by this session before
- * tearing it down. Same rationale as stream_remove_xact_all() on the
- * HTTP/2 backend: release response timers immediately instead of
- * holding pool slots until the SBI client wait timeout.
- */
-static void session_remove_xact_all(ogs_sbi_session_t *sbi_sess)
-{
-    ogs_sbi_xact_t *xact = NULL, *next_xact = NULL;
-
-    ogs_assert(sbi_sess);
-
-    ogs_list_for_each_entry_safe(
-            &sbi_sess->xact_list, next_xact, xact, to_stream_node) {
-        /*
-         * Logged at error level so the cancellation shows up in
-         * production traces alongside the upstream NF activity that
-         * was abandoned. See the matching log in stream_remove() on
-         * the HTTP/2 backend.
-         */
-        ogs_error("Canceling pending outbound SBI transaction "
-                "on MHD session close [xact:%d,session:%d,service:%s]",
-                (int)xact->id, (int)sbi_sess->id,
-                OpenAPI_service_name_ToString(xact->service_name));
-        ogs_sbi_xact_remove(xact);
-    }
-}
-
 static void session_remove(ogs_sbi_session_t *sbi_sess)
 {
     struct MHD_Connection *connection;
@@ -254,8 +178,6 @@ static void session_remove(ogs_sbi_session_t *sbi_sess)
     ogs_assert(server);
 
     ogs_list_remove(&server->session_list, sbi_sess);
-
-    session_remove_xact_all(sbi_sess);
 
     ogs_assert(sbi_sess->timer);
     ogs_timer_delete(sbi_sess->timer);
@@ -370,7 +292,7 @@ static int server_start(ogs_sbi_server_t *server,
     mhd_info = MHD_get_daemon_info(server->mhd, MHD_DAEMON_INFO_LISTEN_FD);
     ogs_assert(mhd_info);
 
-    server->node.poll = ogs_pollset_add(ogs_app()->pollset,
+    server->node.poll = ogs_pollset_add(ogs_runtime()->pollset,
             OGS_POLLIN, mhd_info->listen_fd, run, server->mhd);
     ogs_assert(server->node.poll);
 
@@ -493,7 +415,7 @@ static bool server_send_rspmem_persistent(
 
     session_remove(sbi_sess);
 
-    request->poll.write = ogs_pollset_add(ogs_app()->pollset,
+    request->poll.write = ogs_pollset_add(ogs_runtime()->pollset,
                     OGS_POLLOUT, mhd_socket, run, mhd_daemon);
     ogs_assert(request->poll.write);
 
@@ -558,7 +480,7 @@ static void notify_connection(void *cls,
             mhd_socket = mhd_info->connect_fd;
             ogs_assert(mhd_socket != INVALID_SOCKET);
 
-            poll.read = ogs_pollset_add(ogs_app()->pollset,
+            poll.read = ogs_pollset_add(ogs_runtime()->pollset,
                     OGS_POLLIN, mhd_socket, run, mhd_daemon);
             ogs_assert(poll.read);
             *socket_context = poll.read;
@@ -611,8 +533,11 @@ static _MHD_Result access_handler(
     }
 
     if (!request) {
-        request = ogs_sbi_request_new();
-        ogs_assert(request);
+        request = ogs_sbi_request_new_incoming();
+        if (!request) {
+            ogs_error("ogs_sbi_request_new_incoming() failed");
+            return MHD_NO;
+        }
         *con_cls = request;
 
         ogs_assert(request->http.params);
@@ -684,12 +609,15 @@ static _MHD_Result access_handler(
     }
 
 suspend:
+    sbi_sess = session_add(server, request, connection);
+    if (!sbi_sess) {
+        ogs_error("session_add() failed [%s] %s", method, url);
+        return MHD_NO;
+    }
+    sbi_sess_id = sbi_sess->id;
+
     MHD_suspend_connection(connection);
     request->suspended = true;
-
-    sbi_sess = session_add(server, request, connection);
-    ogs_assert(sbi_sess);
-    sbi_sess_id = sbi_sess->id;
 
     ogs_assert(server->cb);
     rv = server->cb(request, OGS_UINT_TO_POINTER(sbi_sess_id));
@@ -724,7 +652,11 @@ static void notify_completed(
 {
     ogs_sbi_request_t *request = *con_cls;
 
-    ogs_assert(request);
+    if (!request) {
+        ogs_error("MHD request completed without request context [reason:%d]",
+                toe);
+        return;
+    }
     if (request->poll.write)
         ogs_pollset_remove(request->poll.write);
 

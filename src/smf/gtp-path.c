@@ -84,7 +84,6 @@ static void _gtpv1v2_c_recv_cb(short when, ogs_socket_t fd, void *data)
             return;
         }
         gnode->sock = data;
-        smf_gtp_node_new(gnode);
         smf_metrics_inst_global_inc(SMF_METR_GLOB_GAUGE_GTP_PEERS_ACTIVE);
     }
 
@@ -102,12 +101,13 @@ static void _gtpv1v2_c_recv_cb(short when, ogs_socket_t fd, void *data)
         return;
     }
     ogs_assert(e);
-    e->gnode = gnode->data_ptr; /* smf_gtp_node_t */
+    e->gnode = gnode;
     e->pkbuf = pkbuf;
 
-    rv = ogs_queue_push(ogs_app()->queue, e);
+    rv = ogs_queue_push(ogs_runtime()->queue, e);
     if (rv != OGS_OK) {
-        ogs_error("ogs_queue_push() failed:%d", (int)rv);
+        if (rv != OGS_DONE)
+            ogs_error("ogs_queue_push() failed:%d", (int)rv);
         ogs_pkbuf_free(e->pkbuf);
         ogs_event_free(e);
     }
@@ -238,7 +238,7 @@ int smf_gtp_open(void)
         sock = ogs_gtp_server(node);
         if (!sock) return OGS_ERROR;
 
-        node->poll = ogs_pollset_add(ogs_app()->pollset,
+        node->poll = ogs_pollset_add(ogs_runtime()->pollset,
                 OGS_POLLIN, sock->fd, _gtpv1v2_c_recv_cb, sock);
         ogs_assert(node->poll);
     }
@@ -246,7 +246,7 @@ int smf_gtp_open(void)
         sock = ogs_gtp_server(node);
         if (!sock) return OGS_ERROR;
 
-        node->poll = ogs_pollset_add(ogs_app()->pollset,
+        node->poll = ogs_pollset_add(ogs_runtime()->pollset,
                 OGS_POLLIN, sock->fd, _gtpv1v2_c_recv_cb, sock);
         ogs_assert(node->poll);
     }
@@ -265,7 +265,7 @@ int smf_gtp_open(void)
         else if (sock->family == AF_INET6)
             ogs_gtp_self()->gtpu_sock6 = sock;
 
-        node->poll = ogs_pollset_add(ogs_app()->pollset,
+        node->poll = ogs_pollset_add(ogs_runtime()->pollset,
                 OGS_POLLIN, sock->fd, _gtpv1_u_recv_cb, sock);
         ogs_assert(node->poll);
     }
@@ -588,9 +588,24 @@ static bool check_if_router_solicit(ogs_pkbuf_t *pkbuf)
     ip_h = (struct ip *)pkbuf->data;
     if (ip_h->ip_v == 6) {
         struct ip6_hdr *ip6_h = (struct ip6_hdr *)pkbuf->data;
+
+        if (pkbuf->len < sizeof(struct ip6_hdr)) {
+            ogs_error("Invalid IPv6 packet: too short [len:%u]", pkbuf->len);
+            return false;
+        }
+
         if (ip6_h->ip6_nxt == IPPROTO_ICMPV6) {
-            struct icmp6_hdr *icmp_h =
-                (struct icmp6_hdr *)(pkbuf->data + sizeof(struct ip6_hdr));
+            struct icmp6_hdr *icmp_h = NULL;
+
+            if (pkbuf->len <
+                    sizeof(struct ip6_hdr) + sizeof(struct icmp6_hdr)) {
+                ogs_error("Invalid ICMPv6 packet: too short [len:%u]",
+                        pkbuf->len);
+                return false;
+            }
+
+            icmp_h = (struct icmp6_hdr *)
+                (pkbuf->data + sizeof(struct ip6_hdr));
             if (icmp_h->icmp6_type == ND_ROUTER_SOLICIT) {
                 ogs_debug("      Router Solict");
                 return true;

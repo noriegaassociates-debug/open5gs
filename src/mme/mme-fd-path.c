@@ -19,6 +19,7 @@
 
 #include "mme-event.h"
 #include "mme-fd-path.h"
+#include "mme-s13-handler.h"
 
 /* handler for Cancel-Location-Request cb */
 static struct disp_hdl *hdl_s6a_clr = NULL;
@@ -27,6 +28,7 @@ static struct disp_hdl *hdl_s6a_clr = NULL;
 static struct disp_hdl *hdl_s6a_idr = NULL;
 
 static struct session_handler *mme_s6a_reg = NULL;
+static struct session_handler *mme_s13_reg = NULL;
 
 /* s6a process Subscription-Data from avp */
 static int mme_s6a_subscription_data_from_avp(struct avp *avp,
@@ -38,11 +40,17 @@ struct sess_state {
     ogs_pool_id_t enb_ue_id;
     struct timespec ts; /* Time of sending the message */
     ogs_pool_id_t gtp_xact_id; /* GTPv1C (Gn) xact originating this session */
+    uint32_t eir_check_id; /* S13: mme_ue->eir_check_id of this ECR */
 };
 
 static void mme_s6a_aia_cb(void *data, struct msg **msg);
 static void mme_s6a_ula_cb(void *data, struct msg **msg);
 static void mme_s6a_pua_cb(void *data, struct msg **msg);
+static void mme_s13_eca_cb(void *data, struct msg **msg);
+static void mme_s13_ecr_expire_cb(void *data, DiamId_t sender,
+        size_t sender_len, struct msg **req);
+static int mme_s13_push_event(mme_ue_t *mme_ue, enb_ue_t *enb_ue,
+        uint32_t eir_check_id, ogs_diam_s13_message_t *s13_message);
 
 static void state_cleanup(struct sess_state *sess_data, os0_t sid, void *opaque)
 {
@@ -134,6 +142,35 @@ static void mme_store_hss_identity(ogs_diam_s6a_message_t *s6a_message,
     s6a_message->origin_realm_len = (uint16_t)orealm_len;
 }
 
+int mme_s6a_store_msisdn(const uint8_t *data, size_t len,
+        uint8_t *msisdn, int *msisdn_len, char *msisdn_bcd)
+{
+    ogs_assert(data);
+    ogs_assert(msisdn);
+    ogs_assert(msisdn_len);
+    ogs_assert(msisdn_bcd);
+
+    while (len > 0 && data[len-1] == 0xff)
+        len--;
+
+    if (len == 0 || len > OGS_MAX_MSISDN_LEN) {
+        ogs_error("Invalid MSISDN length without padding [%zu], "
+                "expected [1..%d]", len, OGS_MAX_MSISDN_LEN);
+        return OGS_ERROR;
+    }
+
+    /* msisdn_bcd is unchanged on failure, so it always belongs to the same
+     * number as msisdn, which is stored only after this succeeds. */
+    if (!ogs_buffer_to_bcd(data, len, msisdn_bcd, OGS_MAX_MSISDN_BCD_LEN+1)) {
+        ogs_error("Invalid MSISDN digits [len:%zu]", len);
+        return OGS_ERROR;
+    }
+    memcpy(msisdn, data, len);
+    *msisdn_len = len;
+
+    return OGS_OK;
+}
+
 /* s6a process Subscription-Data from avp */
 static int mme_s6a_subscription_data_from_avp(struct avp *avp,
     ogs_subscription_data_t *subscription_data,
@@ -166,12 +203,16 @@ static int mme_s6a_subscription_data_from_avp(struct avp *avp,
         ret = fd_msg_avp_hdr(avpch1, &hdr);
         ogs_assert(ret == 0);
         if (hdr->avp_value->os.data && hdr->avp_value->os.len) {
-            mme_ue->msisdn_len =
-                ogs_min(hdr->avp_value->os.len, OGS_MAX_MSISDN_LEN);
-            memcpy(mme_ue->msisdn, hdr->avp_value->os.data, mme_ue->msisdn_len);
-            ogs_buffer_to_bcd(mme_ue->msisdn,
-                    mme_ue->msisdn_len, mme_ue->msisdn_bcd);
-            *subdatamask = (*subdatamask | OGS_DIAM_S6A_SUBDATA_MSISDN);
+            /* Keep the stored MSISDN if this one does not decode */
+            if (mme_s6a_store_msisdn(
+                    hdr->avp_value->os.data, hdr->avp_value->os.len,
+                    mme_ue->msisdn, &mme_ue->msisdn_len,
+                    mme_ue->msisdn_bcd) != OGS_OK) {
+                ogs_error("Invalid MSISDN [len:%zu] : ignored",
+                        (size_t)hdr->avp_value->os.len);
+            } else {
+                *subdatamask = (*subdatamask | OGS_DIAM_S6A_SUBDATA_MSISDN);
+            }
         }
     }
 
@@ -189,13 +230,16 @@ static int mme_s6a_subscription_data_from_avp(struct avp *avp,
         ret = fd_msg_avp_hdr(avpch1, &hdr);
         ogs_assert(ret == 0);
         if (hdr->avp_value->os.data && hdr->avp_value->os.len) {
-            mme_ue->a_msisdn_len =
-                ogs_min(hdr->avp_value->os.len, OGS_MAX_MSISDN_LEN);
-            memcpy(mme_ue->a_msisdn, hdr->avp_value->os.data,
-                    mme_ue->a_msisdn_len);
-            ogs_buffer_to_bcd(mme_ue->a_msisdn,
-                    mme_ue->a_msisdn_len, mme_ue->a_msisdn_bcd);
-            *subdatamask = (*subdatamask | OGS_DIAM_S6A_SUBDATA_A_MSISDN);
+            /* Keep the stored A-MSISDN if this one does not decode */
+            if (mme_s6a_store_msisdn(
+                    hdr->avp_value->os.data, hdr->avp_value->os.len,
+                    mme_ue->a_msisdn, &mme_ue->a_msisdn_len,
+                    mme_ue->a_msisdn_bcd) != OGS_OK) {
+                ogs_error("Invalid A-MSISDN [len:%zu] : ignored",
+                        (size_t)hdr->avp_value->os.len);
+            } else {
+                *subdatamask = (*subdatamask | OGS_DIAM_S6A_SUBDATA_A_MSISDN);
+            }
         }
     }
 
@@ -322,6 +366,11 @@ static int mme_s6a_subscription_data_from_avp(struct avp *avp,
         while (avpch2) {
             ret = fd_msg_avp_hdr(avpch2, &hdr);
             ogs_assert(ret == 0);
+            if (!ogs_diam_avp_is_resolved(avpch2)) {
+                fd_msg_browse(avpch2, MSG_BRW_NEXT, &avpch2, NULL);
+                continue;
+            }
+
             switch(hdr->avp_code) {
 
             /* AVP: 'Context-Identifier'(1423)
@@ -463,6 +512,11 @@ static int mme_s6a_subscription_data_from_avp(struct avp *avp,
                 while (avpch3) {
                     ret = fd_msg_avp_hdr(avpch3, &hdr);
                     ogs_assert(ret == 0);
+                    if (!ogs_diam_avp_is_resolved(avpch3)) {
+                        fd_msg_browse(avpch3, MSG_BRW_NEXT, &avpch3, NULL);
+                        continue;
+                    }
+
                     switch(hdr->avp_code) {
                     case OGS_DIAM_S6A_AVP_CODE_SERVED_PARTY_IP_ADDRESS:
                         memset(&addr, 0, sizeof(addr));
@@ -658,6 +712,11 @@ static int mme_s6a_subscription_data_from_avp(struct avp *avp,
                         ret = fd_msg_avp_hdr(avpch4, &hdr);
                         /* Clang scan-build SA: Value stored is not used: add ogs_assert(). */
                         ogs_assert(ret == 0);
+                        if (!ogs_diam_avp_is_resolved(avpch4)) {
+                            fd_msg_browse(avpch4, MSG_BRW_NEXT, &avpch4, NULL);
+                            continue;
+                        }
+
                         switch(hdr->avp_code) {
                         case OGS_DIAM_S6A_AVP_CODE_MIP_HOME_AGENT_ADDRESS:
                             memset(&addr, 0, sizeof(addr));
@@ -793,6 +852,8 @@ static void _mme_s6a_send_air(enb_ue_t *enb_ue, mme_ue_t *mme_ue,
 
     /* Clear Security Context */
     CLEAR_SECURITY_CONTEXT(mme_ue);
+    /* A response to an earlier challenge cannot satisfy this AIR. */
+    mme_ue->xres_len = 0;
 
     /* Create the random value to store with the session */
     sess_data = ogs_calloc(1, sizeof (*sess_data));
@@ -1024,7 +1085,7 @@ static void mme_s6a_aia_cb(void *data, struct msg **msg)
      * contains an IANA-managed 32-bit address space representing errors.
      * Reference: RFC 6733
      */
-    ret = fd_msg_search_avp(*msg, ogs_diam_result_code, &avp);
+    ret = ogs_diam_msg_search_avp(*msg, ogs_diam_result_code, &avp);
     ogs_assert(ret == 0);
     if (avp) {
         ret = fd_msg_avp_hdr(avp, &hdr);
@@ -1033,7 +1094,7 @@ static void mme_s6a_aia_cb(void *data, struct msg **msg)
         s6a_message->err = &s6a_message->result_code;
         ogs_debug("    Result Code: %d", hdr->avp_value->i32);
     } else {
-        ret = fd_msg_search_avp(*msg, ogs_diam_experimental_result, &avp);
+        ret = ogs_diam_msg_search_avp(*msg, ogs_diam_experimental_result, &avp);
         ogs_assert(ret == 0);
         if (avp) {
             ret = fd_avp_search_avp(
@@ -1060,7 +1121,7 @@ static void mme_s6a_aia_cb(void *data, struct msg **msg)
      * Origin-Host AVP is guaranteed to be unique within a single host.
      * Reference: RFC 6733
      */
-    ret = fd_msg_search_avp(*msg, ogs_diam_origin_host, &avp);
+    ret = ogs_diam_msg_search_avp(*msg, ogs_diam_origin_host, &avp);
     ogs_assert(ret == 0);
     if (avp) {
         ret = fd_msg_avp_hdr(avp, &hdr);
@@ -1081,7 +1142,7 @@ static void mme_s6a_aia_cb(void *data, struct msg **msg)
      * to the Diameter header as possible.
      * Reference: RFC 6733
      */
-    ret = fd_msg_search_avp(*msg, ogs_diam_origin_realm, &avp);
+    ret = ogs_diam_msg_search_avp(*msg, ogs_diam_origin_realm, &avp);
     ogs_assert(ret == 0);
     if (avp) {
         ret = fd_msg_avp_hdr(avp, &hdr);
@@ -1120,7 +1181,8 @@ static void mme_s6a_aia_cb(void *data, struct msg **msg)
          * E-UTRAN vectors used for EPS authentication and key agreement.
          * Reference: 3GPP TS 29.272 7.3.17
          */
-        ret = fd_msg_search_avp(*msg, ogs_diam_s6a_authentication_info, &avp);
+        ret = ogs_diam_msg_search_avp(*msg,
+                ogs_diam_s6a_authentication_info, &avp);
         ogs_assert(ret == 0);
         if (avp) {
             ret = fd_msg_avp_hdr(avp, &hdr);
@@ -1245,14 +1307,14 @@ static void mme_s6a_aia_cb(void *data, struct msg **msg)
         e->enb_ue_id = enb_ue->id;
         e->gtp_xact_id = sess_data->gtp_xact_id;
         e->s6a_message = s6a_message;
-        rv = ogs_queue_push(ogs_app()->queue, e);
+        rv = ogs_queue_push(ogs_runtime()->queue, e);
         if (rv != OGS_OK) {
             ogs_error("ogs_queue_push() failed:%d", (int)rv);
             mme_event_free(e);
             error++;
             goto cleanup;
         } else {
-            ogs_pollset_notify(ogs_app()->pollset);
+            ogs_pollset_notify(ogs_runtime()->pollset);
             /* Transfer ownership of s6a_message to event */
             s6a_message = NULL;
         }
@@ -1584,7 +1646,7 @@ static void mme_s6a_ula_cb(void *data, struct msg **msg)
      * contains an IANA-managed 32-bit address space representing errors.
      * Reference: RFC 6733
      */
-    ret = fd_msg_search_avp(*msg, ogs_diam_result_code, &avp);
+    ret = ogs_diam_msg_search_avp(*msg, ogs_diam_result_code, &avp);
     ogs_assert(ret == 0);
     if (avp) {
         ret = fd_msg_avp_hdr(avp, &hdr);
@@ -1593,7 +1655,7 @@ static void mme_s6a_ula_cb(void *data, struct msg **msg)
         s6a_message->err = &s6a_message->result_code;
         ogs_debug("    Result Code: %d", hdr->avp_value->i32);
     } else {
-        ret = fd_msg_search_avp(*msg, ogs_diam_experimental_result, &avp);
+        ret = ogs_diam_msg_search_avp(*msg, ogs_diam_experimental_result, &avp);
         ogs_assert(ret == 0);
         if (avp) {
             ret = fd_avp_search_avp(avp,
@@ -1620,7 +1682,7 @@ static void mme_s6a_ula_cb(void *data, struct msg **msg)
      * Origin-Host AVP is guaranteed to be unique within a single host.
      * Reference: RFC 6733
      */
-    ret = fd_msg_search_avp(*msg, ogs_diam_origin_host, &avp);
+    ret = ogs_diam_msg_search_avp(*msg, ogs_diam_origin_host, &avp);
     ogs_assert(ret == 0);
     if (avp) {
         ret = fd_msg_avp_hdr(avp, &hdr);
@@ -1641,7 +1703,7 @@ static void mme_s6a_ula_cb(void *data, struct msg **msg)
      * to the Diameter header as possible.
      * Reference: RFC 6733
      */
-    ret = fd_msg_search_avp(*msg, ogs_diam_origin_realm, &avp);
+    ret = ogs_diam_msg_search_avp(*msg, ogs_diam_origin_realm, &avp);
     ogs_assert(ret == 0);
     if (avp) {
         ret = fd_msg_avp_hdr(avp, &hdr);
@@ -1659,69 +1721,83 @@ static void mme_s6a_ula_cb(void *data, struct msg **msg)
     mme_store_hss_identity(s6a_message,
             ohost, ohost_len, orealm, orealm_len);
 
-    /* AVP: 'ULA-Flags'(1406)
-     * The ULA-Flags AVP contains a bit mask, whose meanings are defined in
-     * table in 29.272 7.3.8/1.
-     * Reference: 3GPP TS 29.272-f70
-     */
-    ret = fd_msg_search_avp(*msg, ogs_diam_s6a_ula_flags, &avp);
-    ogs_assert(ret == 0);
-    if (avp) {
-        ret = fd_msg_avp_hdr(avp, &hdr);
+    if (s6a_message->result_code != ER_DIAMETER_SUCCESS) {
+        /* TS 29.272 Table 5.2.1.1.1/2: ULA-Flags and Subscription-Data
+         * are present only on success. Pass the error on, so that the
+         * Attach or Tracking Area Update is rejected. */
+        if (s6a_message->err)
+            ogs_info("    Result Code: %d", s6a_message->result_code);
+        else if (s6a_message->exp_err)
+            ogs_info("    Experimental Result Code: %d",
+                    s6a_message->result_code);
+        else
+            ogs_error("no Experimental-Result-Code");
+    } else {
+        /* AVP: 'ULA-Flags'(1406)
+         * The ULA-Flags AVP contains a bit mask, whose meanings are defined in
+         * table in 29.272 7.3.8/1.
+         * Reference: 3GPP TS 29.272-f70
+         */
+        ret = ogs_diam_msg_search_avp(*msg, ogs_diam_s6a_ula_flags, &avp);
         ogs_assert(ret == 0);
-        ula_message->ula_flags = hdr->avp_value->i32;
-        ogs_debug("    ULA-Flags: %d", ula_message->ula_flags);
-    } else {
-        ogs_error("no_ULA-Flags");
-        error++;
-        goto cleanup;
-    }
-
-    /* AVP: 'Subscription-Data'(1400)
-     * The Subscription-Data AVP contains the information related to the user
-     * profile relevant for EPS and GERAN/UTRAN.
-     * Reference: 3GPP TS 29.272-f70
-     */
-    ret = fd_msg_search_avp(*msg, ogs_diam_s6a_subscription_data, &avp);
-    ogs_assert(ret == 0);
-    if (avp) {
-        ret = mme_s6a_subscription_data_from_avp(avp, subscription_data,
-                                                 mme_ue, &subdatamask);
-        if (ret != 0) {
-            ogs_error("Failed to parse subscription data");
+        if (avp) {
+            ret = fd_msg_avp_hdr(avp, &hdr);
+            ogs_assert(ret == 0);
+            ula_message->ula_flags = hdr->avp_value->i32;
+            ogs_debug("    ULA-Flags: %d", ula_message->ula_flags);
+        } else {
+            ogs_error("no_ULA-Flags");
             error++;
             goto cleanup;
         }
 
-        /* Validate required subscription data fields */
-        if (!(subdatamask & OGS_DIAM_S6A_SUBDATA_NAM)) {
-            mme_ue->network_access_mode = 0;
-            ogs_warn("no subscribed Network-Access-Mode, defaulting to "
-                "PACKET_AND_CIRCUIT (0)");
-        }
-        if (!(subdatamask & OGS_DIAM_S6A_SUBDATA_CC)) {
-            memcpy(mme_ue->charging_characteristics, (uint8_t *)"\x00\x00",
-                OGS_CHRGCHARS_LEN);
-            mme_ue->charging_characteristics_presence = false;
-        }
-        if (!(subdatamask & OGS_DIAM_S6A_SUBDATA_UEAMBR)) {
-            ogs_error("no_AMBR");
+        /* AVP: 'Subscription-Data'(1400)
+         * The Subscription-Data AVP contains the information related to the
+         * user profile relevant for EPS and GERAN/UTRAN.
+         * Reference: 3GPP TS 29.272-f70
+         */
+        ret = ogs_diam_msg_search_avp(*msg,
+                ogs_diam_s6a_subscription_data, &avp);
+        ogs_assert(ret == 0);
+        if (avp) {
+            ret = mme_s6a_subscription_data_from_avp(avp, subscription_data,
+                                                     mme_ue, &subdatamask);
+            if (ret != 0) {
+                ogs_error("Failed to parse subscription data");
+                error++;
+                goto cleanup;
+            }
+
+            /* Validate required subscription data fields */
+            if (!(subdatamask & OGS_DIAM_S6A_SUBDATA_NAM)) {
+                mme_ue->network_access_mode = 0;
+                ogs_warn("no subscribed Network-Access-Mode, defaulting to "
+                    "PACKET_AND_CIRCUIT (0)");
+            }
+            if (!(subdatamask & OGS_DIAM_S6A_SUBDATA_CC)) {
+                memcpy(mme_ue->charging_characteristics, (uint8_t *)"\x00\x00",
+                    OGS_CHRGCHARS_LEN);
+                mme_ue->charging_characteristics_presence = false;
+            }
+            if (!(subdatamask & OGS_DIAM_S6A_SUBDATA_UEAMBR)) {
+                ogs_error("no_AMBR");
+                error++;
+                goto cleanup;
+            }
+            if (!(subdatamask & OGS_DIAM_S6A_SUBDATA_RAU_TAU_TIMER)) {
+                subscription_data->subscribed_rau_tau_timer =
+                    OGS_RAU_TAU_DEFAULT_TIME;
+            }
+            if (!(subdatamask & OGS_DIAM_S6A_SUBDATA_APN_CONFIG)) {
+                ogs_error("no_APN-Configuration-Profile");
+                error++;
+                goto cleanup;
+            }
+        } else {
+            ogs_error("no_Subscription-Data");
             error++;
             goto cleanup;
         }
-        if (!(subdatamask & OGS_DIAM_S6A_SUBDATA_RAU_TAU_TIMER)) {
-            subscription_data->subscribed_rau_tau_timer =
-                OGS_RAU_TAU_DEFAULT_TIME;
-        }
-        if (!(subdatamask & OGS_DIAM_S6A_SUBDATA_APN_CONFIG)) {
-            ogs_error("no_APN-Configuration-Profile");
-            error++;
-            goto cleanup;
-        }
-    } else {
-        ogs_error("no_Subscription-Data");
-        error++;
-        goto cleanup;
     }
 
     /* Send event to MME if no errors */
@@ -1735,14 +1811,14 @@ static void mme_s6a_ula_cb(void *data, struct msg **msg)
         e->mme_ue_id = mme_ue->id;
         e->enb_ue_id = enb_ue->id;
         e->s6a_message = s6a_message;
-        rv = ogs_queue_push(ogs_app()->queue, e);
+        rv = ogs_queue_push(ogs_runtime()->queue, e);
         if (rv != OGS_OK) {
             ogs_error("ogs_queue_push() failed:%d", (int)rv);
             mme_event_free(e);
             error++;
             goto cleanup;
         } else {
-            ogs_pollset_notify(ogs_app()->pollset);
+            ogs_pollset_notify(ogs_runtime()->pollset);
             /* Transfer ownership of s6a_message to event */
             s6a_message = NULL;
         }
@@ -1992,7 +2068,7 @@ static void mme_s6a_pua_cb(void *data, struct msg **msg)
      * contains an IANA-managed 32-bit address space representing errors.
      * Reference: RFC 6733
      */
-    ret = fd_msg_search_avp(*msg, ogs_diam_result_code, &avp);
+    ret = ogs_diam_msg_search_avp(*msg, ogs_diam_result_code, &avp);
     ogs_assert(ret == 0);
     if (avp) {
         ret = fd_msg_avp_hdr(avp, &hdr);
@@ -2001,7 +2077,7 @@ static void mme_s6a_pua_cb(void *data, struct msg **msg)
         s6a_message->err = &s6a_message->result_code;
         ogs_debug("    Result Code: %d", hdr->avp_value->i32);
     } else {
-        ret = fd_msg_search_avp(*msg, ogs_diam_experimental_result, &avp);
+        ret = ogs_diam_msg_search_avp(*msg, ogs_diam_experimental_result, &avp);
         ogs_assert(ret == 0);
         if (avp) {
             ret = fd_avp_search_avp(avp,
@@ -2028,7 +2104,7 @@ static void mme_s6a_pua_cb(void *data, struct msg **msg)
      * Origin-Host AVP is guaranteed to be unique within a single host.
      * Reference: RFC 6733
      */
-    ret = fd_msg_search_avp(*msg, ogs_diam_origin_host, &avp);
+    ret = ogs_diam_msg_search_avp(*msg, ogs_diam_origin_host, &avp);
     ogs_assert(ret == 0);
     if (avp) {
         ret = fd_msg_avp_hdr(avp, &hdr);
@@ -2047,7 +2123,7 @@ static void mme_s6a_pua_cb(void *data, struct msg **msg)
      * to the Diameter header as possible.
      * Reference: RFC 6733
      */
-    ret = fd_msg_search_avp(*msg, ogs_diam_origin_realm, &avp);
+    ret = ogs_diam_msg_search_avp(*msg, ogs_diam_origin_realm, &avp);
     ogs_assert(ret == 0);
     if (avp) {
         ret = fd_msg_avp_hdr(avp, &hdr);
@@ -2066,7 +2142,7 @@ static void mme_s6a_pua_cb(void *data, struct msg **msg)
      * Reference: 3GPP TS 29.272-f70
      * Note: This AVP is optional, so no error if not present
      */
-    ret = fd_msg_search_avp(*msg, ogs_diam_s6a_pua_flags, &avp);
+    ret = ogs_diam_msg_search_avp(*msg, ogs_diam_s6a_pua_flags, &avp);
     ogs_assert(ret == 0);
     if (avp) {
         ret = fd_msg_avp_hdr(avp, &hdr);
@@ -2089,14 +2165,14 @@ static void mme_s6a_pua_cb(void *data, struct msg **msg)
         e->mme_ue_id = mme_ue->id;
         e->enb_ue_id = enb_ue->id;
         e->s6a_message = s6a_message;
-        rv = ogs_queue_push(ogs_app()->queue, e);
+        rv = ogs_queue_push(ogs_runtime()->queue, e);
         if (rv != OGS_OK) {
             ogs_error("ogs_queue_push() failed:%d", (int)rv);
             mme_event_free(e);
             error++;
             goto cleanup;
         } else {
-            ogs_pollset_notify(ogs_app()->pollset);
+            ogs_pollset_notify(ogs_runtime()->pollset);
             /* Transfer ownership of s6a_message to event */
             s6a_message = NULL;
         }
@@ -2204,7 +2280,7 @@ static int mme_s6a_clr_cb(struct msg **msg, struct avp *avp,
     clr_message = &s6a_message->clr_message;
 
     /* Get User-Name AVP */
-    ret = fd_msg_search_avp(qry, ogs_diam_user_name, &avp);
+    ret = ogs_diam_msg_search_avp(qry, ogs_diam_user_name, &avp);
     ogs_assert(ret == 0);
     if (!avp) {
         ogs_error("User-Name AVP not found");
@@ -2214,14 +2290,20 @@ static int mme_s6a_clr_cb(struct msg **msg, struct avp *avp,
 
     ret = fd_msg_avp_hdr(avp, &hdr);
     ogs_assert(ret == 0);
-    if (!hdr->avp_value->os.data || hdr->avp_value->os.len == 0) {
-        ogs_error("Invalid User-Name AVP data");
+    /*
+     * Check the whole AVP before copying it. A longer User-Name, or one with
+     * an embedded NUL, must not be cut down to the IMSI of another UE.
+     */
+    if (!ogs_bcd_string_is_valid_n((char *)hdr->avp_value->os.data,
+                hdr->avp_value->os.len, 1, OGS_MAX_IMSI_BCD_LEN)) {
+        ogs_error("Invalid User-Name in Cancel Location [len:%zu]",
+                (size_t)hdr->avp_value->os.len);
         result_code = OGS_DIAM_INVALID_AVP_VALUE;
         goto error_out;
     }
 
-    ogs_cpystrn(imsi_bcd, (char*)hdr->avp_value->os.data,
-        ogs_min(hdr->avp_value->os.len, OGS_MAX_IMSI_BCD_LEN)+1);
+    memcpy(imsi_bcd, hdr->avp_value->os.data, hdr->avp_value->os.len);
+    imsi_bcd[hdr->avp_value->os.len] = 0;
 
     mme_ue = mme_ue_find_by_imsi_bcd(imsi_bcd);
     if (!mme_ue) {
@@ -2231,7 +2313,7 @@ static int mme_s6a_clr_cb(struct msg **msg, struct avp *avp,
     }
 
     /* Get Cancellation-Type AVP */
-    ret = fd_msg_search_avp(qry, ogs_diam_s6a_cancellation_type, &avp);
+    ret = ogs_diam_msg_search_avp(qry, ogs_diam_s6a_cancellation_type, &avp);
     ogs_assert(ret == 0);
     if (!avp) {
         ogs_error("Cancellation-Type AVP not found");
@@ -2244,7 +2326,7 @@ static int mme_s6a_clr_cb(struct msg **msg, struct avp *avp,
     clr_message->cancellation_type = hdr->avp_value->i32;
 
     /* Get CLR-Flags AVP (optional) */
-    ret = fd_msg_search_avp(qry, ogs_diam_s6a_clr_flags, &avp);
+    ret = ogs_diam_msg_search_avp(qry, ogs_diam_s6a_clr_flags, &avp);
     ogs_assert(ret == 0);
     if (avp) {
         ret = fd_msg_avp_hdr(avp, &hdr);
@@ -2290,13 +2372,13 @@ static int mme_s6a_clr_cb(struct msg **msg, struct avp *avp,
     }
     e->mme_ue_id = mme_ue->id;
     e->s6a_message = s6a_message;
-    rv = ogs_queue_push(ogs_app()->queue, e);
+    rv = ogs_queue_push(ogs_runtime()->queue, e);
     if (rv != OGS_OK) {
         ogs_error("ogs_queue_push() failed:%d", (int)rv);
         ogs_free(s6a_message);
         mme_event_free(e);
     } else {
-        ogs_pollset_notify(ogs_app()->pollset);
+        ogs_pollset_notify(ogs_runtime()->pollset);
         /* Transfer ownership of s6a_message to event */
         s6a_message = NULL;
     }
@@ -2348,6 +2430,7 @@ static int mme_s6a_idr_cb(struct msg **msg, struct avp *avp,
     int ret, rv;
     char imsi_bcd[OGS_MAX_IMSI_BCD_LEN+1];
     uint32_t result_code;
+    uint32_t experimental_result_code;
     bool has_subscriber_data;
     struct msg *ans, *qry;
     mme_event_t *e;
@@ -2361,6 +2444,7 @@ static int mme_s6a_idr_cb(struct msg **msg, struct avp *avp,
 
     /* Initialize variables */
     result_code = 0;
+    experimental_result_code = 0;
     has_subscriber_data = false;
     e = NULL;
     mme_ue = NULL;
@@ -2392,7 +2476,7 @@ static int mme_s6a_idr_cb(struct msg **msg, struct avp *avp,
     subscription_data = &idr_message->subscription_data;
 
     /* Get User-Name AVP */
-    ret = fd_msg_search_avp(qry, ogs_diam_user_name, &avp);
+    ret = ogs_diam_msg_search_avp(qry, ogs_diam_user_name, &avp);
     ogs_assert(ret == 0);
     if (!avp) {
         ogs_error("User-Name AVP not found");
@@ -2402,24 +2486,30 @@ static int mme_s6a_idr_cb(struct msg **msg, struct avp *avp,
 
     ret = fd_msg_avp_hdr(avp, &hdr);
     ogs_assert(ret == 0);
-    if (!hdr->avp_value->os.data || hdr->avp_value->os.len == 0) {
-        ogs_error("Invalid User-Name AVP data");
+    /*
+     * Check the whole AVP before copying it. A longer User-Name, or one with
+     * an embedded NUL, must not be cut down to the IMSI of another UE.
+     */
+    if (!ogs_bcd_string_is_valid_n((char *)hdr->avp_value->os.data,
+                hdr->avp_value->os.len, 1, OGS_MAX_IMSI_BCD_LEN)) {
+        ogs_error("Invalid User-Name in Insert Subscriber Data [len:%zu]",
+                (size_t)hdr->avp_value->os.len);
         result_code = OGS_DIAM_INVALID_AVP_VALUE;
         goto error_out;
     }
 
-    ogs_cpystrn(imsi_bcd, (char*)hdr->avp_value->os.data,
-        ogs_min(hdr->avp_value->os.len, OGS_MAX_IMSI_BCD_LEN)+1);
+    memcpy(imsi_bcd, hdr->avp_value->os.data, hdr->avp_value->os.len);
+    imsi_bcd[hdr->avp_value->os.len] = 0;
 
     mme_ue = mme_ue_find_by_imsi_bcd(imsi_bcd);
     if (!mme_ue) {
         ogs_error("Insert Subscriber Data for Unknown IMSI[%s]", imsi_bcd);
-        result_code = OGS_DIAM_S6A_ERROR_USER_UNKNOWN;
+        experimental_result_code = OGS_DIAM_S6A_ERROR_USER_UNKNOWN;
         goto error_out;
     }
 
     /* AVP: 'Subscription-Data'(1400) - Optional */
-    ret = fd_msg_search_avp(qry, ogs_diam_s6a_subscription_data, &avp);
+    ret = ogs_diam_msg_search_avp(qry, ogs_diam_s6a_subscription_data, &avp);
     ogs_assert(ret == 0);
     if (avp) {
         ret = fd_msg_avp_hdr(avp, &hdr);
@@ -2433,7 +2523,7 @@ static int mme_s6a_idr_cb(struct msg **msg, struct avp *avp,
                 mme_ue, &subdatamask);
             if (ret != 0) {
                 ogs_error("Failed to parse subscription data");
-                result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+                result_code = OGS_DIAM_UNABLE_TO_COMPLY;
                 goto error_out;
             }
             idr_message->subdatamask = subdatamask;
@@ -2442,7 +2532,7 @@ static int mme_s6a_idr_cb(struct msg **msg, struct avp *avp,
     }
 
     /* AVP: 'IDR-Flags'(1490) - Optional */
-    ret = fd_msg_search_avp(qry, ogs_diam_s6a_idr_flags, &avp);
+    ret = ogs_diam_msg_search_avp(qry, ogs_diam_s6a_idr_flags, &avp);
     ogs_assert(ret == 0);
     if (avp) {
         ret = fd_msg_avp_hdr(avp, &hdr);
@@ -2631,14 +2721,14 @@ static int mme_s6a_idr_cb(struct msg **msg, struct avp *avp,
     }
     e->mme_ue_id = mme_ue->id;
     e->s6a_message = s6a_message;
-    rv = ogs_queue_push(ogs_app()->queue, e);
+    rv = ogs_queue_push(ogs_runtime()->queue, e);
     if (rv != OGS_OK) {
         ogs_error("ogs_queue_push() failed:%d", (int)rv);
         ogs_subscription_data_free(subscription_data);
         ogs_free(s6a_message);
         mme_event_free(e);
     } else {
-        ogs_pollset_notify(ogs_app()->pollset);
+        ogs_pollset_notify(ogs_runtime()->pollset);
         /* Transfer ownership of s6a_message to event */
         s6a_message = NULL;
     }
@@ -2655,7 +2745,11 @@ error_out:
     }
 
     /* Set appropriate error result code */
-    ret = ogs_diam_message_experimental_rescode_set(ans, result_code);
+    if (result_code)
+        ret = ogs_diam_message_result_code_set(ans, result_code);
+    else
+        ret = ogs_diam_message_experimental_rescode_set(
+                ans, experimental_result_code);
     ogs_assert(ret == 0);
 
 outnoexp:
@@ -2680,6 +2774,491 @@ outnoexp:
     return 0;
 }
 
+/* MME Sends ME Identity Check Request to EIR */
+void mme_s13_send_ecr(enb_ue_t *enb_ue, mme_ue_t *mme_ue)
+{
+    int ret;
+
+    struct msg *req = NULL;
+    struct avp *avp, *avpch;
+    union avp_value val;
+    struct sess_state *sess_data = NULL, *svg;
+    struct session *session = NULL;
+
+    if (!mme_ue) {
+        ogs_error("UE(mme-ue) context has already been removed");
+        return;
+    }
+
+    if (!enb_ue) {
+        ogs_error("S1 context has already been removed");
+        return;
+    }
+
+    ogs_debug("[MME] ME-Identity-Check-Request");
+
+    /* Validated by mme_s13_start_check() and configuration parsing. */
+    ogs_assert(mme_s13_imeisv_is_usable(mme_ue->imeisv_bcd));
+    ogs_assert(mme_self()->eir.realm);
+
+    /* Create the random value to store with the session */
+    sess_data = ogs_calloc(1, sizeof(*sess_data));
+    ogs_assert(sess_data);
+    sess_data->mme_ue_id = mme_ue->id;
+    sess_data->enb_ue_id = enb_ue->id;
+
+    /* Only the answer to this very request may resume the attach */
+    mme_ue->eir_check_id++;
+    mme_ue->eir_check_pending = true;
+    sess_data->eir_check_id = mme_ue->eir_check_id;
+
+    /* Create the request */
+    ret = fd_msg_new(ogs_diam_s13_cmd_ecr, MSGFL_ALLOC_ETEID, &req);
+    ogs_assert(ret == 0);
+
+    /* Create a new session */
+    #define OGS_DIAM_S13_APP_SID_OPT  "app_s13"
+    ret = fd_msg_new_session(req, (os0_t)OGS_DIAM_S13_APP_SID_OPT,
+            CONSTSTRLEN(OGS_DIAM_S13_APP_SID_OPT));
+    ogs_assert(ret == 0);
+    ret = fd_msg_sess_get(fd_g_config->cnf_dict, req, &session, NULL);
+    ogs_assert(ret == 0);
+
+    /* Set Vendor-Specific-Application-Id AVP */
+    ret = ogs_diam_message_vendor_specific_appid_set(
+            req, OGS_DIAM_S13_APPLICATION_ID);
+    ogs_assert(ret == 0);
+
+    /* Set the Auth-Session-State AVP */
+    ret = fd_msg_avp_new(ogs_diam_auth_session_state, 0, &avp);
+    ogs_assert(ret == 0);
+    val.i32 = OGS_DIAM_AUTH_SESSION_NO_STATE_MAINTAINED;
+    ret = fd_msg_avp_setvalue(avp, &val);
+    ogs_assert(ret == 0);
+    ret = fd_msg_avp_add(req, MSG_BRW_LAST_CHILD, avp);
+    ogs_assert(ret == 0);
+
+    /* Set Origin-Host & Origin-Realm */
+    ret = fd_msg_add_origin(req, 0);
+    ogs_assert(ret == 0);
+
+     /* Set the Destination-Host AVP (optional per TS 29.272 §7.2.x) */
+    if (mme_self()->eir.host) {
+        ret = fd_msg_avp_new(ogs_diam_destination_host, 0, &avp);
+        ogs_assert(ret == 0);
+        val.os.data = (uint8_t *)mme_self()->eir.host;
+        val.os.len  = strlen(mme_self()->eir.host);
+        ret = fd_msg_avp_setvalue(avp, &val);
+        ogs_assert(ret == 0);
+        ret = fd_msg_avp_add(req, MSG_BRW_LAST_CHILD, avp);
+        ogs_assert(ret == 0);
+    }
+
+    /* Set the Destination-Realm AVP (mandatory) */
+    ret = fd_msg_avp_new(ogs_diam_destination_realm, 0, &avp);
+    ogs_assert(ret == 0);
+    val.os.data = (uint8_t *)mme_self()->eir.realm;
+    val.os.len  = strlen(mme_self()->eir.realm);
+    ret = fd_msg_avp_setvalue(avp, &val);
+    ogs_assert(ret == 0);
+    ret = fd_msg_avp_add(req, MSG_BRW_LAST_CHILD, avp);
+    ogs_assert(ret == 0);
+
+    /* Set the Terminal-Information AVP */
+    ret = fd_msg_avp_new(ogs_diam_s13_terminal_information, 0, &avp);
+    ogs_assert(ret == 0);
+
+    ret = fd_msg_avp_new(ogs_diam_s13_imei, 0, &avpch);
+    ogs_assert(ret == 0);
+    val.os.data = (uint8_t *)mme_ue->imeisv_bcd;
+    val.os.len  = 14;
+    ret = fd_msg_avp_setvalue(avpch, &val);
+    ogs_assert(ret == 0);
+    ret = fd_msg_avp_add(avp, MSG_BRW_LAST_CHILD, avpch);
+    ogs_assert(ret == 0);
+
+    ret = fd_msg_avp_new(ogs_diam_s13_software_version, 0, &avpch);
+    ogs_assert(ret == 0);
+    val.os.data = (uint8_t *)mme_ue->imeisv_bcd + 14;
+    val.os.len  = 2;
+    ret = fd_msg_avp_setvalue(avpch, &val);
+    ogs_assert(ret == 0);
+    ret = fd_msg_avp_add(avp, MSG_BRW_LAST_CHILD, avpch);
+    ogs_assert(ret == 0);
+
+    ret = fd_msg_avp_add(req, MSG_BRW_LAST_CHILD, avp);
+    ogs_assert(ret == 0);
+
+    /* Set the User-Name AVP (optional, TS 29.272 7.2.19) */
+    if (MME_UE_HAVE_IMSI(mme_ue)) {
+        ret = fd_msg_avp_new(ogs_diam_user_name, 0, &avp);
+        ogs_assert(ret == 0);
+        val.os.data = (uint8_t *)mme_ue->imsi_bcd;
+        val.os.len = strlen(mme_ue->imsi_bcd);
+        ret = fd_msg_avp_setvalue(avp, &val);
+        ogs_assert(ret == 0);
+        ret = fd_msg_avp_add(req, MSG_BRW_LAST_CHILD, avp);
+        ogs_assert(ret == 0);
+    }
+
+    ret = clock_gettime(CLOCK_REALTIME, &sess_data->ts);
+    ogs_assert(ret == 0);
+
+    /* Keep a pointer to the session data for debug purpose,
+     * in real life we would not need it */
+    svg = sess_data;
+
+    /* Store this value in the session */
+    ret = fd_sess_state_store(mme_s13_reg, session, &sess_data);
+    ogs_assert(ret == 0);
+    ogs_assert(sess_data == 0);
+
+    /* Send the request.
+     * freeDiameter wants an ABSOLUTE CLOCK_REALTIME deadline. Past it the
+     * request leaves the pending list (a late ECA is then discarded and
+     * mme_s13_eca_cb never runs for it) and mme_s13_ecr_expire_cb is
+     * called instead. Without it an EIR that is up but silent would block
+     * the UE forever and failure_action would never apply. */
+    if (mme_self()->eir.timeout) {
+        struct timespec deadline = svg->ts;   /* CLOCK_REALTIME, set above */
+        deadline.tv_sec += mme_self()->eir.timeout;
+        ret = fd_msg_send_timeout(&req, mme_s13_eca_cb, svg,
+                mme_s13_ecr_expire_cb, &deadline);
+    } else {
+        ret = fd_msg_send(&req, mme_s13_eca_cb, svg);
+    }
+    ogs_assert(ret == 0);
+
+    /* Increment the counter */
+    ogs_assert(pthread_mutex_lock(&ogs_diam_stats_self()->stats_lock) == 0);
+    ogs_diam_stats_self()->stats.nb_sent++;
+    ogs_assert(pthread_mutex_unlock(&ogs_diam_stats_self()->stats_lock) == 0);
+}
+
+static int mme_s13_push_event(mme_ue_t *mme_ue, enb_ue_t *enb_ue,
+        uint32_t eir_check_id, ogs_diam_s13_message_t *s13_message)
+{
+    int rv;
+    mme_event_t *e = NULL;
+
+    ogs_assert(mme_ue);
+    ogs_assert(enb_ue);
+    ogs_assert(s13_message);
+
+    e = mme_event_new(MME_EVENT_S13_MESSAGE);
+    if (!e) {
+        ogs_error("Failed to create MME event");
+        ogs_free(s13_message);
+        return OGS_ERROR;
+    }
+
+    e->mme_ue_id = mme_ue->id;
+    e->enb_ue_id = enb_ue->id;
+    e->eir_check_id = eir_check_id;
+    e->s13_message = s13_message;
+
+    rv = ogs_queue_push(ogs_runtime()->queue, e);
+    if (rv != OGS_OK) {
+        ogs_error("ogs_queue_push() failed:%d", (int)rv);
+        mme_event_free(e);
+        ogs_free(s13_message);
+        return OGS_ERROR;
+    }
+
+    ogs_pollset_notify(ogs_runtime()->pollset);
+    return OGS_OK;
+}
+
+/* MME received ME Identity Check Answer from EIR */
+static void mme_s13_eca_cb(void *data, struct msg **msg)
+{
+    int ret, new;
+    struct sess_state *sess_data;
+    struct timespec ts;
+    struct session *session;
+    struct avp *avp, *avpch;
+    struct avp_hdr *hdr;
+    unsigned long dur;
+    int error;
+    mme_ue_t *mme_ue;
+    enb_ue_t *enb_ue;
+    ogs_diam_s13_message_t *s13_message;
+
+    sess_data = NULL;
+    error = 0;
+    mme_ue = NULL;
+    enb_ue = NULL;
+    s13_message = NULL;
+
+    ogs_debug("[MME] ME-Identity-Check-Answer");
+
+    ret = clock_gettime(CLOCK_REALTIME, &ts);
+    ogs_assert(ret == 0);
+
+    /* Search the session, retrieve its data */
+    ret = fd_msg_sess_get(fd_g_config->cnf_dict, *msg, &session, &new);
+    if (ret != 0) {
+        ogs_error("fd_msg_sess_get() failed");
+        goto cleanup;
+    }
+    if (new != 0) {
+        ogs_error("fd_msg_sess_get() failed - unexpected new session");
+        goto cleanup;
+    }
+
+    ret = fd_sess_state_retrieve(mme_s13_reg, session, &sess_data);
+    if (ret != 0) {
+        ogs_error("fd_sess_state_retrieve() failed");
+        goto cleanup;
+    }
+    if (!sess_data) {
+        ogs_error("fd_sess_state_retrieve() failed - no session data");
+        goto cleanup;
+    }
+    if ((void *)sess_data != data) {
+        ogs_error("fd_sess_state_retrieve() failed - data mismatch");
+        goto cleanup;
+    }
+
+    mme_ue = mme_ue_find_by_id(sess_data->mme_ue_id);
+    if (!mme_ue) {
+        ogs_error("MME-UE Context has already been removed [%d]",
+                sess_data->mme_ue_id);
+        goto cleanup;
+    }
+    enb_ue = enb_ue_find_by_id(sess_data->enb_ue_id);
+    if (!enb_ue) {
+        ogs_error("[%s] ENB-S1 Context has already been removed [%d]",
+                mme_ue->imsi_bcd, sess_data->enb_ue_id);
+        goto cleanup;
+    }
+
+    s13_message = ogs_calloc(1, sizeof(ogs_diam_s13_message_t));
+    if (!s13_message) {
+        ogs_error("Failed to allocate s13_message");
+        error++;
+        goto cleanup;
+    }
+
+    s13_message->cmd_code = OGS_DIAM_S13_CMD_CODE_ME_IDENTITY_CHECK;
+
+    /* AVP: 'Result-Code'(268)
+     * The Result-Code AVP indicates whether a particular request was completed
+     * successfully or whether an error occurred.
+     * Reference: RFC 6733
+     */
+    ret = ogs_diam_msg_search_avp(*msg, ogs_diam_result_code, &avp);
+    ogs_assert(ret == 0);
+    if (avp) {
+        ret = fd_msg_avp_hdr(avp, &hdr);
+        ogs_assert(ret == 0);
+        s13_message->result_code = hdr->avp_value->i32;
+        s13_message->err = &s13_message->result_code;
+        ogs_debug("    Result Code: %d", hdr->avp_value->i32);
+    } else {
+        ret = ogs_diam_msg_search_avp(*msg, ogs_diam_experimental_result, &avp);
+        ogs_assert(ret == 0);
+        if (avp) {
+            ret = fd_avp_search_avp(avp,
+                    ogs_diam_experimental_result_code, &avpch);
+            ogs_assert(ret == 0);
+            if (avpch) {
+                ret = fd_msg_avp_hdr(avpch, &hdr);
+                ogs_assert(ret == 0);
+                s13_message->result_code = hdr->avp_value->i32;
+                s13_message->exp_err = &s13_message->result_code;
+                ogs_debug("    Experimental Result Code: %d",
+                        s13_message->result_code);
+            }
+        } else {
+            ogs_error("no Result-Code");
+            error++;
+            goto cleanup;
+        }
+    }
+
+    /* AVP: 'Equipment-Status'(1445)
+     * The Equipment-Status AVP holds the verdict of the EIR on the
+     * equipment identity carried in the request.
+     * Reference: 3GPP TS 29.272-f70
+     *
+     * The AVP is only present on a successful answer; its absence
+     * alongside an error Result-Code is expected and not an error here.
+     */
+    ret = ogs_diam_msg_search_avp(*msg, ogs_diam_s13_equipment_status, &avp);
+    ogs_assert(ret == 0);
+    if (avp) {
+        ret = fd_msg_avp_hdr(avp, &hdr);
+        ogs_assert(ret == 0);
+        s13_message->eca_message.equipment_status_code = hdr->avp_value->i32;
+        ogs_debug("    Equipment-Status: %d", hdr->avp_value->i32);
+    } else if (s13_message->result_code == ER_DIAMETER_SUCCESS) {
+        ogs_error("no_Equipment-Status");
+        error++;
+        goto cleanup;
+    }
+
+cleanup:
+    /*
+     * The event is pushed even on error: the state machine must always
+     * be given the chance to resume the attach, either by applying the
+     * operator policy or by rejecting the UE. Dropping it silently would
+     * leave the UE waiting until it gives up.
+     */
+    if (mme_ue && enb_ue) {
+        if (!s13_message)
+            s13_message = ogs_calloc(1, sizeof(ogs_diam_s13_message_t));
+        if (s13_message) {
+            s13_message->cmd_code = OGS_DIAM_S13_CMD_CODE_ME_IDENTITY_CHECK;
+            if (error && s13_message->result_code == ER_DIAMETER_SUCCESS) {
+                s13_message->result_code = ER_DIAMETER_UNABLE_TO_COMPLY;
+                s13_message->err = &s13_message->result_code;
+            }
+            if (mme_s13_push_event(mme_ue, enb_ue,
+                        sess_data->eir_check_id, s13_message) != OGS_OK)
+                error++;
+            /* Ownership transferred, or already freed by the helper */
+            s13_message = NULL;
+        }
+    }
+
+    if (s13_message)
+        ogs_free(s13_message);
+
+    /* Update statistics */
+    ogs_assert(pthread_mutex_lock(&ogs_diam_stats_self()->stats_lock) == 0);
+    if (sess_data) {
+        dur = ((ts.tv_sec - sess_data->ts.tv_sec) * 1000000) +
+            ((ts.tv_nsec - sess_data->ts.tv_nsec) / 1000);
+        if (ogs_diam_stats_self()->stats.nb_recv) {
+            /* Ponderate in the avg */
+            ogs_diam_stats_self()->stats.avg =
+                (ogs_diam_stats_self()->stats.avg *
+                ogs_diam_stats_self()->stats.nb_recv + dur) /
+                (ogs_diam_stats_self()->stats.nb_recv + 1);
+            /* Min, max */
+            if (dur < ogs_diam_stats_self()->stats.shortest)
+                ogs_diam_stats_self()->stats.shortest = dur;
+            if (dur > ogs_diam_stats_self()->stats.longest)
+                ogs_diam_stats_self()->stats.longest = dur;
+        } else {
+            ogs_diam_stats_self()->stats.shortest = dur;
+            ogs_diam_stats_self()->stats.longest = dur;
+            ogs_diam_stats_self()->stats.avg = dur;
+        }
+    }
+
+    if (error)
+        ogs_diam_stats_self()->stats.nb_errs++;
+    else
+        ogs_diam_stats_self()->stats.nb_recv++;
+
+    ogs_assert(pthread_mutex_unlock(&ogs_diam_stats_self()->stats_lock) == 0);
+
+    /* Free the message */
+    if (msg && *msg) {
+        ret = fd_msg_free(*msg);
+        ogs_assert(ret == 0);
+        *msg = NULL;
+    }
+
+    /* Clean up session data */
+    if (sess_data) {
+        state_cleanup(sess_data, NULL, NULL);
+    }
+}
+
+/*
+ * No ECA within eir.timeout. freeDiameter has already unlinked the
+ * request from its pending list under its own lock, so this callback and
+ * mme_s13_eca_cb are mutually exclusive for a given request and a late
+ * answer is discarded by the core. This is the only chance to unblock the
+ * UE: it is turned into a synthetic UNABLE_TO_COMPLY so the state machine
+ * applies failure_action exactly as for an error answer.
+ * Runs in a freeDiameter thread, like the answer callback.
+ */
+static void mme_s13_ecr_expire_cb(void *data, DiamId_t sender,
+        size_t sender_len, struct msg **req)
+{
+    int ret, new;
+    struct session *session = NULL;
+    struct sess_state *sess_data = NULL;
+    mme_ue_t *mme_ue = NULL;
+    enb_ue_t *enb_ue = NULL;
+    ogs_diam_s13_message_t *s13_message = NULL;
+
+    ogs_assert(req);
+
+    ogs_warn("[MME] ME-Identity-Check-Request timed out (peer %.*s)",
+            (int)sender_len, sender ? (const char *)sender : "?");
+
+    if (!*req) {
+        ogs_error("No request in expiry callback");
+        goto cleanup;
+    }
+
+    /* The Session-Id AVP is in the request: recover our session state */
+    ret = fd_msg_sess_get(fd_g_config->cnf_dict, *req, &session, &new);
+    if (ret != 0 || !session) {
+        ogs_error("fd_msg_sess_get() failed on expired request");
+        goto cleanup;
+    }
+    ret = fd_sess_state_retrieve(mme_s13_reg, session, &sess_data);
+    if (ret != 0 || !sess_data) {
+        ogs_error("fd_sess_state_retrieve() failed - no session data");
+        goto cleanup;
+    }
+    if ((void *)sess_data != data) {
+        ogs_error("fd_sess_state_retrieve() failed - data mismatch");
+        goto cleanup;
+    }
+
+    mme_ue = mme_ue_find_by_id(sess_data->mme_ue_id);
+    if (!mme_ue) {
+        ogs_error("MME-UE Context has already been removed [%d]",
+                sess_data->mme_ue_id);
+        goto cleanup;
+    }
+    enb_ue = enb_ue_find_by_id(sess_data->enb_ue_id);
+    if (!enb_ue) {
+        ogs_error("[%s] ENB-S1 Context has already been removed [%d]",
+                mme_ue->imsi_bcd, sess_data->enb_ue_id);
+        goto cleanup;
+    }
+
+    s13_message = ogs_calloc(1, sizeof(ogs_diam_s13_message_t));
+    if (!s13_message) {
+        ogs_error("Failed to allocate s13_message");
+        goto cleanup;
+    }
+    s13_message->cmd_code = OGS_DIAM_S13_CMD_CODE_ME_IDENTITY_CHECK;
+    s13_message->result_code = ER_DIAMETER_UNABLE_TO_COMPLY;
+    s13_message->err = &s13_message->result_code;
+
+    /* Ownership goes to the event, or is released by the helper */
+    (void)mme_s13_push_event(mme_ue, enb_ue,
+            sess_data->eir_check_id, s13_message);
+    s13_message = NULL;
+
+cleanup:
+    if (s13_message)
+        ogs_free(s13_message);
+
+    ogs_assert(pthread_mutex_lock(&ogs_diam_stats_self()->stats_lock) == 0);
+    ogs_diam_stats_self()->stats.nb_errs++;
+    ogs_assert(pthread_mutex_unlock(&ogs_diam_stats_self()->stats_lock) == 0);
+
+    /* The core frees *req if we leave it set; be explicit anyway */
+    if (*req) {
+        ret = fd_msg_free(*req);
+        ogs_assert(ret == 0);
+        *req = NULL;
+    }
+
+    if (sess_data)
+        state_cleanup(sess_data, NULL, NULL);
+}
+
 int mme_fd_init(void)
 {
     int ret;
@@ -2693,8 +3272,14 @@ int mme_fd_init(void)
     ret = ogs_diam_s6a_init();
     ogs_assert(ret == OGS_OK);
 
+    ret = ogs_diam_s13_init();
+    ogs_assert(ret == OGS_OK);
+
     /* Create handler for sessions */
     ret = fd_sess_handler_create(&mme_s6a_reg, &state_cleanup, NULL, NULL);
+    ogs_assert(ret == 0);
+
+    ret = fd_sess_handler_create(&mme_s13_reg, &state_cleanup, NULL, NULL);
     ogs_assert(ret == 0);
 
     /* Specific handler for Cancel-Location-Request */
@@ -2714,6 +3299,9 @@ int mme_fd_init(void)
     ret = fd_disp_app_support(ogs_diam_s6a_application, ogs_diam_vendor, 1, 0);
     ogs_assert(ret == 0);
 
+    ret = fd_disp_app_support(ogs_diam_s13_application, ogs_diam_vendor, 1, 0);
+    ogs_assert(ret == 0);
+
     ret = ogs_diam_start();
     ogs_assert(ret == 0);
 
@@ -2725,6 +3313,9 @@ void mme_fd_final(void)
     int ret;
 
     ret = fd_sess_handler_destroy(&mme_s6a_reg, NULL);
+    ogs_assert(ret == OGS_OK);
+
+    ret = fd_sess_handler_destroy(&mme_s13_reg, NULL);
     ogs_assert(ret == OGS_OK);
 
     if (hdl_s6a_clr)

@@ -25,6 +25,129 @@
 
 #include "npcf-handler.h"
 
+/*
+ * Check PCC identifiers before replacing the current policy. NULL values
+ * represent removals and must have unique keys too. Keep the check bounded
+ * by the number of PCC rules the SMF can store.
+ */
+static bool validate_pcc_rule_ids(
+        OpenAPI_sm_policy_decision_t *SmPolicyDecision)
+{
+    OpenAPI_lnode_t *node = NULL;
+    const char *ids[OGS_MAX_NUM_OF_PCC_RULE];
+    int i, num_of_ids = 0;
+
+    ogs_assert(SmPolicyDecision);
+
+    OpenAPI_list_for_each(SmPolicyDecision->pcc_rules, node) {
+        OpenAPI_map_t *PccRuleMap = node->data;
+        OpenAPI_pcc_rule_t *PccRule = NULL;
+
+        if (num_of_ids >= OGS_MAX_NUM_OF_PCC_RULE) {
+            ogs_error("Too many PccRules [%d:%d]",
+                    num_of_ids + 1, OGS_MAX_NUM_OF_PCC_RULE);
+            return false;
+        }
+
+        if (!PccRuleMap || !PccRuleMap->key || !PccRuleMap->key[0]) {
+            ogs_error("No PccRule->id");
+            return false;
+        }
+
+        PccRule = PccRuleMap->value;
+        if (PccRule &&
+            (!PccRule->pcc_rule_id ||
+             strcmp(PccRuleMap->key, PccRule->pcc_rule_id) != 0)) {
+            ogs_error("Inconsistent PCC Rule Id [%s]", PccRuleMap->key);
+            return false;
+        }
+
+        for (i = 0; i < num_of_ids; i++) {
+            if (strcmp(ids[i], PccRuleMap->key) == 0) {
+                ogs_error("Duplicate PCC Rule Id [%s]", PccRuleMap->key);
+                return false;
+            }
+        }
+        ids[num_of_ids++] = PccRuleMap->key;
+    }
+
+    return true;
+}
+
+/*
+ * Convert the MBR/GBR of a QosData (TS 29.512 5.6.2.8).
+ * With 'qos' set to NULL, the rates are only validated.
+ */
+static bool parse_qos_data_bitrates(ogs_qos_t *qos, OpenAPI_qos_data_t *QosData)
+{
+    ogs_assert(QosData);
+
+    if (QosData->maxbr_ul &&
+        !ogs_sbi_parse_bitrate(qos ? &qos->mbr.uplink : NULL,
+            QosData->maxbr_ul)) {
+        ogs_error("Invalid maxbrUl [%s] in QosData [%s]",
+                QosData->maxbr_ul,
+                QosData->qos_id ? QosData->qos_id : "Unknown");
+        return false;
+    }
+    if (QosData->maxbr_dl &&
+        !ogs_sbi_parse_bitrate(qos ? &qos->mbr.downlink : NULL,
+            QosData->maxbr_dl)) {
+        ogs_error("Invalid maxbrDl [%s] in QosData [%s]",
+                QosData->maxbr_dl,
+                QosData->qos_id ? QosData->qos_id : "Unknown");
+        return false;
+    }
+    if (QosData->gbr_ul &&
+        !ogs_sbi_parse_bitrate(qos ? &qos->gbr.uplink : NULL,
+            QosData->gbr_ul)) {
+        ogs_error("Invalid gbrUl [%s] in QosData [%s]",
+                QosData->gbr_ul,
+                QosData->qos_id ? QosData->qos_id : "Unknown");
+        return false;
+    }
+    if (QosData->gbr_dl &&
+        !ogs_sbi_parse_bitrate(qos ? &qos->gbr.downlink : NULL,
+            QosData->gbr_dl)) {
+        ogs_error("Invalid gbrDl [%s] in QosData [%s]",
+                QosData->gbr_dl,
+                QosData->qos_id ? QosData->qos_id : "Unknown");
+        return false;
+    }
+
+    return true;
+}
+
+/*
+ * Issue #5327: check the rates of every QoS decision before
+ * update_authorized_pcc_rule_and_qos() releases the installed PCC rules.
+ * A malformed rate rejects the whole SmPolicyDecision, so the session
+ * keeps its previous rules instead of a partly applied decision.
+ */
+static bool validate_qos_data_bitrates(
+        OpenAPI_sm_policy_decision_t *SmPolicyDecision)
+{
+    OpenAPI_lnode_t *node = NULL;
+
+    ogs_assert(SmPolicyDecision);
+
+    OpenAPI_list_for_each(SmPolicyDecision->qos_decs, node) {
+        OpenAPI_map_t *QosDecisionMap = node->data;
+
+        /* A NULL value removes the QoS decision and has no rate */
+        if (!QosDecisionMap || !QosDecisionMap->value)
+            continue;
+
+        if (!parse_qos_data_bitrates(NULL, QosDecisionMap->value)) {
+            ogs_error("Invalid bit rate in QosData [%s]",
+                    QosDecisionMap->key ? QosDecisionMap->key : "Unknown");
+            return false;
+        }
+    }
+
+    return true;
+}
+
 static void update_authorized_pcc_rule_and_qos(
         smf_sess_t *sess, OpenAPI_sm_policy_decision_t *SmPolicyDecision)
 {
@@ -99,6 +222,8 @@ static void update_authorized_pcc_rule_and_qos(
 
         OpenAPI_list_for_each(SmPolicyDecision->pcc_rules, node) {
             ogs_pcc_rule_t *pcc_rule = NULL;
+            smf_bearer_t *qos_flow = NULL;
+            bool same_qos_decision = false;
 
             if (sess->policy.num_of_pcc_rule >= OGS_MAX_NUM_OF_PCC_RULE) {
                 ogs_error("Too many PccRules [%d:%d]",
@@ -189,9 +314,56 @@ static void update_authorized_pcc_rule_and_qos(
                 continue;
             }
 
+            /*
+             * TS 29.512 4.2.6.2.10 requires binding to the default
+             * flow. Do not install a dedicated flow for this rule.
+             */
+            if (QosData->def_qos_flow_indication) {
+                ogs_error("Default QoS Flow binding not supported [QosId:%s]",
+                        QosId);
+                continue;
+            }
+
+            /*
+             * TS 29.512 4.2.6.2.1 and Table 5.6.2.8-1:
+             * A partial update may omit unchanged 5QI and ARP. Only
+             * reuse them for the same QoS decision. The PCC rule alone
+             * does not identify it, as refQosData may have changed.
+             */
+            qos_flow = smf_qos_flow_find_by_pcc_rule_id(
+                    sess, PccRule->pcc_rule_id);
+            if (qos_flow && qos_flow->pcc_rule.qos_id &&
+                strcmp(qos_flow->pcc_rule.qos_id, QosId) == 0)
+                same_qos_decision = true;
+
+            if (!QosData->arp && !same_qos_decision) {
+                ogs_error("No ARP [QosId:%s]", QosId);
+                continue;
+            }
+            /* TS 38.413 9.3.1.19, Priority Level ARP */
+            if (QosData->arp &&
+                (QosData->arp->priority_level < 1 ||
+                 QosData->arp->priority_level > 15)) {
+                ogs_error("Invalid ARP priority level [%d] [QosId:%s]",
+                        QosData->arp->priority_level, QosId);
+                continue;
+            }
+
+            if (!QosData->is__5qi && !same_qos_decision) {
+                ogs_error("No 5QI [QosId:%s]", QosId);
+                continue;
+            }
+            if (QosData->is__5qi &&
+                (QosData->_5qi < 0 || QosData->_5qi > UINT8_MAX)) {
+                ogs_error("Invalid 5QI [%d] [QosId:%s]", QosData->_5qi, QosId);
+                continue;
+            }
+
             pcc_rule->type = OGS_PCC_RULE_TYPE_INSTALL;
             pcc_rule->id = ogs_strdup(PccRule->pcc_rule_id);
             ogs_assert(pcc_rule->id);
+            pcc_rule->qos_id = ogs_strdup(QosId);
+            ogs_assert(pcc_rule->qos_id);
             pcc_rule->precedence = PccRule->precedence;
 
             if (PccRule->flow_infos) {
@@ -244,9 +416,12 @@ static void update_authorized_pcc_rule_and_qos(
                 }
             }
 
-            pcc_rule->qos.index = QosData->_5qi;
-            pcc_rule->qos.arp.priority_level = QosData->priority_level;
+            if (QosData->is__5qi)
+                pcc_rule->qos.index = QosData->_5qi;
+            else
+                pcc_rule->qos.index = qos_flow->qos.index;
 
+            /* QoS priorityLevel is not the ARP priority level. */
             if (QosData->arp) {
                 pcc_rule->qos.arp.priority_level = QosData->arp->priority_level;
                 if (QosData->arp->preempt_cap ==
@@ -280,23 +455,31 @@ static void update_authorized_pcc_rule_and_qos(
                     pcc_rule->qos.arp.pre_emption_vulnerability =
                         OGS_5GC_PRE_EMPTION_DISABLED;
                 }
+            } else {
+                memcpy(&pcc_rule->qos.arp, &qos_flow->qos.arp,
+                        sizeof(pcc_rule->qos.arp));
             }
 
-            if (QosData->maxbr_ul)
-                pcc_rule->qos.mbr.uplink =
-                    ogs_sbi_bitrate_from_string(QosData->maxbr_ul);
-            if (QosData->maxbr_dl)
-                pcc_rule->qos.mbr.downlink =
-                    ogs_sbi_bitrate_from_string(QosData->maxbr_dl);
+            /*
+             * The rates were checked by validate_qos_data_bitrates()
+             * before any PCC rule was released, so this cannot fail.
+             */
+            ogs_expect(parse_qos_data_bitrates(&pcc_rule->qos, QosData));
 
-            if (QosData->gbr_ul)
-                pcc_rule->qos.gbr.uplink =
-                    ogs_sbi_bitrate_from_string(QosData->gbr_ul);
-            if (QosData->gbr_dl)
-                pcc_rule->qos.gbr.downlink =
-                    ogs_sbi_bitrate_from_string(QosData->gbr_dl);
-
-            if (pcc_rule->qos.mbr.downlink || pcc_rule->qos.mbr.uplink ||
+            if (ogs_qos_index_is_non_gbr(pcc_rule->qos.index)) {
+                /*
+                 * TS 23.501 5.7.2.5: GFBR and MFBR exist for GBR QoS
+                 * Flows only. Do not make up a GBR; keep the MBR of the
+                 * PCC rule.
+                 */
+                pcc_rule->qos.gbr.downlink = 0;
+                pcc_rule->qos.gbr.uplink = 0;
+                if (pcc_rule->qos.mbr.downlink > OGS_MAX_BITRATE_NGAP)
+                    pcc_rule->qos.mbr.downlink = OGS_MAX_BITRATE_NGAP;
+                if (pcc_rule->qos.mbr.uplink > OGS_MAX_BITRATE_NGAP)
+                    pcc_rule->qos.mbr.uplink = OGS_MAX_BITRATE_NGAP;
+            } else if (pcc_rule->qos.mbr.downlink ||
+                pcc_rule->qos.mbr.uplink ||
                 pcc_rule->qos.gbr.downlink || pcc_rule->qos.gbr.uplink) {
                 if (pcc_rule->qos.mbr.downlink == 0 ||
                     pcc_rule->qos.mbr.downlink > OGS_MAX_BITRATE_NGAP)
@@ -340,6 +523,9 @@ bool smf_npcf_smpolicycontrol_handle_create(
 #define MAX_TRIGGER_ID 128
     bool trigger_results[MAX_TRIGGER_ID];
 
+    ogs_bitrate_t session_ambr = { 0, 0 };
+    bool session_ambr_authorized = false;
+
     ogs_sbi_message_t message;
     ogs_sbi_header_t header;
 
@@ -365,6 +551,73 @@ bool smf_npcf_smpolicycontrol_handle_create(
     if (!SmPolicyDecision) {
         ogs_error("[%s:%d] No SmPolicyDecision", smf_ue->supi, sess->psi);
         return false;
+    }
+
+    if (!validate_pcc_rule_ids(SmPolicyDecision)) {
+        ogs_error("[%s:%d] Invalid PCC rule identifiers",
+                smf_ue->supi, sess->psi);
+        return false;
+    }
+
+    if (!validate_qos_data_bitrates(SmPolicyDecision)) {
+        ogs_error("[%s:%d] Invalid QoS bit rate in SmPolicyDecision",
+                smf_ue->supi, sess->psi);
+        return false;
+    }
+
+    /* Get policy control request triggers */
+    memset(&trigger_results, 0, sizeof(trigger_results));
+    OpenAPI_list_for_each(SmPolicyDecision->policy_ctrl_req_triggers, node) {
+        if (node->data) {
+            OpenAPI_policy_control_request_trigger_e trigger_id =
+                (intptr_t)node->data;
+
+            ogs_assert(trigger_id < MAX_TRIGGER_ID);
+            trigger_results[trigger_id] = true;
+        }
+    }
+
+    /*
+     * Issue #5327: parse the authorized Session-AMBR before the policy
+     * association is stored. It used to be converted with atof() and
+     * stored as is, so "nan Mbps" or "-1 Mbps" made the NGAP encoder fail
+     * and the SMF abort. The triggers are collected first, because the
+     * rate is used only with SE_AMBR_CH.
+     */
+    if (trigger_results[OpenAPI_policy_control_request_trigger_SE_AMBR_CH]) {
+        OpenAPI_list_for_each(SmPolicyDecision->sess_rules, node) {
+            OpenAPI_map_t *SessRuleMap = node->data;
+            OpenAPI_session_rule_t *SessionRule =
+                SessRuleMap ? SessRuleMap->value : NULL;
+            OpenAPI_ambr_t *AuthSessAmbr =
+                SessionRule ? SessionRule->auth_sess_ambr : NULL;
+
+            if (!AuthSessAmbr)
+                continue;
+
+            if (!ogs_sbi_parse_ambr(&session_ambr,
+                        AuthSessAmbr->uplink, AuthSessAmbr->downlink)) {
+                ogs_error("[%s:%d] Invalid authSessAmbr in SessionRule [%s]",
+                        smf_ue->supi, sess->psi,
+                        SessRuleMap->key ? SessRuleMap->key : "Unknown");
+                return false;
+            }
+
+            /*
+             * TS 24.501 9.11.4.14: this SMF sends the Session-AMBR to the
+             * UE in the PDU Session Establishment Accept, and
+             * ogs_nas_bitrate_from_uint64() asserts on a zero rate.
+             */
+            if (!session_ambr.uplink || !session_ambr.downlink) {
+                ogs_error("[%s:%d] Zero authSessAmbr [UL:%s, DL:%s] "
+                        "in SessionRule [%s]", smf_ue->supi, sess->psi,
+                        AuthSessAmbr->uplink, AuthSessAmbr->downlink,
+                        SessRuleMap->key ? SessRuleMap->key : "Unknown");
+                return false;
+            }
+
+            session_ambr_authorized = true;
+        }
     }
 
     memset(&header, 0, sizeof(header));
@@ -423,8 +676,13 @@ bool smf_npcf_smpolicycontrol_handle_create(
 
     /* SBI Features */
     if (SmPolicyDecision->supp_feat) {
-        uint64_t supported_features =
-            ogs_uint64_from_string_hexadecimal(SmPolicyDecision->supp_feat);
+        uint64_t supported_features = 0;
+
+        /* An invalid value leaves 0, so no optional feature is used */
+        if (ogs_sbi_supported_features_from_string(
+                    &supported_features, SmPolicyDecision->supp_feat) == false)
+            ogs_error("Invalid SmPolicyDecision->suppFeat [%s]",
+                    SmPolicyDecision->supp_feat);
         sess->smpolicycontrol_features &= supported_features;
     } else {
         sess->smpolicycontrol_features = 0;
@@ -434,24 +692,21 @@ bool smf_npcf_smpolicycontrol_handle_create(
      * Handle Policy Control Request Triggers
      *********************************************************************/
 
-    /* Get policy control request triggers */
-    memset(&trigger_results, 0, sizeof(trigger_results));
-    OpenAPI_list_for_each(SmPolicyDecision->policy_ctrl_req_triggers, node) {
-        if (node->data) {
-            OpenAPI_policy_control_request_trigger_e trigger_id =
-                (intptr_t)node->data;
+    /*
+     * Update authorized session-AMBR
+     *
+     * Parsed and validated above. When several SessionRules carry
+     * authSessAmbr, the last one is used, as before.
+     */
+    if (session_ambr_authorized)
+        memcpy(&sess->session.ambr, &session_ambr,
+                sizeof(sess->session.ambr));
 
-            ogs_assert(trigger_id < MAX_TRIGGER_ID);
-            trigger_results[trigger_id] = true;
-        }
-    }
-
-    /* Update authorized session-AMBR */
+    /* Update authorized default QoS */
     if (SmPolicyDecision->sess_rules) {
         OpenAPI_map_t *SessRuleMap = NULL;
         OpenAPI_session_rule_t *SessionRule = NULL;
 
-        OpenAPI_ambr_t *AuthSessAmbr = NULL;
         OpenAPI_authorized_default_qos_t *AuthDefQos = NULL;
 
         OpenAPI_list_for_each(SmPolicyDecision->sess_rules, node) {
@@ -465,18 +720,6 @@ bool smf_npcf_smpolicycontrol_handle_create(
             if (!SessionRule) {
                 ogs_error("No SessionRule");
                 continue;
-            }
-
-
-            AuthSessAmbr = SessionRule->auth_sess_ambr;
-            if (AuthSessAmbr && trigger_results[
-                OpenAPI_policy_control_request_trigger_SE_AMBR_CH] == true) {
-                if (AuthSessAmbr->uplink)
-                    sess->session.ambr.uplink =
-                        ogs_sbi_bitrate_from_string(AuthSessAmbr->uplink);
-                if (AuthSessAmbr->downlink)
-                    sess->session.ambr.downlink =
-                        ogs_sbi_bitrate_from_string(AuthSessAmbr->downlink);
             }
 
             AuthDefQos = SessionRule->auth_def_qos;
@@ -594,6 +837,16 @@ bool smf_npcf_smpolicycontrol_handle_create(
                 &ul_pdr->ue_ip_addr, &ul_pdr->ue_ip_addr_len));
     }
 
+    /*
+     * Framed routes in the PDI (TS 29.244 Framed-Route / Framed-IPv6-Route)
+     *
+     * DL PDR: lets the UPF find this session for packets destined to the
+     * routed subnet. UL PDR: lets the UPF accept packets sourced from it.
+     * Only the default QoS flow's PDRs carry them. Requires FRRT in the
+     * UPF's UP Function Features. The PDR holds the RFC 2865/3162 wire
+     * string built from the CIDR in sess->session. The EPC path does the
+     * same in src/smf/gx-handler.c.
+     */
     if (sess->session.ipv4_framed_routes &&
         sess->pfcp_node->up_function_features.frrt) {
         int i = 0;
@@ -607,7 +860,7 @@ bool smf_npcf_smpolicycontrol_handle_create(
                                sizeof(dl_pdr->ipv4_framed_routes[0]));
                 ogs_assert(dl_pdr->ipv4_framed_routes);
             }
-            dl_pdr->ipv4_framed_routes[i] = ogs_strdup(route);
+            dl_pdr->ipv4_framed_routes[i] = ogs_framed_route_build(route);
 
             if (!ul_pdr->ipv4_framed_routes) {
                 ul_pdr->ipv4_framed_routes =
@@ -615,7 +868,7 @@ bool smf_npcf_smpolicycontrol_handle_create(
                                sizeof(ul_pdr->ipv4_framed_routes[0]));
                 ogs_assert(ul_pdr->ipv4_framed_routes);
             }
-            ul_pdr->ipv4_framed_routes[i] = ogs_strdup(route);
+            ul_pdr->ipv4_framed_routes[i] = ogs_framed_route_build(route);
         }
     }
 
@@ -632,7 +885,7 @@ bool smf_npcf_smpolicycontrol_handle_create(
                                sizeof(dl_pdr->ipv6_framed_routes[0]));
                 ogs_assert(dl_pdr->ipv6_framed_routes);
             }
-            dl_pdr->ipv6_framed_routes[i] = ogs_strdup(route);
+            dl_pdr->ipv6_framed_routes[i] = ogs_framed_route_build(route);
 
             if (!ul_pdr->ipv6_framed_routes) {
                 ul_pdr->ipv6_framed_routes =
@@ -640,7 +893,7 @@ bool smf_npcf_smpolicycontrol_handle_create(
                                sizeof(ul_pdr->ipv6_framed_routes[0]));
                 ogs_assert(ul_pdr->ipv6_framed_routes);
             }
-            ul_pdr->ipv6_framed_routes[i] = ogs_strdup(route);
+            ul_pdr->ipv6_framed_routes[i] = ogs_framed_route_build(route);
         }
     }
 
@@ -651,11 +904,15 @@ bool smf_npcf_smpolicycontrol_handle_create(
 
     /* Set UPF N3 DL Outer-Header-Creation */
     if (sess->remote_dl_ip.ipv4 || sess->remote_dl_ip.ipv6) {
-        ogs_assert(OGS_OK ==
-            ogs_pfcp_ip_to_outer_header_creation(
+        rv = ogs_pfcp_ip_to_outer_header_creation(
                 &sess->remote_dl_ip,
                 &dl_far->outer_header_creation,
-                &dl_far->outer_header_creation_len));
+                &dl_far->outer_header_creation_len);
+        if (rv != OGS_OK) {
+            ogs_error("[%s:%d] Invalid downlink tunnel address",
+                    smf_ue->supi, sess->psi);
+            return false;
+        }
         dl_far->outer_header_creation.teid = sess->remote_dl_teid;
         dl_far->apply_action = OGS_PFCP_APPLY_ACTION_FORW;
     }
@@ -666,11 +923,14 @@ bool smf_npcf_smpolicycontrol_handle_create(
         (char *)"permit out 58 from ff02::2/128 to assigned";
     up2cp_pdr->num_of_flow++;
 
-    ogs_assert(OGS_OK ==
-        ogs_pfcp_ip_to_outer_header_creation(
+    rv = ogs_pfcp_ip_to_outer_header_creation(
             &ogs_gtp_self()->gtpu_ip,
             &up2cp_far->outer_header_creation,
-            &up2cp_far->outer_header_creation_len));
+            &up2cp_far->outer_header_creation_len);
+    if (rv != OGS_OK) {
+        ogs_error("[%s:%d] No local GTP-U address", smf_ue->supi, sess->psi);
+        return false;
+    }
     up2cp_far->outer_header_creation.teid = sess->index;
 
     /* Set UPF-N3 TEID & ADDR to the Default UL PDR */
@@ -780,6 +1040,20 @@ bool smf_npcf_smpolicycontrol_handle_update_notify(
     SmPolicyDecision = SmPolicyNotification->sm_policy_decision;
     if (!SmPolicyDecision) {
         strerror = ogs_msprintf("[%s:%d] No SmPolicyDecision",
+                smf_ue->supi, sess->psi);
+        goto cleanup;
+    }
+
+    if (!validate_pcc_rule_ids(SmPolicyDecision)) {
+        strerror = ogs_msprintf("[%s:%d] Invalid PCC rule identifiers",
+                smf_ue->supi, sess->psi);
+        goto cleanup;
+    }
+
+    /* Issue #5327: see validate_qos_data_bitrates() */
+    if (!validate_qos_data_bitrates(SmPolicyDecision)) {
+        strerror = ogs_msprintf(
+                "[%s:%d] Invalid QoS bit rate in SmPolicyDecision",
                 smf_ue->supi, sess->psi);
         goto cleanup;
     }

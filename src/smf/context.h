@@ -29,7 +29,7 @@
 #include "ogs-diameter-s6b.h"
 #include "ogs-pfcp.h"
 #include "ogs-sbi.h"
-#include "ogs-app.h"
+#include "ogs-runtime.h"
 #include "ogs-ngap.h"
 #include "ogs-nas-5gs.h"
 #include "ipfw/ogs-ipfw.h"
@@ -160,11 +160,6 @@ typedef struct smf_context_s {
     ogs_list_t      smf_ue_list;
 } smf_context_t;
 
-typedef struct smf_gtp_node_s {
-    ogs_gtp_node_t *gnode;
-    ogs_metrics_inst_t *metrics[_SMF_METR_GTP_NODE_MAX];
-} smf_gtp_node_t;
-
 typedef struct smf_ue_s {
     ogs_lnode_t lnode;
     ogs_pool_id_t id;
@@ -262,6 +257,16 @@ typedef struct smf_bearer_s {
      */
     bool            ei_deactivation;
 
+    /*
+     * Set when the PCC rule of a dedicated bearer is removed while its
+     * Create Bearer Request is still waiting for the response.  The EPS
+     * Bearer ID is not known until then, so the Delete Bearer Request is
+     * sent when the Create Bearer Response is handled.  The bearer no
+     * longer belongs to the rule: if the rule is installed again, it gets
+     * a new bearer.
+     */
+    bool            delete_when_created;
+
     uint32_t        pgw_s5u_teid;   /* PGW-S5U TEID */
     ogs_sockaddr_t  *pgw_s5u_addr;  /* PGW-S5U IPv4 */
     ogs_sockaddr_t  *pgw_s5u_addr6; /* PGW-S5U IPv6 */
@@ -272,6 +277,7 @@ typedef struct smf_bearer_s {
     struct {
         char        *name;          /* EPC: PCC Rule Name */
         char        *id;            /* 5GC: PCC Rule Id */
+        char        *qos_id;        /* 5GC: referenced QoS Data Id */
     } pcc_rule;
     ogs_qos_t       qos;            /* QoS Information */
 
@@ -297,6 +303,10 @@ typedef struct smf_sess_s {
 
     ogs_fsm_t       sm;             /* A state machine */
     struct {
+        bool epc_auth_aborted; /* GTP transaction lost; drain pending answers */
+        bool gx_session_created; /* Successful Gx Initial answer */
+        bool gy_session_created; /* Outer Gy success, including MSCC failure */
+        bool s6b_session_created; /* Successful S6b AAA */
         bool gx_ccr_init_in_flight; /* Waiting for Gx CCA */
         uint32_t gx_cca_init_err; /* Gx CCA RXed error code */
         bool gy_ccr_init_in_flight; /* Waiting for Gy CCA */
@@ -354,6 +364,7 @@ typedef struct smf_sess_s {
     uint8_t         pti; /* 5GS-NAS : Procedure transaction identity */
     uint8_t         request_type;   /* Request type */
 
+    ogs_event_t     *replacement_create; /* Create waiting for N4 deletion */
     char            *sm_context_ref; /* smContextRef */
     char            *sm_context_status_uri; /* SmContextStatusNotification */
     struct {
@@ -560,7 +571,14 @@ typedef struct smf_sess_s {
 
     /* PDN Configuration */
     ogs_session_t session;
+#define SMF_UE_SESSION_TYPE_NOT_REQUESTED 0
     uint8_t ue_session_type;
+    /*
+     * Cause #50 or #51 to send in the PDU session establishment accept.
+     * It is 0 if the subscription and the SMF configuration allow both IPv4
+     * and IPv6, even when the UE gets only one of them.
+     */
+    ogs_nas_5gsm_cause_t ip_version_limited_gsm_cause;
     uint8_t ue_ssc_mode;
 
     /* PDN Address Allocation (PAA) */
@@ -645,6 +663,15 @@ typedef struct smf_sess_s {
         bool data_forwarding_not_possible;
         bool indirect_data_forwarding;
 
+        /*
+         * Delayed PFCP REMOVE of the indirect tunnel after handover
+         * completion. The next handover reuses it as the first step of
+         * replacing the tunnel (ngap_handle_handover_request_ack).
+         * Cleared when that transaction is claimed, answered or timed out,
+         * so it never refers to a transaction that no longer exists.
+         */
+        ogs_pool_id_t indirect_remove_xact_id;
+
         /* NG-U UP Transport Information Saved Temporally */
         uint32_t gnb_n3_teid;
         ogs_ip_t gnb_n3_ip;
@@ -677,6 +704,16 @@ typedef struct smf_sess_s {
     ogs_list_t      bearer_list;
 
     ogs_list_t      pdr_to_modify_list;
+
+    /*
+     * Use this list only until the current event is handled. Another request
+     * can replace it before the response arrives, and it is not updated when
+     * a QoS flow is removed. The 5GC response handler builds it again from
+     * the QFIs in the PFCP transaction.
+     *
+     * In Home-Routed Roaming, the H-SMF still reads this list when the V-SMF
+     * answers the creation of a QoS flow, so it may be wrong there.
+     */
     ogs_list_t      qos_flow_to_modify_list;
 
     ogs_gtp_node_t  *gnode;
@@ -731,11 +768,30 @@ int smf_context_parse_config(void);
 
 int smf_use_gy_iface(void);
 
-smf_gtp_node_t *smf_gtp_node_new(ogs_gtp_node_t *gnode);
-void smf_gtp_node_free(smf_gtp_node_t *smf_gnode);
-
 smf_ue_t *smf_ue_add_by_supi(char *supi);
 smf_ue_t *smf_ue_add_by_imsi(uint8_t *imsi, int imsi_len);
+
+/*
+ * Store the IMEISV of a PEI such as "imeisv-4370816125816151". A PEI of
+ * another type is left alone.
+ *
+ * TS 29.571 lets the PEI be any string, so it does not make a request
+ * invalid. If the IMEISV is missing or not 16 decimal digits, no IMEISV is
+ * stored, and the one of an earlier session is not kept.
+ */
+void smf_ue_set_imeisv_from_pei(smf_ue_t *smf_ue, const char *pei);
+
+/*
+ * Store a GPSI, which is sent to the PCF as it is, and the MSISDN of a GPSI
+ * such as "msisdn-821012345678". A GPSI of another type, such as an external
+ * identifier, is stored and leaves the MSISDN alone.
+ *
+ * As for the PEI, an invalid GPSI does not make a request invalid. If the
+ * MSISDN is missing or not 1 to 15 decimal digits, neither the GPSI nor the
+ * MSISDN is stored, and those of an earlier session are not kept.
+ */
+void smf_ue_set_gpsi(smf_ue_t *smf_ue, const char *gpsi);
+
 void smf_ue_remove(smf_ue_t *smf_ue);
 void smf_ue_remove_all(void);
 smf_ue_t *smf_ue_find_by_supi(char *supi);
@@ -754,6 +810,7 @@ uint8_t smf_sess_set_ue_ip(smf_sess_t *sess);
 void smf_sess_set_paging_n1n2message_location(
         smf_sess_t *sess, char *n1n2message_location);
 
+void smf_sess_finish_replacement(smf_sess_t *sess);
 void smf_sess_remove(smf_sess_t *sess);
 void smf_sess_remove_all(smf_ue_t *smf_ue);
 
@@ -770,7 +827,7 @@ smf_sess_t *smf_sess_find_by_ipv6(uint32_t *addr6);
 smf_sess_t *smf_sess_find_by_paging_n1n2message_location(
         char *n1n2message_location);
 
-void smf_sess_create_indirect_data_forwarding(smf_sess_t *sess);
+int smf_sess_create_indirect_data_forwarding(smf_sess_t *sess);
 bool smf_sess_have_indirect_data_forwarding(smf_sess_t *sess);
 void smf_sess_delete_indirect_data_forwarding(smf_sess_t *sess);
 
@@ -817,7 +874,8 @@ smf_pf_t *smf_pf_find_by_flow(
 smf_pf_t *smf_pf_first(smf_bearer_t *bearer);
 smf_pf_t *smf_pf_next(smf_pf_t *pf);
 
-int smf_pco_build(uint8_t *pco_buf, uint8_t *buffer, int length);
+int smf_pco_build(uint8_t *pco_buf, int pco_buf_len,
+        uint8_t *buffer, int length);
 
 void smf_qfi_pool_init(smf_sess_t *sess);
 void smf_qfi_pool_final(smf_sess_t *sess);

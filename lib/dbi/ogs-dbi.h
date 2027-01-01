@@ -21,14 +21,19 @@
 #define OGS_DBI_H
 
 #include "crypt/ogs-crypt.h"
-#include "app/ogs-app.h"
+#include "config/ogs-config.h"
 
 #define OGS_DBI_INSIDE
 
 #include "dbi/ogs-mongoc.h"
+#include "dbi/policy.h"
+#include "dbi/policy-file.h"
+#include "dbi/subscriber-file.h"
 #include "dbi/subscription.h"
 #include "dbi/session.h"
 #include "dbi/ims.h"
+#include "dbi/eir.h"
+#include "dbi/equipment-file.h"
 
 #undef OGS_DBI_INSIDE
 

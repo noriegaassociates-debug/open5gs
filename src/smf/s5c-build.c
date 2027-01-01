@@ -139,8 +139,8 @@ ogs_pkbuf_t *smf_s5c_build_create_session_response(
     /* PCO */
     if (sess->gtp.ue_pco.presence &&
             sess->gtp.ue_pco.len && sess->gtp.ue_pco.data) {
-        pco_len = smf_pco_build(
-                pco_buf, sess->gtp.ue_pco.data, sess->gtp.ue_pco.len);
+        pco_len = smf_pco_build(pco_buf, OGS_MAX_PCO_LEN,
+                sess->gtp.ue_pco.data, sess->gtp.ue_pco.len);
         if (pco_len <= 0) {
             ogs_error("smf_pco_build() failed");
             ogs_log_hexdump(OGS_LOG_ERROR,
@@ -155,8 +155,8 @@ ogs_pkbuf_t *smf_s5c_build_create_session_response(
     /* APCO */
     if (sess->gtp.ue_apco.presence &&
             sess->gtp.ue_apco.len && sess->gtp.ue_apco.data) {
-        apco_len = smf_pco_build(
-                apco_buf, sess->gtp.ue_apco.data, sess->gtp.ue_apco.len);
+        apco_len = smf_pco_build(apco_buf, OGS_MAX_PCO_LEN,
+                sess->gtp.ue_apco.data, sess->gtp.ue_apco.len);
         if (apco_len <= 0) {
             ogs_error("smf_pco_build() failed");
             ogs_log_hexdump(OGS_LOG_ERROR,
@@ -173,8 +173,8 @@ ogs_pkbuf_t *smf_s5c_build_create_session_response(
             sess->gtp.ue_epco.len && sess->gtp.ue_epco.data) {
         epco_buf = ogs_calloc(OGS_MAX_EPCO_LEN, sizeof(uint8_t));
         ogs_assert(epco_buf);
-        epco_len = smf_pco_build(
-                epco_buf, sess->gtp.ue_epco.data, sess->gtp.ue_epco.len);
+        epco_len = smf_pco_build(epco_buf, OGS_MAX_EPCO_LEN,
+                sess->gtp.ue_epco.data, sess->gtp.ue_epco.len);
         if (epco_len <= 0) {
             ogs_error("smf_pco_build() failed");
             ogs_log_hexdump(OGS_LOG_ERROR,
@@ -304,8 +304,8 @@ ogs_pkbuf_t *smf_s5c_build_delete_session_response(
     /* PCO */
     if (sess->gtp.ue_pco.presence &&
             sess->gtp.ue_pco.len && sess->gtp.ue_pco.data) {
-        pco_len = smf_pco_build(
-                pco_buf, sess->gtp.ue_pco.data, sess->gtp.ue_pco.len);
+        pco_len = smf_pco_build(pco_buf, OGS_MAX_PCO_LEN,
+                sess->gtp.ue_pco.data, sess->gtp.ue_pco.len);
         if (pco_len <= 0) {
             ogs_error("smf_pco_build() failed");
             ogs_log_hexdump(OGS_LOG_ERROR,
@@ -322,8 +322,8 @@ ogs_pkbuf_t *smf_s5c_build_delete_session_response(
             sess->gtp.ue_epco.len && sess->gtp.ue_epco.data) {
         epco_buf = ogs_calloc(OGS_MAX_EPCO_LEN, sizeof(uint8_t));
         ogs_assert(epco_buf);
-        epco_len = smf_pco_build(
-                epco_buf, sess->gtp.ue_epco.data, sess->gtp.ue_epco.len);
+        epco_len = smf_pco_build(epco_buf, OGS_MAX_EPCO_LEN,
+                sess->gtp.ue_epco.data, sess->gtp.ue_epco.len);
         if (epco_len <= 0) {
             ogs_error("smf_pco_build() failed");
             ogs_log_hexdump(OGS_LOG_ERROR,
@@ -430,6 +430,7 @@ ogs_pkbuf_t *smf_s5c_build_create_bearer_request(
     ogs_gtp2_create_bearer_request_t *req = NULL;
 
     ogs_gtp2_f_teid_t pgw_s5u_teid;
+    ogs_gtp2_tlv_f_teid_t *pgw_s5u_teid_tlv = NULL;
     ogs_gtp2_bearer_qos_t bearer_qos;
     char bearer_qos_buf[GTP2_BEARER_QOS_LEN];
     int len;
@@ -462,9 +463,13 @@ ogs_pkbuf_t *smf_s5c_build_create_bearer_request(
     switch (sess->gtp_rat_type) {
     case OGS_GTP2_RAT_TYPE_EUTRAN:
         pgw_s5u_teid.interface_type = OGS_GTP2_F_TEID_S5_S8_PGW_GTP_U;
+        /* S5/8-U PGW F-TEID: Instance 1 (TS 29.274 Table 7.2.3-2) */
+        pgw_s5u_teid_tlv = &req->bearer_contexts.s4_u_sgsn_f_teid;
         break;
     case OGS_GTP2_RAT_TYPE_WLAN:
         pgw_s5u_teid.interface_type = OGS_GTP2_F_TEID_S2B_U_PGW_GTP_U;
+        /* S2b-U PGW F-TEID: Instance 4 (TS 29.274 Table 7.2.3-2) */
+        pgw_s5u_teid_tlv = &req->bearer_contexts.s12_rnc_f_teid;
         break;
     default:
         ogs_error("Unknown RAT Type [%d]", sess->gtp_rat_type);
@@ -478,9 +483,9 @@ ogs_pkbuf_t *smf_s5c_build_create_bearer_request(
         ogs_error("ogs_gtp2_sockaddr_to_f_teid() failed");
         return NULL;
     }
-    req->bearer_contexts.s4_u_sgsn_f_teid.presence = 1;
-    req->bearer_contexts.s4_u_sgsn_f_teid.data = &pgw_s5u_teid;
-    req->bearer_contexts.s4_u_sgsn_f_teid.len = len;
+    pgw_s5u_teid_tlv->presence = 1;
+    pgw_s5u_teid_tlv->data = &pgw_s5u_teid;
+    pgw_s5u_teid_tlv->len = len;
 
     /* Bearer QoS */
     memset(&bearer_qos, 0, sizeof(bearer_qos));
@@ -490,10 +495,13 @@ ogs_pkbuf_t *smf_s5c_build_create_bearer_request(
         bearer->qos.arp.pre_emption_capability;
     bearer_qos.pre_emption_vulnerability =
         bearer->qos.arp.pre_emption_vulnerability;
-    bearer_qos.dl_mbr = bearer->qos.mbr.downlink;
-    bearer_qos.ul_mbr = bearer->qos.mbr.uplink;
-    bearer_qos.dl_gbr = bearer->qos.gbr.downlink;
-    bearer_qos.ul_gbr = bearer->qos.gbr.uplink;
+    /* TS 29.274 8.15: MBR and GBR are zero for a non-GBR bearer. */
+    if (!ogs_qos_index_is_non_gbr(bearer->qos.index)) {
+        bearer_qos.dl_mbr = bearer->qos.mbr.downlink;
+        bearer_qos.ul_mbr = bearer->qos.mbr.uplink;
+        bearer_qos.dl_gbr = bearer->qos.gbr.downlink;
+        bearer_qos.ul_gbr = bearer->qos.gbr.uplink;
+    }
 
     req->bearer_contexts.bearer_level_qos.presence = 1;
     ogs_gtp2_build_bearer_qos(&req->bearer_contexts.bearer_level_qos,
@@ -570,10 +578,13 @@ ogs_pkbuf_t *smf_s5c_build_update_bearer_request(
             bearer->qos.arp.pre_emption_capability;
         bearer_qos.pre_emption_vulnerability =
             bearer->qos.arp.pre_emption_vulnerability;
-        bearer_qos.dl_mbr = bearer->qos.mbr.downlink;
-        bearer_qos.ul_mbr = bearer->qos.mbr.uplink;
-        bearer_qos.dl_gbr = bearer->qos.gbr.downlink;
-        bearer_qos.ul_gbr = bearer->qos.gbr.uplink;
+        /* TS 29.274 8.15: MBR and GBR are zero for a non-GBR bearer. */
+        if (!ogs_qos_index_is_non_gbr(bearer->qos.index)) {
+            bearer_qos.dl_mbr = bearer->qos.mbr.downlink;
+            bearer_qos.ul_mbr = bearer->qos.mbr.uplink;
+            bearer_qos.dl_gbr = bearer->qos.gbr.downlink;
+            bearer_qos.ul_gbr = bearer->qos.gbr.uplink;
+        }
 
         req->bearer_contexts.bearer_level_qos.presence = 1;
         ogs_gtp2_build_bearer_qos(&req->bearer_contexts.bearer_level_qos,

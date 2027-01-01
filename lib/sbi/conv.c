@@ -25,7 +25,7 @@ static int parse_scheme_output(
         ogs_datum_t *ecckey, ogs_datum_t *cipher_text, uint8_t *mactag)
 {
     uint8_t protection_scheme_id;
-    uint8_t scheme_output_size;
+    size_t scheme_output_size;
     uint8_t *scheme_output = NULL;
     uint8_t *p = NULL;
 
@@ -35,9 +35,24 @@ static int parse_scheme_output(
     ogs_assert(mactag);
     ogs_assert(cipher_text);
 
+    protection_scheme_id = atoi(_protection_scheme_id);
+    if (protection_scheme_id == OGS_PROTECTION_SCHEME_PROFILE_A) {
+        ecckey->size = OGS_ECCKEY_LEN;
+    } else if (protection_scheme_id == OGS_PROTECTION_SCHEME_PROFILE_B) {
+        ecckey->size = OGS_ECCKEY_LEN+1;
+    } else {
+        ogs_fatal("Invalid protection scheme id [%s]", _protection_scheme_id);
+        ogs_assert_if_reached();
+
+        return OGS_ERROR;
+    }
+
+    cipher_text->size = OGS_MSIN_LEN;
+
     scheme_output_size = strlen(_scheme_output)/2;
-    if (scheme_output_size <= ((OGS_ECCKEY_LEN+1) + OGS_MACTAG_LEN)) {
-        ogs_error("Not enought length [%d]", (int)strlen(_scheme_output));
+    if (scheme_output_size <
+            ecckey->size + cipher_text->size + OGS_MACTAG_LEN) {
+        ogs_error("Not enough length [%zu]", strlen(_scheme_output));
         return OGS_ERROR;
     }
 
@@ -46,22 +61,6 @@ static int parse_scheme_output(
 
     ogs_ascii_to_hex(_scheme_output, strlen(_scheme_output),
             scheme_output, scheme_output_size);
-
-    protection_scheme_id = atoi(_protection_scheme_id);
-    if (protection_scheme_id == OGS_PROTECTION_SCHEME_PROFILE_A) {
-        ecckey->size = OGS_ECCKEY_LEN;
-    } else if (protection_scheme_id == OGS_PROTECTION_SCHEME_PROFILE_B) {
-        ecckey->size = OGS_ECCKEY_LEN+1;
-    } else {
-        ogs_free(scheme_output);
-
-        ogs_fatal("Invalid protection scheme id [%s]", _protection_scheme_id);
-        ogs_assert_if_reached();
-
-        return OGS_ERROR;
-    }
-
-    cipher_text->size = OGS_MSIN_LEN;
 
     p = scheme_output;
     ecckey->data = ogs_memdup(p, ecckey->size);
@@ -79,7 +78,7 @@ static int parse_scheme_output(
     return OGS_OK;
 }
 
-char *ogs_supi_from_suci(char *suci)
+char *ogs_supi_from_suci(const char *suci)
 {
 #define MAX_SUCI_TOKEN 16
     char *array[MAX_SUCI_TOKEN];
@@ -178,10 +177,13 @@ char *ogs_supi_from_suci(char *suci)
                             ogs_error("ecdh_shared_secret() failed");
                             ogs_log_hexdump(OGS_LOG_ERROR,
                                     pubkey.data, OGS_ECCKEY_LEN);
-                            ogs_log_hexdump(OGS_LOG_ERROR,
-                                ogs_sbi_self()->
-                                    hnet[home_network_pki_value].key,
-                                    OGS_ECCKEY_LEN);
+                            /*
+                             * Never log the home network private key here.
+                             * A UE can trigger this failure with a public key
+                             * that is not on the P-256 curve, and anyone who
+                             * reads the key can de-conceal every SUCI
+                             * protected with it (Issues #5351).
+                             */
                             goto cleanup;
                         }
                     } else
@@ -214,8 +216,13 @@ char *ogs_supi_from_suci(char *suci)
                     plain_bcd = ogs_calloc(1, plain_text.size*2+1);
                     ogs_assert(plain_bcd);
 
-                    ogs_buffer_to_bcd(
-                        plain_text.data, plain_text.size, plain_bcd);
+                    if (!ogs_buffer_to_bcd(plain_text.data, plain_text.size,
+                            plain_bcd, plain_text.size*2+1)) {
+                        ogs_error("Invalid MSIN in de-concealed SUCI");
+                        ogs_free(plain_text.data);
+                        ogs_free(plain_bcd);
+                        goto cleanup;
+                    }
 
                     supi = ogs_msprintf("imsi-%s%s%s",
                             array[2], array[3], plain_bcd);
@@ -248,7 +255,7 @@ cleanup:
     return supi;
 }
 
-char *ogs_supi_from_supi_or_suci(char *supi_or_suci)
+char *ogs_supi_from_supi_or_suci(const char *supi_or_suci)
 {
     char *type = NULL;
     char *supi = NULL;
@@ -281,8 +288,11 @@ cleanup:
 
 char *ogs_uridup(
         OpenAPI_uri_scheme_e scheme,
-        char *fqdn, ogs_sockaddr_t *addr, ogs_sockaddr_t *addr6, uint16_t port,
-        ogs_sbi_header_t *h)
+        const char *fqdn,
+        const ogs_sockaddr_t *addr,
+        const ogs_sockaddr_t *addr6,
+        uint16_t port,
+        const ogs_sbi_header_t *h)
 {
     char buf[OGS_ADDRSTRLEN];
     char uri[OGS_HUGE_LEN];
@@ -336,7 +346,9 @@ char *ogs_uridup(
     return ogs_strdup(uri);
 }
 
-char *ogs_sbi_server_uri(ogs_sbi_server_t *server, ogs_sbi_header_t *h)
+char *ogs_sbi_server_uri(
+        const ogs_sbi_server_t *server,
+        const ogs_sbi_header_t *h)
 {
     ogs_sockaddr_t *advertise = NULL;
 
@@ -351,7 +363,8 @@ char *ogs_sbi_server_uri(ogs_sbi_server_t *server, ogs_sbi_header_t *h)
 }
 
 uint16_t ogs_sbi_uri_port_from_scheme_and_addr(
-        OpenAPI_uri_scheme_e scheme, ogs_sockaddr_t *addr)
+        OpenAPI_uri_scheme_e scheme,
+        const ogs_sockaddr_t *addr)
 {
     uint16_t port = 0;
 
@@ -373,7 +386,8 @@ uint16_t ogs_sbi_uri_port_from_scheme_and_addr(
 
 char *ogs_sbi_sockaddr_uri(
         OpenAPI_uri_scheme_e scheme,
-        ogs_sockaddr_t *sa_list, ogs_sbi_header_t *h)
+        const ogs_sockaddr_t *sa_list,
+        const ogs_sbi_header_t *h)
 {
     int rv;
     char *hostname = NULL;
@@ -409,7 +423,9 @@ char *ogs_sbi_sockaddr_uri(
     return uri;
 }
 
-char *ogs_sbi_client_uri(ogs_sbi_client_t *client, ogs_sbi_header_t *h)
+char *ogs_sbi_client_uri(
+        const ogs_sbi_client_t *client,
+        const ogs_sbi_header_t *h)
 {
     uint16_t port = 0;
 
@@ -431,7 +447,7 @@ char *ogs_sbi_client_uri(ogs_sbi_client_t *client, ogs_sbi_header_t *h)
             client->scheme, client->fqdn, client->addr, client->addr6, port, h);
 }
 
-char *ogs_sbi_client_apiroot(ogs_sbi_client_t *client)
+char *ogs_sbi_client_apiroot(const ogs_sbi_client_t *client)
 {
     return ogs_sbi_client_uri(client, NULL);
 }
@@ -492,7 +508,8 @@ char *ogs_sbi_url_decode(const char *str)
         ogs_assert(buf);
         while (*pstr) {
             if (*pstr == '%') {
-                if (pstr[1] && pstr[2]) {
+                if (isxdigit((unsigned char)pstr[1]) &&
+                        isxdigit((unsigned char)pstr[2])) {
                     *pbuf++ = ogs_from_hex(pstr[1]) << 4 |
                                 ogs_from_hex(pstr[2]);
                     pstr += 2;
@@ -610,7 +627,7 @@ bool ogs_sbi_getaddr_from_uri(
     return true;
 }
 
-bool ogs_sbi_getpath_from_uri(char **path, char *uri)
+bool ogs_sbi_getpath_from_uri(char **path, const char *uri)
 {
     int rv;
     struct yuarel yuarel;
@@ -659,6 +676,143 @@ bool ogs_sbi_getpath_from_uri(char **path, char *uri)
     ogs_assert(*path);
 
     ogs_free(p);
+    return true;
+}
+
+/*
+ * TS 29.502 encodes a GTP TEID as exactly eight hexadecimal digits.
+ * A range check alone would accept "000000001" and a cast would turn
+ * "100000001" into 1. Leave the previous tunnel ID intact on failure.
+ */
+bool ogs_sbi_teid_from_string(uint32_t *teid, const char *str)
+{
+    uint64_t value = 0;
+
+    ogs_assert(teid);
+
+    if (!str || strlen(str) != 8) {
+        ogs_error("GTP TEID is not eight hexadecimal digits [%s]",
+                str ? str : "NULL");
+        return false;
+    }
+    if (!ogs_uint64_from_string_hexadecimal(&value, str)) {
+        ogs_error("Invalid hexadecimal GTP TEID [%s]", str);
+        return false;
+    }
+
+    *teid = (uint32_t)value;
+    return true;
+}
+
+/*
+ * Convert an SBI resource ID taken from a request URI path into the
+ * pool index it was created from.
+ *
+ * NFs build resource IDs such as bindingId, smPolicyId, smContextRef or
+ * the UDM/AUSF context ID with ogs_msprintf("%d", ogs_pool_index(...)),
+ * so a valid ID is always a positive decimal integer without a sign,
+ * leading zeros or any other character.
+ *
+ * atoll() must not be used here. It skips leading whitespace, accepts
+ * a sign and stops at the first non-digit, and the callers then truncate
+ * its long long result to uint32_t. As a result "17tail", " 17", "+17",
+ * "017" and "4294967313" (2^32 + 17) would all find the context
+ * whose real ID is "17" (Issues #5343).
+ *
+ * Returns true and stores the index only if the whole string is such an
+ * ID within 1..OGS_MAX_POOL_ID. Otherwise returns false and leaves
+ * *index unchanged; the caller should treat the resource as not found.
+ */
+bool ogs_sbi_resource_index_from_string(uint32_t *index, const char *str)
+{
+    uint64_t value = 0;
+
+    ogs_assert(index);
+    ogs_assert(str);
+
+    /*
+     * ogs_uint64_from_string() accepts leading zeros, but an ID printed
+     * with "%d" never has one. Reject them so that "017" or "0" cannot
+     * name the same context as "17".
+     */
+    if (str[0] == '0') {
+        ogs_error("Resource ID starts with 0 [%s]", str);
+        return false;
+    }
+
+    if (ogs_uint64_from_string_decimal(&value, str) == false) {
+        ogs_error("Resource ID is not a decimal number [%s]", str);
+        return false;
+    }
+
+    /* An empty string was already rejected, so 'value' is at least 1 */
+    if (value > OGS_MAX_POOL_ID) {
+        ogs_error("Resource ID is out of range [%s]", str);
+        return false;
+    }
+
+    *index = (uint32_t)value;
+    return true;
+}
+
+/*
+ * Convert a SupportedFeatures string (TS 29.571 clause 5.2.2) into the
+ * feature bitmask used by Open5GS.
+ *
+ * Unlike ogs_uint64_from_string(), this accepts what the data type
+ * itself allows:
+ *
+ * - The pattern is '^[A-Fa-f0-9]*$', so an empty string is valid.
+ *   Features of characters that are not present are not supported,
+ *   so "" means that no feature is supported.
+ *
+ * - The pattern has no length limit. Open5GS keeps only features 1-64
+ *   in a uint64_t, which are the last 16 characters. Characters before
+ *   them describe features that Open5GS does not know, and an unknown
+ *   feature is never negotiated (TS 29.500 clause 6.6), so they are
+ *   checked for valid hex digits but otherwise ignored.
+ *
+ * Returns true and stores the bitmask on success. On failure (NULL or a
+ * non-hex character), logs the reason and returns false without
+ * changing *features.
+ */
+bool ogs_sbi_supported_features_from_string(
+        uint64_t *features, const char *str)
+{
+    /* Two hex characters per byte: features 1-64 */
+    const size_t max_len = sizeof(uint64_t) * 2;
+    size_t len, i;
+
+    ogs_assert(features);
+
+    if (!str) {
+        ogs_error("No SupportedFeatures");
+        return false;
+    }
+
+    len = strlen(str);
+    if (len == 0) {
+        *features = 0;
+        return true;
+    }
+
+    if (len > max_len) {
+        for (i = 0; i < len - max_len; i++) {
+            if (!((str[i] >= '0' && str[i] <= '9') ||
+                  (str[i] >= 'a' && str[i] <= 'f') ||
+                  (str[i] >= 'A' && str[i] <= 'F'))) {
+                ogs_error("Invalid SupportedFeatures [%s]", str);
+                return false;
+            }
+        }
+        str += len - max_len;
+    }
+
+    if (ogs_uint64_from_string_hexadecimal(features, str) == false) {
+        ogs_error("Invalid SupportedFeatures [%s]", str);
+        return false;
+    }
+
     return true;
 }
 
@@ -725,43 +879,177 @@ char *ogs_sbi_bitrate_to_string(uint64_t bitrate, int unit)
     return ogs_msprintf("%lld bps", (long long)bitrate);
 }
 
-uint64_t ogs_sbi_bitrate_from_string(char *str)
+/*
+ * Parse a BitRate string (TS 29.571 Table 5.5.2-1)
+ *
+ *   pattern: '^\d+(\.\d+)? (bps|Kbps|Mbps|Gbps|Tbps)$'
+ *
+ * Issue #5327: the previous ogs_sbi_bitrate_from_string() used atof().
+ * It accepted "nan Mbps", "-1 Mbps" or "inf Gbps" from another NF, and
+ * converting such a double to uint64_t is undefined. The value did not fit
+ * in the NGAP BitRate (TS 38.413 9.3.1.4), so the NGAP encoder failed and
+ * the AMF or the SMF aborted on the assertion that followed. It also had
+ * no way to report a failure, because 0 is a valid result.
+ *
+ * The number is converted with integer arithmetic only. A floating point
+ * check cannot be used: Open5GS is built with -ffast-math, which allows
+ * the compiler to assume NaN and Inf never occur, and strtod() depends on
+ * the locale.
+ *
+ * Every BitRate received on the SBI ends up as an NGAP BitRate, a NAS
+ * bit rate or a PFCP MBR/GBR, so the result is capped at
+ * OGS_MAX_BITRATE_NGAP. Digits below 1 bps are dropped.
+ *
+ * If 'bitrate' is NULL, the string is only validated. This lets a caller
+ * check a whole message before changing any state, and the cap warning is
+ * logged once, when the value is actually stored.
+ *
+ * Every failure is logged here with its reason. The caller logs which
+ * field and message it was, on the line where it returns.
+ */
+bool ogs_sbi_parse_bitrate(uint64_t *bitrate, const char *str)
 {
-    char *unit = NULL;
-    double bitrate = 0;
-    ogs_assert(str);
-    uint64_t mul = 1;
+    static const char *const units[] = {
+        "bps", "Kbps", "Mbps", "Gbps", "Tbps"
+    };
+    const uint64_t limit = OGS_MAX_BITRATE_NGAP;
 
-    unit = strrchr(str, ' ');
-    bitrate = atof(str);
+    const char *space = NULL, *dot = NULL, *p = NULL;
+    int unit, scale;
+    bool capped = false, nonzero = false;
+    uint64_t value = 0, digit;
 
-    if (!unit) {
-        ogs_error("No Unit [%s]", str);
-        return bitrate;
+    if (!str) {
+        ogs_error("No BitRate");
+        return false;
     }
 
-    SWITCH(unit+1)
-    CASE("Kbps")
-        mul = 1000ul;
-        break;
-    CASE("Mbps")
-        mul = 1000ul * 1000ul;
-        break;
-    CASE("Gbps")
-        mul = 1000ul * 1000ul * 1000ul;
-        break;
-    CASE("Tbps")
-        mul = 1000ul * 1000ul * 1000ul * 1000ul;
-        break;
-    DEFAULT
-    END
+    /* Unit: exactly one space followed by one of the units above */
+    space = strchr(str, ' ');
+    if (!space) {
+        ogs_error("Invalid BitRate [%s]: no unit", str);
+        return false;
+    }
+    for (unit = 0; unit < (int)OGS_ARRAY_SIZE(units); unit++) {
+        if (!strcmp(space + 1, units[unit]))
+            break;
+    }
+    if (unit == (int)OGS_ARRAY_SIZE(units)) {
+        ogs_error("Invalid BitRate [%s]: unknown unit", str);
+        return false;
+    }
 
-    if (bitrate >= (INT64_MAX / mul))
-        bitrate = INT64_MAX;
-    else
-        bitrate *= mul;
+    /*
+     * Number: '\d+(\.\d+)?'
+     *
+     * This rejects a sign, "nan", "inf", an exponent, hex digits and
+     * leading or doubled spaces, all of which atof() used to accept.
+     */
+    for (p = str; p < space && *p >= '0' && *p <= '9'; p++)
+        ;
+    if (p == str) {
+        ogs_error("Invalid BitRate [%s]: no leading digit", str);
+        return false;
+    }
+    if (p < space && *p == '.') {
+        dot = p;
+        for (p++; p < space && *p >= '0' && *p <= '9'; p++)
+            ;
+        if (p == dot + 1) {
+            ogs_error("Invalid BitRate [%s]: no digit after '.'", str);
+            return false;
+        }
+    }
+    if (p != space) {
+        ogs_error("Invalid BitRate [%s]: unexpected character [%c]",
+                str, *p);
+        return false;
+    }
 
-    return (uint64_t) bitrate;
+    /*
+     * Convert to bps. Each unit step moves the decimal point three digits
+     * to the right, e.g. "1.5 Kbps" is read as 1500 and "2 Mbps" as 2000000.
+     */
+    scale = 3 * unit;
+    for (p = str; p < space && !capped; p++) {
+        if (p == dot)
+            continue;
+        if (*p != '0')
+            nonzero = true;
+        if (dot && p > dot) {
+            if (scale == 0)
+                break; /* Below 1 bps */
+            scale--;
+        }
+
+        digit = *p - '0';
+        if (value > (limit - digit) / 10)
+            capped = true;
+        else
+            value = value * 10 + digit;
+    }
+    for (; !capped && scale > 0; scale--) {
+        if (value > limit / 10)
+            capped = true;
+        else
+            value *= 10;
+    }
+    /* The conversion loop may stop early, so look at every digit */
+    for (p = str; !nonzero && p < space; p++) {
+        if (*p >= '1' && *p <= '9')
+            nonzero = true;
+    }
+
+    /*
+     * Do not turn a positive rate such as "0.5 bps" into 0. Open5GS treats
+     * a zero UE-AMBR as "no limit" when it builds some NGAP messages.
+     */
+    if (nonzero && !capped && value == 0) {
+        ogs_error("Invalid BitRate [%s]: less than 1 bps", str);
+        return false;
+    }
+
+    if (bitrate) {
+        if (capped) {
+            ogs_warn("BitRate [%s] exceeds the NGAP maximum, use %llu bps",
+                    str, (unsigned long long)limit);
+            value = limit;
+        }
+        *bitrate = value;
+    }
+
+    return true;
+}
+
+/*
+ * Parse both directions of an Ambr (TS 29.571 5.5.4.2).
+ *
+ * 'ambr' is changed only when both uplink and downlink are valid, so a
+ * failure never leaves a half-updated AMBR behind.
+ *
+ * A zero rate is a valid BitRate and is accepted here. A caller that
+ * cannot use zero, such as the SMF for Session-AMBR, checks it itself.
+ */
+bool ogs_sbi_parse_ambr(ogs_bitrate_t *ambr,
+        const char *uplink, const char *downlink)
+{
+    ogs_bitrate_t parsed = { 0, 0 };
+
+    ogs_assert(ambr);
+
+    if (!ogs_sbi_parse_bitrate(&parsed.uplink, uplink)) {
+        ogs_error("Invalid AMBR uplink [%s]", uplink ? uplink : "(null)");
+        return false;
+    }
+    if (!ogs_sbi_parse_bitrate(&parsed.downlink, downlink)) {
+        ogs_error("Invalid AMBR downlink [%s]",
+                downlink ? downlink : "(null)");
+        return false;
+    }
+
+    memcpy(ambr, &parsed, sizeof(*ambr));
+
+    return true;
 }
 
 #define MAX_TIMESTR_LEN 128
@@ -847,7 +1135,7 @@ char *ogs_sbi_timezone_string(int tm_gmtoff)
     return ogs_msprintf("%s", timezone);
 }
 
-bool ogs_sbi_time_from_string(ogs_time_t *timestamp, char *str)
+bool ogs_sbi_time_from_string(ogs_time_t *timestamp, const char *str)
 {
     int rv, i, j, k;
     struct tm tm;
@@ -985,7 +1273,7 @@ int ogs_sbi_rfc7231_string(char *date_str, ogs_time_t time)
     return OGS_OK;
 }
 
-char *ogs_sbi_s_nssai_to_json(ogs_s_nssai_t *s_nssai)
+char *ogs_sbi_s_nssai_to_json(const ogs_s_nssai_t *s_nssai)
 {
     cJSON *item = NULL;
     OpenAPI_snssai_t sNSSAI;
@@ -1011,7 +1299,7 @@ char *ogs_sbi_s_nssai_to_json(ogs_s_nssai_t *s_nssai)
     return v;
 }
 
-bool ogs_sbi_s_nssai_from_json(ogs_s_nssai_t *s_nssai, char *str)
+bool ogs_sbi_s_nssai_from_json(ogs_s_nssai_t *s_nssai, const char *str)
 {
     bool rc = false;
 
@@ -1036,7 +1324,7 @@ bool ogs_sbi_s_nssai_from_json(ogs_s_nssai_t *s_nssai, char *str)
     return rc;
 }
 
-char *ogs_sbi_s_nssai_to_string(ogs_s_nssai_t *s_nssai)
+char *ogs_sbi_s_nssai_to_string(const ogs_s_nssai_t *s_nssai)
 {
     ogs_assert(s_nssai);
 
@@ -1047,7 +1335,7 @@ char *ogs_sbi_s_nssai_to_string(ogs_s_nssai_t *s_nssai)
     }
 }
 
-bool ogs_sbi_s_nssai_from_string(ogs_s_nssai_t *s_nssai, char *str)
+bool ogs_sbi_s_nssai_from_string(ogs_s_nssai_t *s_nssai, const char *str)
 {
     bool rc = false;
     char *token, *p, *tofree;
@@ -1084,7 +1372,10 @@ bool ogs_sbi_s_nssai_from_string(ogs_s_nssai_t *s_nssai, char *str)
             ogs_error("ogs_strdup[%s:%s] failed", str, token);
             goto cleanup;
         }
-        s_nssai->sd = ogs_uint24_from_string_hexadecimal(sd);
+        if (ogs_uint24_from_string_hexadecimal(&s_nssai->sd, sd) == false) {
+            ogs_error("Invalid SD [%s:%s]", str, sd);
+            goto cleanup;
+        }
     }
 
     rc = true;
@@ -1100,7 +1391,7 @@ cleanup:
     return rc;
 }
 
-OpenAPI_plmn_id_t *ogs_sbi_build_plmn_id(ogs_plmn_id_t *plmn_id)
+OpenAPI_plmn_id_t *ogs_sbi_build_plmn_id(const ogs_plmn_id_t *plmn_id)
 {
     OpenAPI_plmn_id_t *PlmnId = NULL;
 
@@ -1129,7 +1420,7 @@ OpenAPI_plmn_id_t *ogs_sbi_build_plmn_id(ogs_plmn_id_t *plmn_id)
 }
 
 bool ogs_sbi_parse_plmn_id(
-        ogs_plmn_id_t *plmn_id, OpenAPI_plmn_id_t *PlmnId)
+        ogs_plmn_id_t *plmn_id, const OpenAPI_plmn_id_t *PlmnId)
 {
     ogs_assert(plmn_id);
     ogs_assert(PlmnId);
@@ -1155,7 +1446,7 @@ void ogs_sbi_free_plmn_id(OpenAPI_plmn_id_t *PlmnId)
 }
 
 OpenAPI_list_t *ogs_sbi_build_plmn_list(
-        ogs_plmn_id_t *plmn_list, int num_of_plmn_list)
+        const ogs_plmn_id_t *plmn_list, int num_of_plmn_list)
 {
     OpenAPI_list_t *PlmnList = NULL;
     OpenAPI_plmn_id_t *PlmnId = NULL;
@@ -1178,7 +1469,7 @@ OpenAPI_list_t *ogs_sbi_build_plmn_list(
 }
 
 int ogs_sbi_parse_plmn_list(
-        ogs_plmn_id_t *plmn_list, OpenAPI_list_t *PlmnList)
+        ogs_plmn_id_t *plmn_list, const OpenAPI_list_t *PlmnList)
 {
     OpenAPI_plmn_id_t *PlmnId = NULL;
     OpenAPI_lnode_t *node = NULL;
@@ -1233,7 +1524,7 @@ void ogs_sbi_free_plmn_list(OpenAPI_list_t *PlmnList)
  * @return true if the PLMN-IDs are equal; otherwise, false.
  */
 bool ogs_sbi_compare_plmn_list(
-        ogs_plmn_id_t *plmn_id, OpenAPI_plmn_id_t *PlmnId)
+        const ogs_plmn_id_t *plmn_id, const OpenAPI_plmn_id_t *PlmnId)
 {
     ogs_plmn_id_t temp_plmn_id;
 
@@ -1254,7 +1545,7 @@ bool ogs_sbi_compare_plmn_list(
     return false;
 }
 
-OpenAPI_plmn_id_nid_t *ogs_sbi_build_plmn_id_nid(ogs_plmn_id_t *plmn_id)
+OpenAPI_plmn_id_nid_t *ogs_sbi_build_plmn_id_nid(const ogs_plmn_id_t *plmn_id)
 {
     OpenAPI_plmn_id_nid_t *PlmnIdNid = NULL;
 
@@ -1283,7 +1574,7 @@ OpenAPI_plmn_id_nid_t *ogs_sbi_build_plmn_id_nid(ogs_plmn_id_t *plmn_id)
 }
 
 bool ogs_sbi_parse_plmn_id_nid(
-        ogs_plmn_id_t *plmn_id, OpenAPI_plmn_id_nid_t *PlmnIdNid)
+        ogs_plmn_id_t *plmn_id, const OpenAPI_plmn_id_nid_t *PlmnIdNid)
 {
     ogs_assert(plmn_id);
     ogs_assert(PlmnIdNid);
@@ -1310,7 +1601,7 @@ void ogs_sbi_free_plmn_id_nid(OpenAPI_plmn_id_nid_t *PlmnIdNid)
     ogs_free(PlmnIdNid);
 }
 
-OpenAPI_guami_t *ogs_sbi_build_guami(ogs_guami_t *guami)
+OpenAPI_guami_t *ogs_sbi_build_guami(const ogs_guami_t *guami)
 {
     OpenAPI_guami_t *Guami = NULL;
 
@@ -1338,14 +1629,17 @@ OpenAPI_guami_t *ogs_sbi_build_guami(ogs_guami_t *guami)
     return Guami;
 }
 
-bool ogs_sbi_parse_guami(ogs_guami_t *guami, OpenAPI_guami_t *Guami)
+bool ogs_sbi_parse_guami(ogs_guami_t *guami, const OpenAPI_guami_t *Guami)
 {
     ogs_assert(guami);
     ogs_assert(Guami);
     ogs_assert(Guami->amf_id);
     ogs_assert(Guami->plmn_id);
 
-    ogs_amf_id_from_string(&guami->amf_id, Guami->amf_id);
+    if (!ogs_amf_id_from_string(&guami->amf_id, Guami->amf_id)) {
+        ogs_error("Invalid GUAMI AMF ID [%s]", Guami->amf_id);
+        return false;
+    }
     ogs_sbi_parse_plmn_id_nid(&guami->plmn_id, Guami->plmn_id);
 
     return true;
@@ -1363,7 +1657,7 @@ void ogs_sbi_free_guami(OpenAPI_guami_t *Guami)
 }
 
 OpenAPI_nr_location_t *ogs_sbi_build_nr_location(
-    ogs_5gs_tai_t *tai, ogs_nr_cgi_t *nr_cgi)
+    const ogs_5gs_tai_t *tai, const ogs_nr_cgi_t *nr_cgi)
 {
     OpenAPI_nr_location_t *NrLocation = NULL;
     OpenAPI_tai_t *Tai = NULL;
@@ -1420,31 +1714,53 @@ OpenAPI_nr_location_t *ogs_sbi_build_nr_location(
 }
 
 bool ogs_sbi_parse_nr_location(ogs_5gs_tai_t *tai, ogs_nr_cgi_t *nr_cgi,
-        OpenAPI_nr_location_t *NrLocation)
+        const OpenAPI_nr_location_t *NrLocation)
 {
     OpenAPI_tai_t *Tai = NULL;
     OpenAPI_ncgi_t *Ncgi = NULL;
+    ogs_uint24_t tac;
+    uint64_t cell_id = 0;
 
     ogs_assert(tai);
     ogs_assert(nr_cgi);
     ogs_assert(NrLocation);
 
     Tai = NrLocation->tai;
+    Ncgi = NrLocation->ncgi;
+
+    /*
+     * Convert both numbers before changing anything. If either is invalid,
+     * return false with *tai and *nr_cgi untouched, so that the caller
+     * keeps its previous location instead of a mix of old and new fields.
+     */
+    tac.v = 0;
+    if (Tai && Tai->tac &&
+            ogs_uint24_from_string_hexadecimal(&tac, Tai->tac) == false) {
+        ogs_error("Invalid NrLocation TAC [%s]", Tai->tac);
+        return false;
+    }
+
+    /* NR Cell Identity is 36 bits (TS 38.413) */
+    if (Ncgi && Ncgi->nr_cell_id &&
+            (ogs_uint64_from_string_hexadecimal(
+                &cell_id, Ncgi->nr_cell_id) == false ||
+             cell_id > 0xfffffffffULL)) {
+        ogs_error("Invalid NrLocation NR Cell ID [%s]", Ncgi->nr_cell_id);
+        return false;
+    }
+
     if (Tai) {
         if (Tai->plmn_id)
             ogs_sbi_parse_plmn_id(&tai->plmn_id, Tai->plmn_id);
         if (Tai->tac)
-            tai->tac = ogs_uint24_from_string_hexadecimal(Tai->tac);
+            tai->tac.v = tac.v;
     }
 
-    Ncgi = NrLocation->ncgi;
     if (Ncgi) {
         if (Ncgi->plmn_id)
             ogs_sbi_parse_plmn_id(&nr_cgi->plmn_id, Ncgi->plmn_id);
         if (Ncgi->nr_cell_id)
-            nr_cgi->cell_id = ogs_uint64_from_string_hexadecimal(
-                    Ncgi->nr_cell_id);
-
+            nr_cgi->cell_id = cell_id;
     }
 
     return true;
@@ -1479,7 +1795,7 @@ void ogs_sbi_free_nr_location(OpenAPI_nr_location_t *NrLocation)
 }
 
 OpenAPI_pcc_rule_t *ogs_sbi_build_pcc_rule(
-        ogs_pcc_rule_t *pcc_rule, int flow_presence)
+        const ogs_pcc_rule_t *pcc_rule, int flow_presence)
 {
     OpenAPI_pcc_rule_t *PccRule = NULL;
     OpenAPI_list_t *FlowInformationList = NULL;
@@ -1511,7 +1827,7 @@ OpenAPI_pcc_rule_t *ogs_sbi_build_pcc_rule(
         ogs_assert(FlowInformationList);
 
         for (i = 0; i < pcc_rule->num_of_flow; i++) {
-            ogs_flow_t *flow = &pcc_rule->flow[i];
+            const ogs_flow_t *flow = &pcc_rule->flow[i];
             ogs_assert(flow);
 
             FlowInformation = ogs_calloc(1, sizeof(*FlowInformation));

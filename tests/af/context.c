@@ -36,7 +36,7 @@ void af_context_init(void)
 
     ogs_log_install_domain(&__af_log_domain, "af", ogs_core()->log.level);
 
-    ogs_pool_init(&af_sess_pool, ogs_app()->pool.sess);
+    ogs_pool_init(&af_sess_pool, ogs_runtime()->pool.sess);
 
     self.supi_hash = ogs_hash_make();
     ogs_assert(self.supi_hash);
@@ -91,7 +91,7 @@ int af_context_parse_config(void)
     yaml_document_t *document = NULL;
     ogs_yaml_iter_t root_iter;
 
-    document = ogs_app()->document;
+    document = ogs_config()->document;
     ogs_assert(document);
 
     rv = af_context_prepare();
@@ -100,13 +100,19 @@ int af_context_parse_config(void)
     ogs_yaml_iter_init(&root_iter, document);
     while (ogs_yaml_iter_next(&root_iter)) {
         const char *root_key = ogs_yaml_iter_key(&root_iter);
-        ogs_assert(root_key);
+        if (!root_key) {
+            ogs_error("Invalid top-level configuration key");
+            return OGS_ERROR;
+        }
         if (!strcmp(root_key, "af")) {
             ogs_yaml_iter_t af_iter;
             ogs_yaml_iter_recurse(&root_iter, &af_iter);
             while (ogs_yaml_iter_next(&af_iter)) {
                 const char *af_key = ogs_yaml_iter_key(&af_iter);
-                ogs_assert(af_key);
+                if (!af_key) {
+                    ogs_error("Invalid key in af");
+                    return OGS_ERROR;
+                }
                 if (!strcmp(af_key, "default")) {
                     /* handle config in sbi library */
                 } else if (!strcmp(af_key, "sbi")) {
@@ -234,8 +240,21 @@ af_sess_t *af_sess_find(uint32_t index)
 
 af_sess_t *af_sess_find_by_af_app_session_id(char *af_app_session_id)
 {
+    uint32_t index;
+
     ogs_assert(af_app_session_id);
-    return af_sess_find(atoll(af_app_session_id));
+
+    /*
+     * The ID is the pool index printed with "%d", as in the NFs fixed by
+     * Issues #5343. atoll() also matched "17tail" or "017" to session 17.
+     */
+    if (ogs_sbi_resource_index_from_string(
+                &index, af_app_session_id) == false) {
+        ogs_error("Invalid AF App Session ID [%s]", af_app_session_id);
+        return NULL;
+    }
+
+    return af_sess_find(index);
 }
 
 void af_sess_associate_pcf_client(af_sess_t *sess)

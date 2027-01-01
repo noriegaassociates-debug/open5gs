@@ -29,12 +29,7 @@ extern "C" {
 int mme_gtp_open(void);
 void mme_gtp_close(void);
 
-/* OGS_OK may mean the CSR was deferred until MME_EVENT_DNS_RESOLVED
- * (DNS-based selection); no GTP transaction is guaranteed on return. */
 int mme_gtp_send_create_session_request(
-        enb_ue_t *enb_ue, mme_sess_t *sess, int create_action);
-/* Bypasses DNS-based gateway selection (used once selection is done) */
-int mme_gtp_send_create_session_request_now(
         enb_ue_t *enb_ue, mme_sess_t *sess, int create_action);
 int mme_gtp_send_modify_bearer_request(
         enb_ue_t *enb_ue, mme_ue_t *mme_ue,
@@ -46,12 +41,22 @@ void mme_gtp_send_delete_all_sessions(
 int mme_gtp_send_create_bearer_response(
         mme_bearer_t *bearer, uint8_t cause_value);
 int mme_gtp_send_update_bearer_response(
-        mme_bearer_t *bearer, uint8_t cause_value);
+        mme_bearer_t *bearer, ogs_gtp_xact_t *xact, uint8_t cause_value);
 int mme_gtp_send_delete_bearer_response(
         mme_bearer_t *bearer, uint8_t cause_value);
 int mme_gtp_send_release_access_bearers_request(
-        enb_ue_t *enb_ue, mme_ue_t *mme_ue, int action);
-void mme_gtp_send_release_all_ue_in_enb(mme_enb_t *enb, int action);
+        enb_ue_t *enb_ue, mme_ue_t *mme_ue);
+
+/*
+ * Send UEContextReleaseCommand once. If this S1 connection serves the UE,
+ * the UE enters ECM-IDLE first.
+ */
+void mme_enter_idle_and_send_release_command(
+        enb_ue_t *enb_ue, S1AP_Cause_PR group, long cause);
+
+/* Clean up S1 connections that the eNB no longer has */
+void mme_cleanup_lost_s1_connection(enb_ue_t *enb_ue);
+void mme_gtp_send_release_all_ue_in_enb(mme_enb_t *enb);
 
 int mme_gtp_send_downlink_data_notification_ack(
         mme_bearer_t *bearer, uint8_t cause_value);

@@ -47,7 +47,7 @@ ogs_pkbuf_t *sgsap_build_location_update_request(mme_ue_t *mme_ue)
             SGSAP_IE_IMSI_TYPE, SGSAP_IE_IMSI_LEN, 0,
             &mme_ue->nas_mobile_identity_imsi);
 
-    mme_name_len = mme_name_build(mme_name,
+    mme_name_len = mme_name_build(mme_name, sizeof(mme_name),
             served_gummei->mme_code[0],
             served_gummei->mme_gid[0],
             &served_gummei->plmn_id[0]);
@@ -260,7 +260,7 @@ ogs_pkbuf_t *sgsap_build_detach_indication(mme_ue_t *mme_ue)
     root = ogs_tlv_add(NULL, OGS_TLV_MODE_T1_L1, SGSAP_IE_IMSI_TYPE,
             SGSAP_IE_IMSI_LEN, 0, &mme_ue->nas_mobile_identity_imsi);
 
-    mme_name_len = mme_name_build(mme_name,
+    mme_name_len = mme_name_build(mme_name, sizeof(mme_name),
             served_gummei->mme_code[0],
             served_gummei->mme_gid[0],
             &served_gummei->plmn_id[0]);
@@ -385,16 +385,10 @@ ogs_pkbuf_t *sgsap_build_paging_reject(
 
 ogs_pkbuf_t *sgsap_build_service_request(mme_ue_t *mme_ue, uint8_t emm_mode)
 {
-    mme_csmap_t *csmap = NULL;
-    mme_vlr_t *vlr = NULL;
     ogs_tlv_t *root = NULL;
     ogs_pkbuf_t *pkbuf = NULL;
 
     ogs_assert(mme_ue);
-    csmap = mme_ue->csmap;
-    ogs_assert(csmap);
-    vlr = csmap->vlr;
-    ogs_assert(vlr);
 
     root = ogs_tlv_add(NULL, OGS_TLV_MODE_T1_L1,
             SGSAP_IE_IMSI_TYPE, SGSAP_IE_IMSI_LEN, 0,
@@ -437,7 +431,7 @@ ogs_pkbuf_t *sgsap_build_reset_ack(mme_vlr_t *vlr)
 
     ogs_assert(vlr);
 
-    mme_name_len = mme_name_build(mme_name,
+    mme_name_len = mme_name_build(mme_name, sizeof(mme_name),
             served_gummei->mme_code[0],
             served_gummei->mme_gid[0],
             &served_gummei->plmn_id[0]);

@@ -45,7 +45,7 @@ static OGS_POOL(sess_state_pool, struct sess_state);
 static ogs_thread_mutex_t sess_state_mutex;
 
 static int decode_pcc_rule_definition(
-        ogs_pcc_rule_t *pcc_rule, struct avp *avpch1, int *perror);
+        ogs_pcc_rule_t *pcc_rule, struct avp *avpch1);
 static void smf_gx_cca_cb(void *data, struct msg **msg);
 
 static __inline__ struct sess_state *new_state(os0_t sid)
@@ -780,7 +780,8 @@ static void smf_gx_cca_cb(void *data, struct msg **msg)
     struct session *session = NULL;
     struct avp *avp, *avpch1, *avpch2;
     struct avp_hdr *hdr;
-    unsigned long dur;
+    unsigned long dur = 0;
+    bool have_duration = false;
     int error = 0;
     int new;
     struct msg *req = NULL;
@@ -789,6 +790,9 @@ static void smf_gx_cca_cb(void *data, struct msg **msg)
     ogs_diam_gx_message_t *gx_message = NULL;
     uint32_t req_slot, cc_request_number = 0;
     int cleanup_needed = 0;
+    int num_of_ipv4_framed_routes = 0;
+    int num_of_ipv6_framed_routes = 0;
+    char *framed_route = NULL;
 
     ogs_debug("[Credit-Control-Answer]");
 
@@ -838,13 +842,13 @@ static void smf_gx_cca_cb(void *data, struct msg **msg)
     ogs_debug("    Retrieve its data: [%s]", sess_data->gx_sid);
 
     /* Value of CC-Request-Number */
-    ret = fd_msg_search_avp(*msg, ogs_diam_gx_cc_request_number, &avp);
+    ret = ogs_diam_msg_search_avp(*msg, ogs_diam_gx_cc_request_number, &avp);
     ogs_assert(ret == 0);
     if (!avp && req) {
         /* Attempt searching for CC-Request-* in original request. Error
          * messages (like DIAMETER_UNABLE_TO_DELIVER) crafted internally may
          * not have them. */
-        ret = fd_msg_search_avp(req, ogs_diam_gx_cc_request_number, &avp);
+        ret = ogs_diam_msg_search_avp(req, ogs_diam_gx_cc_request_number, &avp);
         ogs_assert(ret == 0);
     }
     if (!avp) {
@@ -885,7 +889,7 @@ static void smf_gx_cca_cb(void *data, struct msg **msg)
     gx_message->cmd_code = OGS_DIAM_GX_CMD_CODE_CREDIT_CONTROL;
 
     /* Value of Result Code */
-    ret = fd_msg_search_avp(*msg, ogs_diam_result_code, &avp);
+    ret = ogs_diam_msg_search_avp(*msg, ogs_diam_result_code, &avp);
     ogs_assert(ret == 0);
     if (avp) {
         ret = fd_msg_avp_hdr(avp, &hdr);
@@ -894,7 +898,7 @@ static void smf_gx_cca_cb(void *data, struct msg **msg)
         gx_message->err = &gx_message->result_code;
         ogs_debug("    Result Code: %d", hdr->avp_value->i32);
     } else {
-        ret = fd_msg_search_avp(*msg, ogs_diam_experimental_result, &avp);
+        ret = ogs_diam_msg_search_avp(*msg, ogs_diam_experimental_result, &avp);
         ogs_assert(ret == 0);
         if (avp) {
             ret = fd_avp_search_avp(
@@ -916,7 +920,7 @@ static void smf_gx_cca_cb(void *data, struct msg **msg)
     }
 
     /* Value of Origin-Host */
-    ret = fd_msg_search_avp(*msg, ogs_diam_origin_host, &avp);
+    ret = ogs_diam_msg_search_avp(*msg, ogs_diam_origin_host, &avp);
     ogs_assert(ret == 0);
     if (avp) {
         ret = fd_msg_avp_hdr(avp, &hdr);
@@ -942,7 +946,7 @@ static void smf_gx_cca_cb(void *data, struct msg **msg)
     }
 
     /* Value of Origin-Realm */
-    ret = fd_msg_search_avp(*msg, ogs_diam_origin_realm, &avp);
+    ret = ogs_diam_msg_search_avp(*msg, ogs_diam_origin_realm, &avp);
     ogs_assert(ret == 0);
     if (avp) {
         ret = fd_msg_avp_hdr(avp, &hdr);
@@ -956,13 +960,13 @@ static void smf_gx_cca_cb(void *data, struct msg **msg)
     }
 
     /* Value of CC-Request-Type */
-    ret = fd_msg_search_avp(*msg, ogs_diam_gx_cc_request_type, &avp);
+    ret = ogs_diam_msg_search_avp(*msg, ogs_diam_gx_cc_request_type, &avp);
     ogs_assert(ret == 0);
     if (!avp && req) {
         /* Attempt searching for CC-Request-* in original request. Error
          * messages (like DIAMETER_UNABLE_TO_DELIVER) crafted internally may
          * not have them. */
-        ret = fd_msg_search_avp(req, ogs_diam_gx_cc_request_type, &avp);
+        ret = ogs_diam_msg_search_avp(req, ogs_diam_gx_cc_request_type, &avp);
         ogs_assert(ret == 0);
     }
     if (!avp) {
@@ -980,7 +984,7 @@ static void smf_gx_cca_cb(void *data, struct msg **msg)
     }
 
     /* Process QoS Information */
-    ret = fd_msg_search_avp(*msg, ogs_diam_gx_qos_information, &avp);
+    ret = ogs_diam_msg_search_avp(*msg, ogs_diam_gx_qos_information, &avp);
     ogs_assert(ret == 0);
     if (avp) {
         ret = fd_avp_search_avp(
@@ -1003,7 +1007,8 @@ static void smf_gx_cca_cb(void *data, struct msg **msg)
     }
 
     /* Process Default EPS Bearer QoS */
-    ret = fd_msg_search_avp(*msg, ogs_diam_gx_default_eps_bearer_qos, &avp);
+    ret = ogs_diam_msg_search_avp(*msg,
+            ogs_diam_gx_default_eps_bearer_qos, &avp);
     ogs_assert(ret == 0);
     if (avp) {
         ret = fd_avp_search_avp(avp, ogs_diam_gx_qos_class_identifier, &avpch1);
@@ -1081,6 +1086,11 @@ static void smf_gx_cca_cb(void *data, struct msg **msg)
     while (avp) {
         ret = fd_msg_avp_hdr(avp, &hdr);
         ogs_assert(ret == 0);
+        if (!ogs_diam_avp_is_resolved(avp)) {
+            fd_msg_browse(avp, MSG_BRW_NEXT, &avp, NULL);
+            continue;
+        }
+
         switch (hdr->avp_code) {
         case AC_SESSION_ID:
         case AC_ORIGIN_HOST:
@@ -1097,12 +1107,78 @@ static void smf_gx_cca_cb(void *data, struct msg **msg)
         case OGS_DIAM_GX_AVP_CODE_DEFAULT_EPS_BEARER_QOS:
             /* Already processed above */
             break;
+        /*
+         * Framed-Route / Framed-IPv6-Route (Open5GS extension)
+         *
+         * Sent by the Open5GS PCRF because EPC has no standard way to
+         * deliver framed routes to the PGW-C (see the comment on
+         * ogs_session_t in lib/proto/types.h). A third-party PCRF may
+         * send them too. The RFC 2865/3162 value is reduced to a prefix
+         * here; only the CCA-Initial values are used (src/smf/gx-handler.c).
+         */
+        case OGS_DIAM_GX_AVP_CODE_FRAMED_ROUTE:
+            if (num_of_ipv4_framed_routes >=
+                    OGS_MAX_NUM_OF_FRAMED_ROUTES_IN_PDI) {
+                ogs_warn("Ignoring excess Framed-Route AVP");
+                break;
+            }
+            if (!gx_message->session_data.session.ipv4_framed_routes) {
+                gx_message->session_data.session.ipv4_framed_routes =
+                    ogs_calloc(OGS_MAX_NUM_OF_FRAMED_ROUTES_IN_PDI,
+                        sizeof(gx_message->session_data.session.
+                            ipv4_framed_routes[0]));
+                ogs_assert(gx_message->session_data.session.
+                        ipv4_framed_routes);
+            }
+            framed_route = ogs_framed_route_parse(
+                    (char *)hdr->avp_value->os.data,
+                    hdr->avp_value->os.len);
+            if (!framed_route) {
+                ogs_error("Ignoring empty or invalid Framed-Route AVP");
+                break;
+            }
+            gx_message->session_data.session.ipv4_framed_routes
+                [num_of_ipv4_framed_routes] = framed_route;
+            ogs_info("Gx CCA received Framed-Route: %s", framed_route);
+            num_of_ipv4_framed_routes++;
+            break;
+        case OGS_DIAM_GX_AVP_CODE_FRAMED_IPV6_ROUTE:
+            if (num_of_ipv6_framed_routes >=
+                    OGS_MAX_NUM_OF_FRAMED_ROUTES_IN_PDI) {
+                ogs_warn("Ignoring excess Framed-IPv6-Route AVP");
+                break;
+            }
+            if (!gx_message->session_data.session.ipv6_framed_routes) {
+                gx_message->session_data.session.ipv6_framed_routes =
+                    ogs_calloc(OGS_MAX_NUM_OF_FRAMED_ROUTES_IN_PDI,
+                        sizeof(gx_message->session_data.session.
+                            ipv6_framed_routes[0]));
+                ogs_assert(gx_message->session_data.session.
+                        ipv6_framed_routes);
+            }
+            framed_route = ogs_framed_route_parse(
+                    (char *)hdr->avp_value->os.data,
+                    hdr->avp_value->os.len);
+            if (!framed_route) {
+                ogs_error("Ignoring empty or invalid Framed-IPv6-Route AVP");
+                break;
+            }
+            gx_message->session_data.session.ipv6_framed_routes
+                [num_of_ipv6_framed_routes] = framed_route;
+            ogs_info("Gx CCA received Framed-IPv6-Route: %s", framed_route);
+            num_of_ipv6_framed_routes++;
+            break;
         case OGS_DIAM_GX_AVP_CODE_CHARGING_RULE_INSTALL:
             ret = fd_msg_browse(avp, MSG_BRW_FIRST_CHILD, &avpch1, NULL);
             ogs_assert(ret == 0);
             while (avpch1) {
                 ret = fd_msg_avp_hdr(avpch1, &hdr);
                 ogs_assert(ret == 0);
+                if (!ogs_diam_avp_is_resolved(avpch1)) {
+                    fd_msg_browse(avpch1, MSG_BRW_NEXT, &avpch1, NULL);
+                    continue;
+                }
+
                 switch (hdr->avp_code) {
                 case OGS_DIAM_GX_AVP_CODE_CHARGING_RULE_DEFINITION:
                     if (gx_message->session_data.num_of_pcc_rule <
@@ -1110,14 +1186,12 @@ static void smf_gx_cca_cb(void *data, struct msg **msg)
                         ogs_pcc_rule_t *pcc_rule = NULL;
                         smf_bearer_t *bearer = NULL;
                         int num_of_flow = 0;
-                        int decode_error = 0;
 
                         pcc_rule = &gx_message->session_data.pcc_rule
                                 [gx_message->session_data.num_of_pcc_rule];
 
-                        rv = decode_pcc_rule_definition(
-                                pcc_rule, avpch1, &decode_error);
-                        if (rv != OGS_OK || decode_error) {
+                        rv = decode_pcc_rule_definition(pcc_rule, avpch1);
+                        if (rv != OGS_OK) {
                             ogs_error("decode_pcc_rule_definition() failed");
                             OGS_PCC_RULE_FREE(pcc_rule);
                             error++;
@@ -1159,7 +1233,7 @@ static void smf_gx_cca_cb(void *data, struct msg **msg)
     }
 
 process_message:
-    /* Send message to application if no critical errors occurred */
+    /* Prepare the event if no critical errors occurred */
     if (!error && gx_message) {
         e = smf_event_new(SMF_EVT_GX_MESSAGE);
         if (!e) {
@@ -1171,57 +1245,15 @@ process_message:
         e->sess_id = sess->id;
         e->gx_message = gx_message;
         e->gtp_xact_id = sess_data->xact_data[req_slot].id;
-        rv = ogs_queue_push(ogs_app()->queue, e);
-        if (rv != OGS_OK) {
-            ogs_error("ogs_queue_push() failed:%d", (int)rv);
-            ogs_event_free(e);
-            error++;
-            goto cleanup;
-        } else {
-            ogs_pollset_notify(ogs_app()->pollset);
-            gx_message = NULL; /* Transfer ownership to event */
-        }
     }
 
 cleanup:
-    /* Clean up allocated resources */
-    if (gx_message) {
-        OGS_SESSION_DATA_FREE(&gx_message->session_data);
-        ogs_free(gx_message);
-    }
-
-    /* Update statistics */
-    ogs_assert(pthread_mutex_lock(&ogs_diam_stats_self()->stats_lock) == 0);
+    /* Display timing information */
     if (sess_data) {
         dur = ((ts.tv_sec - sess_data->ts.tv_sec) * 1000000) +
             ((ts.tv_nsec - sess_data->ts.tv_nsec) / 1000);
-        if (ogs_diam_stats_self()->stats.nb_recv) {
-            /* Ponderate in the avg */
-            ogs_diam_stats_self()->stats.avg =
-                (ogs_diam_stats_self()->stats.avg *
-                 ogs_diam_stats_self()->stats.nb_recv + dur) /
-                (ogs_diam_stats_self()->stats.nb_recv + 1);
-            /* Min, max */
-            if (dur < ogs_diam_stats_self()->stats.shortest)
-                ogs_diam_stats_self()->stats.shortest = dur;
-            if (dur > ogs_diam_stats_self()->stats.longest)
-                ogs_diam_stats_self()->stats.longest = dur;
-        } else {
-            ogs_diam_stats_self()->stats.shortest = dur;
-            ogs_diam_stats_self()->stats.longest = dur;
-            ogs_diam_stats_self()->stats.avg = dur;
-        }
-    }
+        have_duration = true;
 
-    if (error)
-        ogs_diam_stats_self()->stats.nb_errs++;
-    else
-        ogs_diam_stats_self()->stats.nb_recv++;
-
-    ogs_assert(pthread_mutex_unlock(&ogs_diam_stats_self()->stats_lock) == 0);
-
-    /* Display timing information */
-    if (sess_data) {
         if (ts.tv_nsec > sess_data->ts.tv_nsec)
             ogs_trace("in %d.%06ld sec",
                     (int)(ts.tv_sec - sess_data->ts.tv_sec),
@@ -1255,6 +1287,52 @@ cleanup:
             ogs_assert(ret == 0);
             ogs_assert(sess_data == NULL);
         }
+    }
+
+    /* Publish only after the Diameter state is available to the FSM. */
+    if (e) {
+        rv = ogs_queue_push(ogs_runtime()->queue, e);
+        if (rv != OGS_OK) {
+            ogs_error("ogs_queue_push() failed:%d", (int)rv);
+            ogs_event_free(e);
+            error++;
+        } else {
+            gx_message = NULL; /* Transfer ownership to event */
+            ogs_pollset_notify(ogs_runtime()->pollset);
+        }
+    }
+
+    /* Update statistics */
+    ogs_assert(pthread_mutex_lock(&ogs_diam_stats_self()->stats_lock) == 0);
+    if (have_duration) {
+        if (ogs_diam_stats_self()->stats.nb_recv) {
+            /* Ponderate in the avg */
+            ogs_diam_stats_self()->stats.avg =
+                (ogs_diam_stats_self()->stats.avg *
+                 ogs_diam_stats_self()->stats.nb_recv + dur) /
+                (ogs_diam_stats_self()->stats.nb_recv + 1);
+            /* Min, max */
+            if (dur < ogs_diam_stats_self()->stats.shortest)
+                ogs_diam_stats_self()->stats.shortest = dur;
+            if (dur > ogs_diam_stats_self()->stats.longest)
+                ogs_diam_stats_self()->stats.longest = dur;
+        } else {
+            ogs_diam_stats_self()->stats.shortest = dur;
+            ogs_diam_stats_self()->stats.longest = dur;
+            ogs_diam_stats_self()->stats.avg = dur;
+        }
+    }
+
+    if (error)
+        ogs_diam_stats_self()->stats.nb_errs++;
+    else
+        ogs_diam_stats_self()->stats.nb_recv++;
+    ogs_assert(pthread_mutex_unlock(&ogs_diam_stats_self()->stats_lock) == 0);
+
+    /* Clean up allocated resources */
+    if (gx_message) {
+        OGS_SESSION_DATA_FREE(&gx_message->session_data);
+        ogs_free(gx_message);
     }
 
     /* Free the message */
@@ -1292,7 +1370,8 @@ static int smf_gx_rar_cb( struct msg **msg, struct avp *avp,
     smf_sess_t *sess = NULL;
     ogs_diam_gx_message_t *gx_message = NULL;
 
-    uint32_t result_code = OGS_DIAM_UNKNOWN_SESSION_ID;
+    uint32_t result_code = 0;
+    uint32_t experimental_result_code = 0;
     int error = 0;
 
     ogs_assert(msg);
@@ -1316,6 +1395,7 @@ static int smf_gx_rar_cb( struct msg **msg, struct avp *avp,
     if (!sess_data) {
         ogs_error("No Session Data");
         error = 1;
+        result_code = OGS_DIAM_UNKNOWN_SESSION_ID;
         goto out;
     }
 
@@ -1324,6 +1404,7 @@ static int smf_gx_rar_cb( struct msg **msg, struct avp *avp,
     if (!sess) {
         ogs_error("No Session ID [%d]", sess_data->sess_id);
         error = 1;
+        result_code = OGS_DIAM_UNKNOWN_SESSION_ID;
         goto out;
     }
 
@@ -1332,6 +1413,11 @@ static int smf_gx_rar_cb( struct msg **msg, struct avp *avp,
     while (avp) {
         ret = fd_msg_avp_hdr(avp, &hdr);
         ogs_assert(ret == 0);
+        if (!ogs_diam_avp_is_resolved(avp)) {
+            fd_msg_browse(avp, MSG_BRW_NEXT, &avp, NULL);
+            continue;
+        }
+
         switch(hdr->avp_code) {
         case AC_SESSION_ID:
         case AC_ORIGIN_HOST:
@@ -1350,6 +1436,11 @@ static int smf_gx_rar_cb( struct msg **msg, struct avp *avp,
             while(avpch1) {
                 ret = fd_msg_avp_hdr(avpch1, &hdr);
                 ogs_assert(ret == 0);
+                if (!ogs_diam_avp_is_resolved(avpch1)) {
+                    fd_msg_browse(avpch1, MSG_BRW_NEXT, &avpch1, NULL);
+                    continue;
+                }
+
                 switch(hdr->avp_code) {
                 case OGS_DIAM_GX_AVP_CODE_CHARGING_RULE_DEFINITION:
                     if (gx_message->session_data.num_of_pcc_rule <
@@ -1361,14 +1452,13 @@ static int smf_gx_rar_cb( struct msg **msg, struct avp *avp,
                         pcc_rule = &gx_message->session_data.pcc_rule
                                 [gx_message->session_data.num_of_pcc_rule];
 
-                        rv = decode_pcc_rule_definition(
-                                pcc_rule, avpch1, &error);
-                        ogs_assert(rv == OGS_OK);
-
-                        if (error) {
+                        rv = decode_pcc_rule_definition(pcc_rule, avpch1);
+                        if (rv != OGS_OK) {
                             ogs_error("decode_pcc_rule_definition() failed");
                             OGS_PCC_RULE_FREE(pcc_rule);
-                            result_code = OGS_DIAM_GX_DIAMETER_PCC_RULE_EVENT;
+                            error = 1;
+                            experimental_result_code =
+                                OGS_DIAM_GX_DIAMETER_PCC_RULE_EVENT;
                             goto out;
                         }
 
@@ -1385,13 +1475,15 @@ static int smf_gx_rar_cb( struct msg **msg, struct avp *avp,
                         } else {
                             ogs_error("Overflow : Num Of Flow %d", num_of_flow);
                             OGS_PCC_RULE_FREE(pcc_rule);
-                            result_code = OGS_DIAM_GX_DIAMETER_PCC_RULE_EVENT;
+                            experimental_result_code =
+                                OGS_DIAM_GX_DIAMETER_PCC_RULE_EVENT;
                             goto out;
                         }
                     } else {
                         ogs_error("Overflow: Number of PCCRule");
                         error = 1;
-                        result_code = OGS_DIAM_GX_DIAMETER_PCC_RULE_EVENT;
+                        experimental_result_code =
+                            OGS_DIAM_GX_DIAMETER_PCC_RULE_EVENT;
                         goto out;
                     }
                     break;
@@ -1408,6 +1500,11 @@ static int smf_gx_rar_cb( struct msg **msg, struct avp *avp,
             while (avpch1) {
                 ret = fd_msg_avp_hdr(avpch1, &hdr);
                 ogs_assert(ret == 0);
+                if (!ogs_diam_avp_is_resolved(avpch1)) {
+                    fd_msg_browse(avpch1, MSG_BRW_NEXT, &avpch1, NULL);
+                    continue;
+                }
+
                 switch (hdr->avp_code) {
                 case OGS_DIAM_GX_AVP_CODE_CHARGING_RULE_NAME:
                     if (gx_message->session_data.num_of_pcc_rule <
@@ -1425,7 +1522,8 @@ static int smf_gx_rar_cb( struct msg **msg, struct avp *avp,
                         if (!pcc_rule->name) {
                             ogs_error("Failed to allocate PCC rule name");
                             error = 1;
-                            result_code = OGS_DIAM_GX_DIAMETER_PCC_RULE_EVENT;
+                            experimental_result_code =
+                                OGS_DIAM_GX_DIAMETER_PCC_RULE_EVENT;
                             goto out;
                         }
 
@@ -1434,7 +1532,8 @@ static int smf_gx_rar_cb( struct msg **msg, struct avp *avp,
                     } else {
                         ogs_error("Overflow: Number of PCCRule");
                         error = 1;
-                        result_code = OGS_DIAM_GX_DIAMETER_PCC_RULE_EVENT;
+                        experimental_result_code =
+                            OGS_DIAM_GX_DIAMETER_PCC_RULE_EVENT;
                         goto out;
                     }
                     break;
@@ -1459,17 +1558,16 @@ static int smf_gx_rar_cb( struct msg **msg, struct avp *avp,
 
         e->sess_id = sess->id;
         e->gx_message = gx_message;
-        rv = ogs_queue_push(ogs_app()->queue, e);
+        rv = ogs_queue_push(ogs_runtime()->queue, e);
         if (rv != OGS_OK) {
             ogs_error("ogs_queue_push() failed:%d", (int)rv);
-            OGS_SESSION_DATA_FREE(&gx_message->session_data);
-            ogs_free(gx_message);
+            /* We still own gx_message and free it at out. */
             ogs_event_free(e);
             error = 1;
-            result_code = OGS_DIAM_UNABLE_TO_DELIVER;
+            result_code = OGS_DIAM_UNABLE_TO_COMPLY;
             goto out;
         } else {
-            ogs_pollset_notify(ogs_app()->pollset);
+            ogs_pollset_notify(ogs_runtime()->pollset);
             /* gx_message ownership transferred to event queue */
             gx_message = NULL;
         }
@@ -1513,14 +1611,12 @@ out:
         ogs_free(gx_message);
     }
 
-    if (result_code == OGS_DIAM_UNKNOWN_SESSION_ID) {
-        ret = fd_msg_rescode_set(ans,
-                    (char *)"DIAMETER_UNKNOWN_SESSION_ID", NULL, NULL, 1);
-        ogs_assert(ret == 0);
-    } else {
-        ret = ogs_diam_message_experimental_rescode_set(ans, result_code);
-        ogs_assert(ret == 0);
-    }
+    if (result_code)
+        ret = ogs_diam_message_result_code_set(ans, result_code);
+    else
+        ret = ogs_diam_message_experimental_rescode_set(
+                ans, experimental_result_code);
+    ogs_assert(ret == 0);
 
     /* Store this value in the session */
     if (sess_data) {
@@ -1540,7 +1636,7 @@ int smf_gx_init(void)
     struct disp_when data;
 
     ogs_thread_mutex_init(&sess_state_mutex);
-    ogs_pool_init(&sess_state_pool, ogs_app()->pool.sess);
+    ogs_pool_init(&sess_state_pool, ogs_runtime()->pool.sess);
 
     /* Install objects definitions for this application */
     ret = ogs_diam_gx_init();
@@ -1585,8 +1681,19 @@ void smf_gx_final(void)
     ogs_thread_mutex_destroy(&sess_state_mutex);
 }
 
+/*
+ * Decode a Charging-Rule-Definition AVP into pcc_rule.
+ *
+ * Returns OGS_OK if the whole rule is valid. Returns OGS_ERROR if any
+ * sub-AVP is missing or invalid. Decoding continues after the first problem
+ * so that every problem in the rule is logged.
+ *
+ * On OGS_ERROR, pcc_rule can still hold a name and flows decoded before or
+ * after the problem. The caller must release them with OGS_PCC_RULE_FREE()
+ * and must not use the rule.
+ */
 static int decode_pcc_rule_definition(
-        ogs_pcc_rule_t *pcc_rule, struct avp *avpch1, int *perror)
+        ogs_pcc_rule_t *pcc_rule, struct avp *avpch1)
 {
     int ret = 0, error = 0;
     struct avp *avpch2, *avpch3, *avpch4;
@@ -1602,6 +1709,11 @@ static int decode_pcc_rule_definition(
 
         ret = fd_msg_avp_hdr(avpch2, &hdr);
         ogs_assert(ret == 0);
+        if (!ogs_diam_avp_is_resolved(avpch2)) {
+            fd_msg_browse(avpch2, MSG_BRW_NEXT, &avpch2, NULL);
+            continue;
+        }
+
         switch (hdr->avp_code) {
         case OGS_DIAM_GX_AVP_CODE_CHARGING_RULE_NAME:
             if (pcc_rule->name) {
@@ -1613,28 +1725,44 @@ static int decode_pcc_rule_definition(
             break;
         case OGS_DIAM_GX_AVP_CODE_FLOW_INFORMATION:
             if (pcc_rule->num_of_flow < OGS_MAX_NUM_OF_FLOW_IN_PCC_RULE) {
-                flow = &pcc_rule->flow[pcc_rule->num_of_flow];
+                int32_t direction;
 
                 ret = fd_avp_search_avp(
                         avpch2, ogs_diam_gx_flow_direction, &avpch3);
                 ogs_assert(ret == 0);
-                if (avpch3) {
-                    ret = fd_msg_avp_hdr( avpch3, &hdr);
-                    ogs_assert(ret == 0);
-                    flow->direction = hdr->avp_value->i32;
+                if (!avpch3) {
+                    ogs_error("No Flow-Direction in Gx Flow-Information");
+                    error++;
+                    break;
+                }
+
+                ret = fd_msg_avp_hdr(avpch3, &hdr);
+                ogs_assert(ret == 0);
+                direction = hdr->avp_value->i32;
+                if (direction != OGS_FLOW_DOWNLINK_ONLY &&
+                    direction != OGS_FLOW_UPLINK_ONLY &&
+                    direction != OGS_FLOW_BIDIRECTIONAL) {
+                    ogs_error("Unsupported Gx Flow-Direction [%d]", direction);
+                    error++;
+                    break;
                 }
 
                 ret = fd_avp_search_avp(
                         avpch2, ogs_diam_gx_flow_description, &avpch3);
                 ogs_assert(ret == 0);
-                if (avpch3) {
-                    ret = fd_msg_avp_hdr(avpch3, &hdr);
-                    ogs_assert(ret == 0);
-                    flow->description = ogs_strndup(
-                        (char*)hdr->avp_value->os.data, hdr->avp_value->os.len);
-                    ogs_assert(flow->description);
+                if (!avpch3) {
+                    ogs_error("No Flow-Description in Gx Flow-Information");
+                    error++;
+                    break;
                 }
 
+                ret = fd_msg_avp_hdr(avpch3, &hdr);
+                ogs_assert(ret == 0);
+                flow = &pcc_rule->flow[pcc_rule->num_of_flow];
+                flow->direction = direction;
+                flow->description = ogs_strndup(
+                    (char*)hdr->avp_value->os.data, hdr->avp_value->os.len);
+                ogs_assert(flow->description);
                 pcc_rule->num_of_flow++;
             } else {
                 ogs_error("Overflow: Num of Flow [%d]", pcc_rule->num_of_flow);
@@ -1765,8 +1893,28 @@ static int decode_pcc_rule_definition(
         fd_msg_browse(avpch2, MSG_BRW_NEXT, &avpch2, NULL);
     }
 
-    if (perror)
-        *perror = error;
+    /*
+     * Issue #5349
+     *
+     * Charging-Rule-Name is mandatory in Charging-Rule-Definition
+     * (TS 29.212, clause 5.3.4), but freeDiameter does not reject
+     * a definition without it.
+     *
+     * Both callers, smf_gx_cca_cb() and smf_gx_rar_cb(), look up the bearer
+     * by this name, and smf_bearer_find_by_pcc_rule_name() asserts that it
+     * is not NULL. Reject the rule here so that a missing name does not
+     * abort the SMF.
+     */
+    if (!pcc_rule->name) {
+        ogs_error("No Charging-Rule-Name in Gx Charging-Rule-Definition");
+        error++;
+    }
+
+    if (error) {
+        ogs_error("Invalid Gx Charging-Rule-Definition [name:%s,errors:%d]",
+                pcc_rule->name ? pcc_rule->name : "none", error);
+        return OGS_ERROR;
+    }
 
     return OGS_OK;
 }

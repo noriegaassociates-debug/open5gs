@@ -21,7 +21,7 @@
 #define OGS_SBI_H
 
 #include "crypt/ogs-crypt.h"
-#include "app/ogs-app.h"
+#include "runtime/ogs-runtime.h"
 
 #if defined(__GNUC__)
 #pragma GCC diagnostic push
@@ -102,6 +102,7 @@
 #include "model/ue_reg_status_update_rsp_data.h"
 #include "model/status_notification.h"
 #include "model/provisioned_data_sets.h"
+#include "model/eir_response_data.h"
 
 #include "custom/links.h"
 

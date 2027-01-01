@@ -33,7 +33,6 @@ bool smf_nsmf_handle_create_sm_context(
     smf_bearer_t *qos_flow = NULL;
     ogs_pfcp_pdr_t *dl_pdr = NULL;
     ogs_pfcp_pdr_t *ul_pdr = NULL;
-    char *type = NULL;
 
     ogs_nas_5gsm_header_t *gsm_header = NULL;
     ogs_pkbuf_t *n1smbuf = NULL;
@@ -47,6 +46,8 @@ bool smf_nsmf_handle_create_sm_context(
 
     OpenAPI_sm_context_create_data_t *SmContextCreateData = NULL;
     OpenAPI_nr_location_t *NrLocation = NULL;
+    ogs_5gs_tai_t parsed_tai = { 0 };
+    ogs_nr_cgi_t parsed_cgi = { 0 };
     OpenAPI_snssai_t *sNssai = NULL;
     OpenAPI_plmn_id_nid_t *servingNetwork = NULL;
     OpenAPI_ref_to_binary_data_t *n1SmMsg = NULL;
@@ -102,9 +103,11 @@ bool smf_nsmf_handle_create_sm_context(
     sess->pti = gsm_header->procedure_transaction_identity;
     if (sess->pti == OGS_NAS_PROCEDURE_TRANSACTION_IDENTITY_UNASSIGNED) {
         ogs_error("[%s:%d] No PTI", smf_ue->supi, sess->psi);
+        /* Issue #5398: the AMF forwards the 5GSM STATUS to the UE. */
+        n1smbuf = gsm_build_invalid_pti_status(sess);
         smf_sbi_send_sm_context_create_error(stream,
-                OGS_SBI_HTTP_STATUS_BAD_REQUEST, OGS_SBI_APP_ERRNO_NULL,
-                "No PTI", smf_ue->supi, NULL);
+                OGS_SBI_HTTP_STATUS_FORBIDDEN, OGS_SBI_APP_ERRNO_N1_SM_ERRNO,
+                "No PTI", smf_ue->supi, n1smbuf);
         return false;
 
     }
@@ -196,13 +199,15 @@ bool smf_nsmf_handle_create_sm_context(
     if (!NrLocation->tai ||
         !NrLocation->tai->plmn_id || !NrLocation->tai->tac ||
         !NrLocation->ncgi ||
-        !NrLocation->ncgi->plmn_id || !NrLocation->ncgi->nr_cell_id) {
-        ogs_error("[%s:%d] No NrLocation", smf_ue->supi, sess->psi);
+        !NrLocation->ncgi->plmn_id || !NrLocation->ncgi->nr_cell_id ||
+        !ogs_sbi_parse_nr_location(&parsed_tai, &parsed_cgi, NrLocation)) {
+        ogs_error("[%s:%d] Missing or invalid NrLocation",
+                smf_ue->supi, sess->psi);
         n1smbuf = gsm_build_pdu_session_establishment_reject(sess,
             OGS_5GSM_CAUSE_INVALID_MANDATORY_INFORMATION);
         smf_sbi_send_sm_context_create_error(stream,
                 OGS_SBI_HTTP_STATUS_BAD_REQUEST, OGS_SBI_APP_ERRNO_NULL,
-                "No UeLocation", smf_ue->supi, n1smbuf);
+                "Missing or invalid NR location", smf_ue->supi, n1smbuf);
         return false;
     }
 
@@ -236,45 +241,11 @@ bool smf_nsmf_handle_create_sm_context(
      * SUPI/IMSI identity is canonicalized in smf_ue_add_by_supi().
      * Do not rewrite smf_ue->imsi here; it may already be a hash key.
      */
-    if (SmContextCreateData->pei) {
-        type = ogs_id_get_type(SmContextCreateData->pei);
-        if (type) {
-            if (strncmp(type, OGS_ID_SUPI_TYPE_IMEISV,
-                        strlen(OGS_ID_SUPI_TYPE_IMEISV)) == 0) {
-                char *imeisv_bcd = ogs_id_get_value(SmContextCreateData->pei);
+    if (SmContextCreateData->pei)
+        smf_ue_set_imeisv_from_pei(smf_ue, SmContextCreateData->pei);
 
-                ogs_cpystrn(smf_ue->imeisv_bcd, imeisv_bcd,
-                        ogs_min(strlen(imeisv_bcd), OGS_MAX_IMEISV_BCD_LEN)+1);
-                ogs_bcd_to_buffer(smf_ue->imeisv_bcd,
-                        smf_ue->imeisv, &smf_ue->imeisv_len);
-
-                ogs_free(imeisv_bcd);
-            }
-            ogs_free(type);
-        }
-    }
-
-    if (SmContextCreateData->gpsi) {
-        type = ogs_id_get_type(SmContextCreateData->gpsi);
-        if (type) {
-            if (strncmp(type, OGS_ID_GPSI_TYPE_MSISDN,
-                        strlen(OGS_ID_GPSI_TYPE_MSISDN)) == 0) {
-                char *msisdn_bcd = ogs_id_get_value(SmContextCreateData->gpsi);
-
-                ogs_cpystrn(smf_ue->msisdn_bcd, msisdn_bcd,
-                        ogs_min(strlen(msisdn_bcd), OGS_MAX_MSISDN_BCD_LEN)+1);
-                ogs_bcd_to_buffer(smf_ue->msisdn_bcd,
-                        smf_ue->msisdn, &smf_ue->msisdn_len);
-
-                ogs_free(msisdn_bcd);
-            }
-            ogs_free(type);
-        }
-
-        if (smf_ue->gpsi)
-            ogs_free(smf_ue->gpsi);
-        smf_ue->gpsi = ogs_strdup(SmContextCreateData->gpsi);
-    }
+    if (SmContextCreateData->gpsi)
+        smf_ue_set_gpsi(smf_ue, SmContextCreateData->gpsi);
 
     sess->request_type = SmContextCreateData->request_type;
 
@@ -284,7 +255,8 @@ bool smf_nsmf_handle_create_sm_context(
     sess->an_type = SmContextCreateData->an_type;
     sess->sbi_rat_type = SmContextCreateData->rat_type;
 
-    ogs_sbi_parse_nr_location(&sess->nr_tai, &sess->nr_cgi, NrLocation);
+    memcpy(&sess->nr_tai, &parsed_tai, sizeof(parsed_tai));
+    memcpy(&sess->nr_cgi, &parsed_cgi, sizeof(parsed_cgi));
     if (NrLocation->ue_location_timestamp)
         ogs_sbi_time_from_string(&sess->ue_location_timestamp,
                 NrLocation->ue_location_timestamp);
@@ -314,12 +286,27 @@ bool smf_nsmf_handle_create_sm_context(
         ogs_debug("%s: ogs_sbi_client_add()", OGS_FUNC);
         client = ogs_sbi_client_add(scheme, fqdn, fqdn_port, addr, addr6);
         if (!client) {
-            ogs_error("%s: ogs_sbi_client_add() failed", OGS_FUNC);
-
             ogs_free(fqdn);
             ogs_freeaddrinfo(addr);
             ogs_freeaddrinfo(addr6);
 
+            /*
+             * The URI is valid, but the SMF has no resource left for
+             * a new client. Report it as a failure of the network, not as
+             * an error in the request.
+             *
+             * Answer the AMF before returning. The caller only removes the
+             * session and does not send any response, so the AMF would
+             * otherwise wait until its own timer expires.
+             */
+            ogs_error("[%s:%d] Cannot add AMF client [%s]",
+                    smf_ue->supi, sess->psi, sess->sm_context_status_uri);
+            n1smbuf = gsm_build_pdu_session_establishment_reject(sess,
+                    OGS_5GSM_CAUSE_NETWORK_FAILURE);
+            smf_sbi_send_sm_context_create_error(stream,
+                    OGS_SBI_HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                    OGS_SBI_APP_ERRNO_NULL,
+                    "Cannot add AMF client", smf_ue->supi, n1smbuf);
             return false;
         }
     }
@@ -422,7 +409,15 @@ bool smf_nsmf_handle_create_sm_context(
     ogs_assert(sess->amf_nf_id);
 
     ogs_assert(SmContextCreateData->guami);
-    ogs_sbi_parse_guami(&sess->guami, SmContextCreateData->guami);
+    if (!ogs_sbi_parse_guami(&sess->guami, SmContextCreateData->guami)) {
+        ogs_error("[%s:%d] Invalid GUAMI", smf_ue->supi, sess->psi);
+        n1smbuf = gsm_build_pdu_session_establishment_reject(sess,
+                OGS_5GSM_CAUSE_INVALID_MANDATORY_INFORMATION);
+        smf_sbi_send_sm_context_create_error(stream,
+                OGS_SBI_HTTP_STATUS_BAD_REQUEST, OGS_SBI_APP_ERRNO_NULL,
+                "Invalid GUAMI", smf_ue->supi, n1smbuf);
+        return false;
+    }
 
     if (SmContextCreateData->pcf_id) {
         if (sess->pcf_id) ogs_free(sess->pcf_id);
@@ -440,7 +435,22 @@ bool smf_nsmf_handle_create_sm_context(
         if (rc == false || scheme == OpenAPI_uri_scheme_NULL) {
             ogs_error("[%s:%d] Invalid URI [%s]",
                     smf_ue->supi, sess->psi, sess->h_smf_uri);
-            return OGS_ERROR;
+            /*
+             * Return false, not OGS_ERROR. This function returns bool, so
+             * OGS_ERROR (-1) would become true. sess->h_smf_uri is already
+             * set here, and the caller would then take this session for a
+             * Home-Routed one and wait for a PFCP response to a request
+             * that was never sent. (Issue #5360)
+             *
+             * Answer the AMF before returning. The caller only removes the
+             * session and does not send any response.
+             */
+            n1smbuf = gsm_build_pdu_session_establishment_reject(sess,
+                    OGS_5GSM_CAUSE_INVALID_MANDATORY_INFORMATION);
+            smf_sbi_send_sm_context_create_error(stream,
+                    OGS_SBI_HTTP_STATUS_BAD_REQUEST, OGS_SBI_APP_ERRNO_NULL,
+                    "Invalid H-SMF URI", smf_ue->supi, n1smbuf);
+            return false;
         }
 
         client = ogs_sbi_client_find(scheme, fqdn, fqdn_port, addr, addr6);
@@ -448,13 +458,24 @@ bool smf_nsmf_handle_create_sm_context(
             ogs_debug("%s: ogs_sbi_client_add()", OGS_FUNC);
             client = ogs_sbi_client_add(scheme, fqdn, fqdn_port, addr, addr6);
             if (!client) {
-                ogs_error("%s: ogs_sbi_client_add() failed", OGS_FUNC);
-
                 ogs_free(fqdn);
                 ogs_freeaddrinfo(addr);
                 ogs_freeaddrinfo(addr6);
 
-                return OGS_ERROR;
+                /*
+                 * The URI is valid, but the SMF has no resource left for
+                 * a new client. Report it as a failure of the network,
+                 * not as an error in the request.
+                 */
+                ogs_error("[%s:%d] Cannot add H-SMF client [%s]",
+                        smf_ue->supi, sess->psi, sess->h_smf_uri);
+                n1smbuf = gsm_build_pdu_session_establishment_reject(sess,
+                        OGS_5GSM_CAUSE_NETWORK_FAILURE);
+                smf_sbi_send_sm_context_create_error(stream,
+                        OGS_SBI_HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                        OGS_SBI_APP_ERRNO_NULL,
+                        "Cannot add H-SMF client", smf_ue->supi, n1smbuf);
+                return false;
             }
         }
         OGS_SBI_SETUP_CLIENT(&sess->h_smf, client);
@@ -476,7 +497,7 @@ bool smf_nsmf_handle_create_sm_context(
          */
         n1smbuf = ogs_pkbuf_copy(n1smbuf);
         ogs_assert(n1smbuf);
-        nas_5gs_send_to_gsm(sess, stream, n1smbuf);
+        nas_5gs_send_to_gsm(sess, stream, n1smbuf, true);
 
         return true;
     }
@@ -549,9 +570,9 @@ bool smf_nsmf_handle_create_sm_context(
 
         ogs_assert(OGS_OK ==
             ogs_pfcp_sockaddr_to_f_teid(
-                sess->local_ul_addr, sess->local_ul_addr6,
+                sess->local_dl_addr, sess->local_dl_addr6,
                 &dl_pdr->f_teid, &dl_pdr->f_teid_len));
-        dl_pdr->f_teid.teid = sess->local_ul_teid;
+        dl_pdr->f_teid.teid = sess->local_dl_teid;
 
         ogs_assert(sess->pfcp_node->addr_list);
         if (sess->pfcp_node->addr_list->ogs_sa_family == AF_INET)
@@ -602,6 +623,7 @@ bool smf_nsmf_handle_update_sm_context(
     OpenAPI_ref_to_binary_data_t *n2SmMsg = NULL;
 
     ogs_nas_5gsm_header_t *gsm_header = NULL;
+    uint8_t psi;
     ogs_pkbuf_t *n1smbuf = NULL;
     ogs_pkbuf_t *n2smbuf = NULL;
 
@@ -634,30 +656,37 @@ bool smf_nsmf_handle_update_sm_context(
         SmContextUpdateData->ue_location->nr_location) {
         OpenAPI_nr_location_t *NrLocation =
             SmContextUpdateData->ue_location->nr_location;
-        if (NrLocation->tai &&
-            NrLocation->tai->plmn_id && NrLocation->tai->tac &&
-            NrLocation->ncgi &&
-            NrLocation->ncgi->plmn_id && NrLocation->ncgi->nr_cell_id) {
-
-            ogs_sbi_parse_nr_location(&sess->nr_tai, &sess->nr_cgi, NrLocation);
-            if (NrLocation->ue_location_timestamp)
-                ogs_sbi_time_from_string(&sess->ue_location_timestamp,
-                        NrLocation->ue_location_timestamp);
-
-            ogs_debug("    TAI[PLMN_ID:%06x,TAC:%d]",
-                ogs_plmn_id_hexdump(&sess->nr_tai.plmn_id), sess->nr_tai.tac.v);
-            ogs_debug("    NR_CGI[PLMN_ID:%06x,CELL_ID:0x%llx]",
-                ogs_plmn_id_hexdump(&sess->nr_cgi.plmn_id),
-                (long long)sess->nr_cgi.cell_id);
+        if (!NrLocation->tai ||
+            !NrLocation->tai->plmn_id || !NrLocation->tai->tac ||
+            !NrLocation->ncgi ||
+            !NrLocation->ncgi->plmn_id || !NrLocation->ncgi->nr_cell_id ||
+            !ogs_sbi_parse_nr_location(
+                &sess->nr_tai, &sess->nr_cgi, NrLocation)) {
+            ogs_error("[%s:%d] Invalid NR location",
+                    smf_ue->supi, sess->psi);
+            smf_sbi_send_sm_context_update_error_log(
+                    stream, OGS_SBI_HTTP_STATUS_BAD_REQUEST,
+                    "Invalid NR location", smf_ue->supi);
+            return false;
         }
+
+        if (NrLocation->ue_location_timestamp)
+            ogs_sbi_time_from_string(&sess->ue_location_timestamp,
+                    NrLocation->ue_location_timestamp);
+
+        ogs_debug("    TAI[PLMN_ID:%06x,TAC:%d]",
+            ogs_plmn_id_hexdump(&sess->nr_tai.plmn_id), sess->nr_tai.tac.v);
+        ogs_debug("    NR_CGI[PLMN_ID:%06x,CELL_ID:0x%llx]",
+            ogs_plmn_id_hexdump(&sess->nr_cgi.plmn_id),
+            (long long)sess->nr_cgi.cell_id);
 
         sess->nsmf_param.ue_location = true;
         sess->nsmf_param.ue_timezone = true;
     }
 
     if (SmContextUpdateData->ng_ap_cause) {
-        sess->nsmf_param.ngap_cause.group =
-            SmContextUpdateData->ng_ap_cause->group;
+        sess->nsmf_param.ngap_cause.group = OGS_NGAP_CAUSE_GROUP_FROM_SBI(
+                SmContextUpdateData->ng_ap_cause->group);
         sess->nsmf_param.ngap_cause.value =
             SmContextUpdateData->ng_ap_cause->value;
     }
@@ -696,6 +725,83 @@ bool smf_nsmf_handle_update_sm_context(
 
         gsm_header = (ogs_nas_5gsm_header_t *)n1smbuf->data;
         ogs_assert(gsm_header);
+
+        /*
+         * Issue #5398
+         *
+         * TS 24.501 7.3.1: a modification or release request must have
+         * an assigned PTI. Reject it before sess->pti is changed, so that
+         * the session is kept and a running procedure keeps its PTI.
+         *
+         * Other messages can have an unassigned PTI, for example the
+         * complete message of a network-requested procedure.
+         */
+        if (gsm_header->procedure_transaction_identity ==
+                OGS_NAS_PROCEDURE_TRANSACTION_IDENTITY_UNASSIGNED &&
+            (gsm_header->message_type ==
+                OGS_NAS_5GS_PDU_SESSION_MODIFICATION_REQUEST ||
+             gsm_header->message_type ==
+                OGS_NAS_5GS_PDU_SESSION_RELEASE_REQUEST)) {
+            ogs_warn("[PSI:%d] No PTI in 5GSM message [%d]",
+                    sess->psi, gsm_header->message_type);
+            n1smbuf = gsm_build_invalid_pti_status(sess);
+            smf_sbi_send_sm_context_update_error(stream,
+                    OGS_SBI_HTTP_STATUS_FORBIDDEN,
+                    OGS_SBI_APP_ERRNO_N1_SM_ERRNO,
+                    "No PTI", NULL, n1smbuf, NULL,
+                    OpenAPI_n2_sm_info_type_NULL, OpenAPI_up_cnx_state_NULL);
+            return false;
+        }
+
+        /*
+         * Issue #5402
+         *
+         * The AMF selects this session with the PSI of the UL NAS TRANSPORT.
+         * Do not run a modification or release request on it if the 5GSM
+         * header has a different PSI. Check it before sess->pti is changed,
+         * so that a running procedure keeps its PTI.
+         */
+        psi = gsm_header->pdu_session_identity;
+        if (psi != sess->psi &&
+            (gsm_header->message_type ==
+                OGS_NAS_5GS_PDU_SESSION_MODIFICATION_REQUEST ||
+             gsm_header->message_type ==
+                OGS_NAS_5GS_PDU_SESSION_RELEASE_REQUEST)) {
+
+            /*
+             * The PSI belongs to another session of this UE. A reject with
+             * cause #43 would make the UE release a valid session, so ignore
+             * the message (TS 24.501 7.8). The AMF still needs an answer.
+             * It sends nothing to the UE for 204 No Content.
+             */
+            if (psi != OGS_PDU_SESSION_ID_UNASSIGNED &&
+                smf_sess_find_by_psi(smf_ue, psi)) {
+                ogs_warn("[PSI:%d] Ignore 5GSM message [%d] for PSI [%d]",
+                        sess->psi, gsm_header->message_type, psi);
+                if (ogs_sbi_send_http_status_no_content(stream) == false)
+                    ogs_error("[PSI:%d] Cannot send 204 No Content",
+                            sess->psi);
+                return false;
+            }
+
+            /*
+             * The PSI is unassigned or reserved (TS 24.501 7.3.2), or its
+             * session is not active in this SMF (6.4.2.6 and 6.4.3.6).
+             */
+            ogs_warn("[PSI:%d] Invalid PSI [%d] in 5GSM message [%d]",
+                    sess->psi, psi, gsm_header->message_type);
+            n1smbuf = gsm_build_invalid_psi_reject(gsm_header);
+            if (!n1smbuf)
+                ogs_error("[PSI:%d] gsm_build_invalid_psi_reject() failed",
+                        sess->psi);
+            smf_sbi_send_sm_context_update_error(stream,
+                    OGS_SBI_HTTP_STATUS_FORBIDDEN,
+                    OGS_SBI_APP_ERRNO_N1_SM_ERRNO,
+                    "Invalid PDU session identity", NULL, n1smbuf, NULL,
+                    OpenAPI_n2_sm_info_type_NULL, OpenAPI_up_cnx_state_NULL);
+            return false;
+        }
+
         sess->pti = gsm_header->procedure_transaction_identity;
 
         if (HOME_ROUTED_ROAMING_IN_VSMF(sess)) {
@@ -714,7 +820,7 @@ bool smf_nsmf_handle_update_sm_context(
 
         n1smbuf = ogs_pkbuf_copy(n1smbuf);
         ogs_assert(n1smbuf);
-        nas_5gs_send_to_gsm(sess, stream, n1smbuf);
+        nas_5gs_send_to_gsm(sess, stream, n1smbuf, false);
 
         return true;
     
@@ -853,7 +959,8 @@ bool smf_nsmf_handle_update_sm_context(
                     if (SmContextUpdateData->ng_ap_cause) {
                         OpenAPI_ng_ap_cause_t *ngApCause =
                             SmContextUpdateData->ng_ap_cause;
-                        sess->nsmf_param.ngap_cause.group = ngApCause->group;
+                        sess->nsmf_param.ngap_cause.group =
+                            OGS_NGAP_CAUSE_GROUP_FROM_SBI(ngApCause->group);
                         sess->nsmf_param.ngap_cause.value = ngApCause->value;
                     }
 
@@ -983,19 +1090,38 @@ bool smf_nsmf_handle_update_sm_context(
         if (SmContextUpdateData->ho_state == OpenAPI_ho_state_COMPLETED) {
             bool far_update = false;
             smf_bearer_t *qos_flow = NULL;
+            ogs_pfcp_outer_header_creation_t outer_header_creation;
+            int outer_header_creation_len;
+            ogs_ip_t *dl_ip = sess->handover.prepared ?
+                &sess->handover.gnb_n3_ip : &sess->remote_dl_ip;
+
+            /* Check the target tunnel before committing the handover. */
+            r = ogs_pfcp_ip_to_outer_header_creation(dl_ip,
+                    &outer_header_creation, &outer_header_creation_len);
+            if (r != OGS_OK) {
+                ogs_error("[%s:%d] No downlink tunnel address",
+                        smf_ue->supi, sess->psi);
+                smf_sbi_send_sm_context_update_error_log(
+                        stream, OGS_SBI_HTTP_STATUS_BAD_REQUEST,
+                        "No downlink tunnel address", smf_ue->supi);
+                return false;
+            }
 
             if (sess->handover.prepared == true) {
-                /* Need to Update? */
-                if (memcmp(&sess->remote_dl_ip, &sess->handover.remote_dl_ip,
+                /* Complete onto the target data tunnel, not the indirect
+                 * forwarding tunnel, which has done its work by this point
+                 * and is about to be removed. */
+                if (memcmp(&sess->remote_dl_ip, &sess->handover.gnb_n3_ip,
                             sizeof(sess->remote_dl_ip)) != 0 ||
-                    sess->remote_dl_teid != sess->handover.remote_dl_teid)
+                    sess->remote_dl_teid != sess->handover.gnb_n3_teid)
                     far_update = true;
 
                 memcpy(&sess->remote_dl_ip,
-                        &sess->handover.remote_dl_ip, sizeof(sess->remote_dl_ip));
-                sess->remote_dl_teid = sess->handover.remote_dl_teid;
+                        &sess->handover.gnb_n3_ip, sizeof(sess->remote_dl_ip));
+                sess->remote_dl_teid = sess->handover.gnb_n3_teid;
             }
             sess->handover.prepared = false;
+            outer_header_creation.teid = sess->remote_dl_teid;
 
             ogs_list_for_each(&sess->bearer_list, qos_flow) {
                 ogs_pfcp_far_t *dl_far = qos_flow->dl_far;
@@ -1008,12 +1134,9 @@ bool smf_nsmf_handle_update_sm_context(
                     }
 
                     dl_far->apply_action = OGS_PFCP_APPLY_ACTION_FORW;
-                    ogs_assert(OGS_OK ==
-                        ogs_pfcp_ip_to_outer_header_creation(
-                            &sess->remote_dl_ip,
-                            &dl_far->outer_header_creation,
-                            &dl_far->outer_header_creation_len));
-                    dl_far->outer_header_creation.teid = sess->remote_dl_teid;
+                    dl_far->outer_header_creation = outer_header_creation;
+                    dl_far->outer_header_creation_len =
+                        outer_header_creation_len;
                 }
                 dl_far->handover.prepared = false;
             }
@@ -1112,8 +1235,7 @@ bool smf_nsmf_handle_update_sm_context(
      * 6.  H: e->h.sbi.state = OGS_PFCP_DELETE_TRIGGER_AMF_UPDATE_SM_CONTEXT
      * 7.  H: ogs_sbi_send_http_status_no_content
      * 8.  H: OGS_FSM_TRAN(s, smf_gsm_state_wait_pfcp_deletion)
-     * 9.  H: smf_sbi_cleanup_session(SMF_UECM_STATE_DEREG_BY_AMF_HR
-     *                                SMF_SBI_CLEANUP_MODE_POLICY_FIRST);
+     * 9.  H: start_session_release(SMF_UECM_STATE_DEREG_BY_AMF_HR);
      * 10. H: OGS_FSM_TRAN(s, smf_gsm_state_5gc_session_will_deregister);
      * 11. H: SMF_SESS_CLEAR(sess)
      * 12. V: e->h.sbi.state = OGS_PFCP_DELETE_TRIGGER_AMF_UPDATE_SM_CONTEXT
@@ -1180,13 +1302,13 @@ bool smf_nsmf_handle_release_sm_context(
             SmContextReleaseData->ue_location->nr_location) {
             OpenAPI_nr_location_t *NrLocation =
                 SmContextReleaseData->ue_location->nr_location;
+            /* A bad optional location must not prevent session release. */
             if (NrLocation->tai &&
                 NrLocation->tai->plmn_id && NrLocation->tai->tac &&
                 NrLocation->ncgi &&
-                NrLocation->ncgi->plmn_id && NrLocation->ncgi->nr_cell_id) {
-
+                NrLocation->ncgi->plmn_id && NrLocation->ncgi->nr_cell_id &&
                 ogs_sbi_parse_nr_location(
-                        &sess->nr_tai, &sess->nr_cgi, NrLocation);
+                    &sess->nr_tai, &sess->nr_cgi, NrLocation)) {
                 if (NrLocation->ue_location_timestamp)
                     ogs_sbi_time_from_string(&sess->ue_location_timestamp,
                             NrLocation->ue_location_timestamp);
@@ -1197,15 +1319,18 @@ bool smf_nsmf_handle_release_sm_context(
                 ogs_debug("    NR_CGI[PLMN_ID:%06x,CELL_ID:0x%llx]",
                     ogs_plmn_id_hexdump(&sess->nr_cgi.plmn_id),
                     (long long)sess->nr_cgi.cell_id);
-            }
 
-            sess->nsmf_param.ue_location = true;
-            sess->nsmf_param.ue_timezone = true;
+                sess->nsmf_param.ue_location = true;
+                sess->nsmf_param.ue_timezone = true;
+            } else {
+                ogs_error("[%s:%d] Ignoring invalid NR location during release",
+                        smf_ue->supi, sess->psi);
+            }
         }
 
         if (SmContextReleaseData->ng_ap_cause) {
-            sess->nsmf_param.ngap_cause.group =
-                SmContextReleaseData->ng_ap_cause->group;
+            sess->nsmf_param.ngap_cause.group = OGS_NGAP_CAUSE_GROUP_FROM_SBI(
+                    SmContextReleaseData->ng_ap_cause->group);
             sess->nsmf_param.ngap_cause.value =
                 SmContextReleaseData->ng_ap_cause->value;
         }
@@ -1222,12 +1347,10 @@ bool smf_nsmf_handle_create_data_in_hsmf(
 {
     bool rc;
     smf_ue_t *smf_ue = NULL;
-    char *type = NULL;
 
     int rv, r;
     ogs_nas_5gs_message_t nas_message;
     ogs_pkbuf_t *n1SmBufFromUe = NULL;
-    ogs_nas_pdu_session_type_t *pdu_session_type = NULL;
 
     ogs_nas_5gs_pdu_session_establishment_request_t
         *pdu_session_establishment_request = NULL;
@@ -1242,9 +1365,13 @@ bool smf_nsmf_handle_create_data_in_hsmf(
 
     OpenAPI_pdu_session_create_data_t *PduSessionCreateData = NULL;
     OpenAPI_nr_location_t *NrLocation = NULL;
+    ogs_5gs_tai_t parsed_tai = { 0 };
+    ogs_nr_cgi_t parsed_cgi = { 0 };
     OpenAPI_snssai_t *sNssai = NULL;
     OpenAPI_plmn_id_nid_t *servingNetwork = NULL;
     OpenAPI_ref_to_binary_data_t *n1SmInfoFromUe = NULL;
+    ogs_ip_t tunnel_ip = { 0 };
+    uint32_t tunnel_teid = 0;
     OpenAPI_tunnel_info_t *vcnTunnelInfo = NULL;
 
     ogs_assert(stream);
@@ -1400,12 +1527,14 @@ bool smf_nsmf_handle_create_data_in_hsmf(
     if (!NrLocation->tai ||
         !NrLocation->tai->plmn_id || !NrLocation->tai->tac ||
         !NrLocation->ncgi ||
-        !NrLocation->ncgi->plmn_id || !NrLocation->ncgi->nr_cell_id) {
-        ogs_error("[%s:%d] No NrLocation", smf_ue->supi, sess->psi);
+        !NrLocation->ncgi->plmn_id || !NrLocation->ncgi->nr_cell_id ||
+        !ogs_sbi_parse_nr_location(&parsed_tai, &parsed_cgi, NrLocation)) {
+        ogs_error("[%s:%d] Missing or invalid NrLocation",
+                smf_ue->supi, sess->psi);
         smf_sbi_send_pdu_session_create_error(stream,
                 OGS_SBI_HTTP_STATUS_BAD_REQUEST, OGS_SBI_APP_ERRNO_NULL,
                 OGS_5GSM_CAUSE_INVALID_MANDATORY_INFORMATION,
-                "No UeLocation", smf_ue->supi, NULL);
+                "Missing or invalid NR location", smf_ue->supi, NULL);
         return false;
     }
 
@@ -1450,10 +1579,20 @@ bool smf_nsmf_handle_create_data_in_hsmf(
         return false;
     }
 
-    memset(&sess->remote_dl_ip, 0, sizeof(sess->remote_dl_ip));
+    /* Commit the address and TEID only after both validate. */
+    if (!ogs_sbi_teid_from_string(&tunnel_teid, vcnTunnelInfo->gtp_teid)) {
+        ogs_error("[%s:%d] Invalid vcnTunnelInfo->gtpTeid [%s]",
+                smf_ue->supi, sess->psi, vcnTunnelInfo->gtp_teid);
+        smf_sbi_send_pdu_session_create_error(stream,
+                OGS_SBI_HTTP_STATUS_BAD_REQUEST, OGS_SBI_APP_ERRNO_NULL,
+                OGS_5GSM_CAUSE_SEMANTICALLY_INCORRECT_MESSAGE,
+                "Invalid gtpTeid", vcnTunnelInfo->gtp_teid, NULL);
+        return false;
+    }
+
     if (vcnTunnelInfo->ipv4_addr) {
         rv = ogs_ipv4_from_string(
-                &sess->remote_dl_ip.addr, vcnTunnelInfo->ipv4_addr);
+                &tunnel_ip.addr, vcnTunnelInfo->ipv4_addr);
         if (rv != OGS_OK) {
             ogs_error("ogs_ipv4_from_string() [%s] failed",
                     vcnTunnelInfo->ipv4_addr);
@@ -1464,12 +1603,12 @@ bool smf_nsmf_handle_create_data_in_hsmf(
                     vcnTunnelInfo->ipv4_addr, NULL);
             return false;
         }
-        sess->remote_dl_ip.ipv4 = 1;
-        sess->remote_dl_ip.len = OGS_IPV4_LEN;
+        tunnel_ip.ipv4 = 1;
+        tunnel_ip.len = OGS_IPV4_LEN;
     }
     if (vcnTunnelInfo->ipv6_addr) {
         rv = ogs_ipv6addr_from_string(
-                sess->remote_dl_ip.addr6, vcnTunnelInfo->ipv6_addr);
+                tunnel_ip.addr6, vcnTunnelInfo->ipv6_addr);
         if (rv != OGS_OK) {
             ogs_error("ogs_ipv6addr_from_string() [%s] failed",
                     vcnTunnelInfo->ipv6_addr);
@@ -1480,16 +1619,15 @@ bool smf_nsmf_handle_create_data_in_hsmf(
                     vcnTunnelInfo->ipv6_addr, NULL);
             return false;
         }
-        sess->remote_dl_ip.ipv6 = 1;
-        sess->remote_dl_ip.len = OGS_IPV6_LEN;
+        tunnel_ip.ipv6 = 1;
+        tunnel_ip.len = OGS_IPV6_LEN;
     }
 
-    if (sess->remote_dl_ip.ipv4 && sess->remote_dl_ip.ipv6)
-        sess->remote_dl_ip.len = OGS_IPV4V6_LEN;
+    if (tunnel_ip.ipv4 && tunnel_ip.ipv6)
+        tunnel_ip.len = OGS_IPV4V6_LEN;
 
-    if (vcnTunnelInfo->gtp_teid)
-        sess->remote_dl_teid =
-            ogs_uint64_from_string_hexadecimal(vcnTunnelInfo->gtp_teid);
+    memcpy(&sess->remote_dl_ip, &tunnel_ip, sizeof(tunnel_ip));
+    sess->remote_dl_teid = tunnel_teid;
     ogs_debug("vcnTunnelInfo->ipv4 = 0x%x", sess->remote_dl_ip.addr);
     ogs_log_hexdump(OGS_LOG_DEBUG, sess->remote_dl_ip.addr6, OGS_IPV6_LEN);
     ogs_debug("vcnTunnelInfo->gtp_teid = 0x%x", sess->remote_dl_teid);
@@ -1545,12 +1683,28 @@ bool smf_nsmf_handle_create_data_in_hsmf(
         ogs_debug("%s: ogs_sbi_client_add()", OGS_FUNC);
         client = ogs_sbi_client_add(scheme, fqdn, fqdn_port, addr, addr6);
         if (!client) {
-            ogs_error("%s: ogs_sbi_client_add() failed", OGS_FUNC);
-
             ogs_free(fqdn);
             ogs_freeaddrinfo(addr);
             ogs_freeaddrinfo(addr6);
 
+            /*
+             * The URI is valid, but the H-SMF has no resource left for
+             * a new client. Report it as a failure of the network, not as
+             * an error in the request.
+             *
+             * Answer the V-SMF before returning. The caller only removes
+             * the session and does not send any response, so the V-SMF
+             * would otherwise wait until its own timer expires. With this
+             * response, the V-SMF logs the 5GSM cause and removes its own
+             * session at once.
+             */
+            ogs_error("[%s:%d] Cannot add V-SMF client [%s]",
+                    smf_ue->supi, sess->psi, sess->vsmf_pdu_session_uri);
+            smf_sbi_send_pdu_session_create_error(stream,
+                    OGS_SBI_HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                    OGS_SBI_APP_ERRNO_NULL,
+                    OGS_5GSM_CAUSE_NETWORK_FAILURE,
+                    "Cannot add V-SMF client", smf_ue->supi, NULL);
             return false;
         }
     }
@@ -1564,41 +1718,11 @@ bool smf_nsmf_handle_create_data_in_hsmf(
      * SUPI/IMSI identity is canonicalized in smf_ue_add_by_supi().
      * Do not rewrite smf_ue->imsi here; it may already be a hash key.
      */
-    if (PduSessionCreateData->pei) {
-        type = ogs_id_get_type(PduSessionCreateData->pei);
-        if (type) {
-            if (strncmp(type, OGS_ID_SUPI_TYPE_IMEISV,
-                        strlen(OGS_ID_SUPI_TYPE_IMEISV)) == 0) {
-                char *imeisv_bcd = ogs_id_get_value(PduSessionCreateData->pei);
+    if (PduSessionCreateData->pei)
+        smf_ue_set_imeisv_from_pei(smf_ue, PduSessionCreateData->pei);
 
-                ogs_cpystrn(smf_ue->imeisv_bcd, imeisv_bcd,
-                        ogs_min(strlen(imeisv_bcd), OGS_MAX_IMEISV_BCD_LEN)+1);
-                ogs_bcd_to_buffer(smf_ue->imeisv_bcd,
-                        smf_ue->imeisv, &smf_ue->imeisv_len);
-
-                ogs_free(imeisv_bcd);
-            }
-            ogs_free(type);
-        }
-    }
-
-    if (PduSessionCreateData->gpsi) {
-        type = ogs_id_get_type(PduSessionCreateData->gpsi);
-        if (type) {
-            if (strncmp(type, OGS_ID_GPSI_TYPE_MSISDN,
-                        strlen(OGS_ID_GPSI_TYPE_MSISDN)) == 0) {
-                char *msisdn_bcd = ogs_id_get_value(PduSessionCreateData->gpsi);
-
-                ogs_cpystrn(smf_ue->msisdn_bcd, msisdn_bcd,
-                        ogs_min(strlen(msisdn_bcd), OGS_MAX_MSISDN_BCD_LEN)+1);
-                ogs_bcd_to_buffer(smf_ue->msisdn_bcd,
-                        smf_ue->msisdn, &smf_ue->msisdn_len);
-
-                ogs_free(msisdn_bcd);
-            }
-            ogs_free(type);
-        }
-    }
+    if (PduSessionCreateData->gpsi)
+        smf_ue_set_gpsi(smf_ue, PduSessionCreateData->gpsi);
 
     sess->request_type = PduSessionCreateData->request_type;
 
@@ -1608,7 +1732,8 @@ bool smf_nsmf_handle_create_data_in_hsmf(
     sess->an_type = PduSessionCreateData->an_type;
     sess->sbi_rat_type = PduSessionCreateData->rat_type;
 
-    ogs_sbi_parse_nr_location(&sess->nr_tai, &sess->nr_cgi, NrLocation);
+    memcpy(&sess->nr_tai, &parsed_tai, sizeof(parsed_tai));
+    memcpy(&sess->nr_cgi, &parsed_cgi, sizeof(parsed_cgi));
     if (NrLocation->ue_location_timestamp)
         ogs_sbi_time_from_string(&sess->ue_location_timestamp,
                 NrLocation->ue_location_timestamp);
@@ -1618,7 +1743,14 @@ bool smf_nsmf_handle_create_data_in_hsmf(
     sess->amf_nf_id = ogs_strdup(PduSessionCreateData->amf_nf_id);
     ogs_assert(sess->amf_nf_id);
 
-    ogs_sbi_parse_guami(&sess->guami, PduSessionCreateData->guami);
+    if (!ogs_sbi_parse_guami(&sess->guami, PduSessionCreateData->guami)) {
+        ogs_error("[%s:%d] Invalid GUAMI", smf_ue->supi, sess->psi);
+        smf_sbi_send_pdu_session_create_error(stream,
+                OGS_SBI_HTTP_STATUS_BAD_REQUEST, OGS_SBI_APP_ERRNO_NULL,
+                OGS_5GSM_CAUSE_INVALID_MANDATORY_INFORMATION,
+                "Invalid GUAMI", smf_ue->supi, NULL);
+        return false;
+    }
 
     sess->s_nssai.sst = sNssai->sst;
     sess->s_nssai.sd = ogs_s_nssai_sd_from_string(sNssai->sd);
@@ -1631,12 +1763,10 @@ bool smf_nsmf_handle_create_data_in_hsmf(
     /* Handle GSM Message from n1SmInfoFromUe */
     pdu_session_establishment_request =
         &nas_message.gsm.pdu_session_establishment_request;
-    pdu_session_type = &pdu_session_establishment_request->pdu_session_type;
     ssc_mode = &pdu_session_establishment_request->ssc_mode;
 
-    if (pdu_session_establishment_request->presencemask &
-        OGS_NAS_5GS_PDU_SESSION_ESTABLISHMENT_REQUEST_PDU_SESSION_TYPE_PRESENT)
-        sess->ue_session_type = pdu_session_type->value;
+    sess->ue_session_type =
+        gsm_get_requested_session_type(pdu_session_establishment_request);
 
     if (pdu_session_establishment_request->presencemask &
         OGS_NAS_5GS_PDU_SESSION_ESTABLISHMENT_REQUEST_SSC_MODE_PRESENT)
@@ -1692,8 +1822,11 @@ bool smf_nsmf_handle_created_data_in_vsmf(
         ogs_ip_t ue_ip;
         uint8_t prefixlen;
 
+        ogs_ip_t tunnel_ip = { 0 };
+        uint32_t tunnel_teid = 0;
         OpenAPI_tunnel_info_t *hcnTunnelInfo = NULL;
         OpenAPI_ambr_t *sessionAmbr = NULL;
+        ogs_bitrate_t session_ambr = { 0, 0 };
         OpenAPI_list_t *qosFlowsSetupList = NULL;
         OpenAPI_qos_flow_profile_t *qosFlowProfile = NULL;
         OpenAPI_lnode_t *node = NULL;
@@ -1715,6 +1848,36 @@ bool smf_nsmf_handle_created_data_in_vsmf(
         ogs_assert(ogs_list_next(qos_flow) == NULL);
 
         PduSessionCreatedData = recvmsg->PduSessionCreatedData;
+
+        /*
+         * Issue #5327: this V-SMF sends the H-SMF Session-AMBR to the gNB
+         * and to the UPF. Check it before any session state is changed,
+         * so that a malformed rate fails the PDU session here instead of
+         * failing the NGAP encoder later.
+         */
+        sessionAmbr = PduSessionCreatedData->session_ambr;
+        if (sessionAmbr) {
+            if (!ogs_sbi_parse_ambr(&session_ambr,
+                        sessionAmbr->uplink, sessionAmbr->downlink)) {
+                ogs_error("[%s:%d] Invalid sessionAmbr "
+                        "in PduSessionCreatedData", smf_ue->supi, sess->psi);
+                return false;
+            }
+
+            /*
+             * TS 24.501 9.11.4.14: after the PFCP modification, this V-SMF
+             * builds the PDU Session Establishment Accept itself
+             * (smf_5gc_n4_handle_session_modification_response() calls
+             * gsm_build_pdu_session_establishment_accept()), and
+             * ogs_nas_bitrate_from_uint64() asserts on a zero rate.
+             */
+            if (!session_ambr.uplink || !session_ambr.downlink) {
+                ogs_error("[%s:%d] Zero sessionAmbr [UL:%s, DL:%s] "
+                        "in PduSessionCreatedData", smf_ue->supi, sess->psi,
+                        sessionAmbr->uplink, sessionAmbr->downlink);
+                return false;
+            }
+        }
 
         n1SmInfoToUe = PduSessionCreatedData->n1_sm_info_to_ue;
         if (!n1SmInfoToUe || !n1SmInfoToUe->content_id) {
@@ -1839,42 +2002,45 @@ bool smf_nsmf_handle_created_data_in_vsmf(
             return false;
         }
 
-        memset(&sess->remote_ul_ip, 0, sizeof(sess->remote_ul_ip));
+        /* Commit the address and TEID only after both validate. */
+        if (!ogs_sbi_teid_from_string(&tunnel_teid, hcnTunnelInfo->gtp_teid)) {
+            ogs_error("[%s:%d] Invalid hcnTunnelInfo->gtpTeid [%s]",
+                    smf_ue->supi, sess->psi, hcnTunnelInfo->gtp_teid);
+            return false;
+        }
 
         if (hcnTunnelInfo->ipv4_addr) {
             rv = ogs_ipv4_from_string(
-                    &sess->remote_ul_ip.addr, hcnTunnelInfo->ipv4_addr);
+                    &tunnel_ip.addr, hcnTunnelInfo->ipv4_addr);
             if (rv != OGS_OK) {
                 ogs_error("ogs_ipv4_from_string() [%s] failed",
                         hcnTunnelInfo->ipv4_addr);
                 return false;
             }
-            sess->remote_ul_ip.ipv4 = 1;
-            sess->remote_ul_ip.len = OGS_IPV4_LEN;
+            tunnel_ip.ipv4 = 1;
+            tunnel_ip.len = OGS_IPV4_LEN;
         }
         if (hcnTunnelInfo->ipv6_addr) {
             rv = ogs_ipv6addr_from_string(
-                    sess->remote_ul_ip.addr6, hcnTunnelInfo->ipv6_addr);
+                    tunnel_ip.addr6, hcnTunnelInfo->ipv6_addr);
             if (rv != OGS_OK) {
                 ogs_error("ogs_ipv6addr_from_string() [%s] failed",
                         hcnTunnelInfo->ipv6_addr);
                 return false;
             }
-            sess->remote_ul_ip.ipv6 = 1;
-            sess->remote_ul_ip.len = OGS_IPV6_LEN;
+            tunnel_ip.ipv6 = 1;
+            tunnel_ip.len = OGS_IPV6_LEN;
         }
 
-        if (sess->remote_ul_ip.ipv4 && sess->remote_ul_ip.ipv6)
-            sess->remote_ul_ip.len = OGS_IPV4V6_LEN;
+        if (tunnel_ip.ipv4 && tunnel_ip.ipv6)
+            tunnel_ip.len = OGS_IPV4V6_LEN;
 
-        if (hcnTunnelInfo->gtp_teid) {
-            sess->remote_ul_teid =
-                ogs_uint64_from_string_hexadecimal(hcnTunnelInfo->gtp_teid);
-            ogs_debug("hcnTunnelInfo->ipv4 = 0x%x", sess->remote_ul_ip.addr);
-            ogs_log_hexdump(OGS_LOG_DEBUG,
-                    sess->remote_ul_ip.addr6, OGS_IPV6_LEN);
-            ogs_debug("hcnTunnelInfo->gtp_teid = 0x%x", sess->remote_ul_teid);
-        }
+        memcpy(&sess->remote_ul_ip, &tunnel_ip, sizeof(tunnel_ip));
+        sess->remote_ul_teid = tunnel_teid;
+        ogs_debug("hcnTunnelInfo->ipv4 = 0x%x", sess->remote_ul_ip.addr);
+        ogs_log_hexdump(OGS_LOG_DEBUG,
+                sess->remote_ul_ip.addr6, OGS_IPV6_LEN);
+        ogs_debug("hcnTunnelInfo->gtp_teid = 0x%x", sess->remote_ul_teid);
 
         dl_pdr = qos_flow->dl_pdr;
         ogs_assert(dl_pdr);
@@ -1893,12 +2059,16 @@ bool smf_nsmf_handle_created_data_in_vsmf(
         ul_far = qos_flow->ul_far;
         ogs_assert(ul_far);
 
-        ul_far->apply_action = OGS_PFCP_APPLY_ACTION_FORW;
-        ogs_assert(OGS_OK ==
-            ogs_pfcp_ip_to_outer_header_creation(
+        rv = ogs_pfcp_ip_to_outer_header_creation(
                 &sess->remote_ul_ip,
                 &ul_far->outer_header_creation,
-                &ul_far->outer_header_creation_len));
+                &ul_far->outer_header_creation_len);
+        if (rv != OGS_OK) {
+            ogs_error("[%s:%d] No uplink tunnel address",
+                    smf_ue->supi, sess->psi);
+            return false;
+        }
+        ul_far->apply_action = OGS_PFCP_APPLY_ACTION_FORW;
         ul_far->outer_header_creation.teid = sess->remote_ul_teid;
 
         if (!PduSessionCreatedData->qos_flows_setup_list ||
@@ -1929,7 +2099,8 @@ bool smf_nsmf_handle_created_data_in_vsmf(
                 return false;
             }
             if (src->qos_flow_description &&
-                ogs_base64_decoded_size(src->qos_flow_description) <= 0) {
+                !gsm_qos_flow_description_ie_is_valid(
+                    src->qos_flow_description)) {
                 ogs_error("[%s:%d] Invalid qosFlowDescription",
                         smf_ue->supi, sess->psi);
                 return false;
@@ -1975,15 +2146,10 @@ bool smf_nsmf_handle_created_data_in_vsmf(
         CLEAR_QOS_FLOWS_SETUP_LIST(sess->h_smf_qos_flows_setup_list);
         sess->h_smf_qos_flows_setup_list = qosFlowsSetupList;
 
-        sessionAmbr = PduSessionCreatedData->session_ambr;
-        if (sessionAmbr) {
-            if (sessionAmbr->uplink)
-                sess->session.ambr.uplink =
-                    ogs_sbi_bitrate_from_string(sessionAmbr->uplink);
-            if (sessionAmbr->downlink)
-                sess->session.ambr.downlink =
-                    ogs_sbi_bitrate_from_string(sessionAmbr->downlink);
-        }
+        /* Parsed and validated above */
+        if (sessionAmbr)
+            memcpy(&sess->session.ambr, &session_ambr,
+                    sizeof(sess->session.ambr));
 
         if (sess->h_smf_id)
             ogs_free(sess->h_smf_id);
@@ -2101,9 +2267,19 @@ bool smf_nsmf_handle_created_data_in_vsmf(
             return false;
         }
 
-        if (PduSessionCreateError->n1sm_cause)
-            gsm_cause = ogs_uint64_from_string_hexadecimal(
-                    PduSessionCreateError->n1sm_cause);
+        if (PduSessionCreateError->n1sm_cause) {
+            uint64_t value = 0;
+
+            /* The cause is only logged below; an invalid one stays 0 */
+            if (ogs_uint64_from_string_hexadecimal(
+                        &value, PduSessionCreateError->n1sm_cause) == false ||
+                    value > UINT8_MAX)
+                ogs_error("[%s:%d] Invalid n1smCause [%s]",
+                        smf_ue->supi, sess->psi,
+                        PduSessionCreateError->n1sm_cause);
+            else
+                gsm_cause = (ogs_nas_5gsm_cause_t)value;
+        }
 
         ogs_error("CreatePduSession() failed [%d] cause [%d]",
                 recvmsg->res_status, gsm_cause);
@@ -2199,12 +2375,26 @@ bool smf_nsmf_handle_update_data_in_hsmf(
             sess->nsmf_param.dl_ip.ipv6 = 1;
             sess->nsmf_param.dl_ip.len = OGS_IPV6_LEN;
         }
-        if (sess->remote_dl_ip.ipv4 && sess->remote_dl_ip.ipv6)
-            sess->remote_dl_ip.len = OGS_IPV4V6_LEN;
+        /*
+         * Set the length on nsmf_param.dl_ip, which was filled above.
+         * gsm-sm.c compares the whole structure with remote_dl_ip, so
+         * leaving the IPv6 length (16) on a dual-stack address would
+         * report a tunnel change and send an unneeded PFCP modification.
+         */
+        if (sess->nsmf_param.dl_ip.ipv4 && sess->nsmf_param.dl_ip.ipv6)
+            sess->nsmf_param.dl_ip.len = OGS_IPV4V6_LEN;
 
-        if (vcnTunnelInfo->gtp_teid)
-            sess->nsmf_param.dl_teid =
-                ogs_uint64_from_string_hexadecimal(vcnTunnelInfo->gtp_teid);
+        if (vcnTunnelInfo->gtp_teid &&
+                !ogs_sbi_teid_from_string(
+                    &sess->nsmf_param.dl_teid, vcnTunnelInfo->gtp_teid)) {
+            ogs_error("[%s:%d] Invalid vcnTunnelInfo->gtpTeid [%s]",
+                    smf_ue->supi, sess->psi, vcnTunnelInfo->gtp_teid);
+            smf_sbi_send_hsmf_update_error(stream,
+                    OGS_SBI_HTTP_STATUS_BAD_REQUEST, OGS_SBI_APP_ERRNO_NULL,
+                    OGS_5GSM_CAUSE_INVALID_MANDATORY_INFORMATION,
+                    "Invalid gtpTeid", vcnTunnelInfo->gtp_teid, NULL);
+            return false;
+        }
     }
 
     sess->nsmf_param.an_type = HsmfUpdateData->an_type;
@@ -2218,32 +2408,39 @@ bool smf_nsmf_handle_update_data_in_hsmf(
         HsmfUpdateData->ue_location->nr_location) {
         OpenAPI_nr_location_t *NrLocation =
             HsmfUpdateData->ue_location->nr_location;
-        if (NrLocation->tai &&
-            NrLocation->tai->plmn_id && NrLocation->tai->tac &&
-            NrLocation->ncgi &&
-            NrLocation->ncgi->plmn_id && NrLocation->ncgi->nr_cell_id) {
-
-            ogs_sbi_parse_nr_location(
-                    &sess->nr_tai, &sess->nr_cgi, NrLocation);
-            if (NrLocation->ue_location_timestamp)
-                ogs_sbi_time_from_string(&sess->ue_location_timestamp,
-                        NrLocation->ue_location_timestamp);
-
-            ogs_debug("    TAI[PLMN_ID:%06x,TAC:%d]",
-                ogs_plmn_id_hexdump(&sess->nr_tai.plmn_id),
-                sess->nr_tai.tac.v);
-            ogs_debug("    NR_CGI[PLMN_ID:%06x,CELL_ID:0x%llx]",
-                ogs_plmn_id_hexdump(&sess->nr_cgi.plmn_id),
-                (long long)sess->nr_cgi.cell_id);
+        if (!NrLocation->tai ||
+            !NrLocation->tai->plmn_id || !NrLocation->tai->tac ||
+            !NrLocation->ncgi ||
+            !NrLocation->ncgi->plmn_id || !NrLocation->ncgi->nr_cell_id ||
+            !ogs_sbi_parse_nr_location(
+                &sess->nr_tai, &sess->nr_cgi, NrLocation)) {
+            ogs_error("[%s:%d] Invalid NR location",
+                    smf_ue->supi, sess->psi);
+            smf_sbi_send_hsmf_update_error(stream,
+                    OGS_SBI_HTTP_STATUS_BAD_REQUEST, OGS_SBI_APP_ERRNO_NULL,
+                    OGS_5GSM_CAUSE_INVALID_MANDATORY_INFORMATION,
+                    "Invalid NR location", smf_ue->supi, NULL);
+            return false;
         }
+
+        if (NrLocation->ue_location_timestamp)
+            ogs_sbi_time_from_string(&sess->ue_location_timestamp,
+                    NrLocation->ue_location_timestamp);
+
+        ogs_debug("    TAI[PLMN_ID:%06x,TAC:%d]",
+            ogs_plmn_id_hexdump(&sess->nr_tai.plmn_id),
+            sess->nr_tai.tac.v);
+        ogs_debug("    NR_CGI[PLMN_ID:%06x,CELL_ID:0x%llx]",
+            ogs_plmn_id_hexdump(&sess->nr_cgi.plmn_id),
+            (long long)sess->nr_cgi.cell_id);
 
         sess->nsmf_param.ue_location = true;
         sess->nsmf_param.ue_timezone = true;
     }
 
     if (HsmfUpdateData->ng_ap_cause) {
-        sess->nsmf_param.ngap_cause.group =
-            HsmfUpdateData->ng_ap_cause->group;
+        sess->nsmf_param.ngap_cause.group = OGS_NGAP_CAUSE_GROUP_FROM_SBI(
+                HsmfUpdateData->ng_ap_cause->group);
         sess->nsmf_param.ngap_cause.value =
             HsmfUpdateData->ng_ap_cause->value;
     }
@@ -2341,6 +2538,10 @@ bool smf_nsmf_handle_update_data_in_vsmf(
     OpenAPI_ref_to_binary_data_t *n1SmInfoToUe = NULL;
 
     smf_n1_n2_message_transfer_param_t param;
+    ogs_nas_qos_flow_description_t qos_flow_description;
+    int num_qos_flow_descriptions = 0;
+    ogs_nas_qos_rule_t qos_rule;
+    int num_qos_rules = 0;
 
     ogs_assert(stream);
     ogs_assert(message);
@@ -2438,7 +2639,9 @@ bool smf_nsmf_handle_update_data_in_vsmf(
                     return false;
                 }
                 if (src->qos_rules &&
-                    ogs_base64_decoded_size(src->qos_rules) <= 0) {
+                    (++num_qos_rules > OGS_NAS_MAX_NUM_OF_QOS_RULE ||
+                    gsm_parse_qos_rule_ie(
+                        &qos_rule, src->qos_rules) != OGS_OK)) {
                     ogs_error("[%s:%d] Invalid qosRules",
                             smf_ue->supi, sess->psi);
                     smf_sbi_send_vsmf_update_error(stream,
@@ -2449,7 +2652,10 @@ bool smf_nsmf_handle_update_data_in_vsmf(
                     return false;
                 }
                 if (src->qos_flow_description &&
-                    ogs_base64_decoded_size(src->qos_flow_description) <= 0) {
+                    (++num_qos_flow_descriptions >
+                        OGS_NAS_MAX_NUM_OF_QOS_FLOW_DESCRIPTION ||
+                    gsm_parse_qos_flow_description_ie(&qos_flow_description,
+                        src->qos_flow_description) != OGS_OK)) {
                     ogs_error("[%s:%d] Invalid qosFlowDescription",
                             smf_ue->supi, sess->psi);
                     smf_sbi_send_vsmf_update_error(stream,
@@ -2461,6 +2667,19 @@ bool smf_nsmf_handle_update_data_in_vsmf(
                 }
 
                 qosFlowProfile = src->qos_flow_profile;
+                /* Issue #5327: see smf_ngap_parse_gbr_qos_flow_info() */
+                if (qosFlowProfile->gbr_qos_flow_info &&
+                    !smf_ngap_parse_gbr_qos_flow_info(NULL,
+                        qosFlowProfile->gbr_qos_flow_info)) {
+                    ogs_error("[%s:%d] Invalid gbrQosFlowInfo [QFI:%d]",
+                            smf_ue->supi, sess->psi, src->qfi);
+                    smf_sbi_send_vsmf_update_error(stream,
+                            OGS_SBI_HTTP_STATUS_BAD_REQUEST,
+                            OGS_SBI_APP_ERRNO_NULL,
+                            OGS_5GSM_CAUSE_INVALID_MANDATORY_INFORMATION,
+                            "Invalid gbrQosFlowInfo", smf_ue->supi, NULL);
+                    return false;
+                }
                 if (!qosFlowProfile->_5qi ||
                     !qosFlowProfile->arp ||
                     !qosFlowProfile->arp->priority_level ||
@@ -2517,7 +2736,9 @@ bool smf_nsmf_handle_update_data_in_vsmf(
                     return false;
                 }
                 if (src->qos_rules &&
-                    ogs_base64_decoded_size(src->qos_rules) <= 0) {
+                    (++num_qos_rules > OGS_NAS_MAX_NUM_OF_QOS_RULE ||
+                    gsm_parse_qos_rule_ie(
+                        &qos_rule, src->qos_rules) != OGS_OK)) {
                     ogs_error("[%s:%d] Invalid qosRules",
                             smf_ue->supi, sess->psi);
                     smf_sbi_send_vsmf_update_error(stream,
@@ -2528,7 +2749,10 @@ bool smf_nsmf_handle_update_data_in_vsmf(
                     return false;
                 }
                 if (src->qos_flow_description &&
-                    ogs_base64_decoded_size(src->qos_flow_description) <= 0) {
+                    (++num_qos_flow_descriptions >
+                        OGS_NAS_MAX_NUM_OF_QOS_FLOW_DESCRIPTION ||
+                    gsm_parse_qos_flow_description_ie(&qos_flow_description,
+                        src->qos_flow_description) != OGS_OK)) {
                     ogs_error("[%s:%d] Invalid qosFlowDescription",
                             smf_ue->supi, sess->psi);
                     smf_sbi_send_vsmf_update_error(stream,
@@ -2711,13 +2935,13 @@ bool smf_nsmf_handle_release_data_in_hsmf(
             ReleaseData->ue_location->nr_location) {
             OpenAPI_nr_location_t *NrLocation =
                 ReleaseData->ue_location->nr_location;
+            /* A bad optional location must not prevent session release. */
             if (NrLocation->tai &&
                 NrLocation->tai->plmn_id && NrLocation->tai->tac &&
                 NrLocation->ncgi &&
-                NrLocation->ncgi->plmn_id && NrLocation->ncgi->nr_cell_id) {
-
+                NrLocation->ncgi->plmn_id && NrLocation->ncgi->nr_cell_id &&
                 ogs_sbi_parse_nr_location(
-                        &sess->nr_tai, &sess->nr_cgi, NrLocation);
+                    &sess->nr_tai, &sess->nr_cgi, NrLocation)) {
                 if (NrLocation->ue_location_timestamp)
                     ogs_sbi_time_from_string(&sess->ue_location_timestamp,
                             NrLocation->ue_location_timestamp);
@@ -2728,15 +2952,18 @@ bool smf_nsmf_handle_release_data_in_hsmf(
                 ogs_debug("    NR_CGI[PLMN_ID:%06x,CELL_ID:0x%llx]",
                     ogs_plmn_id_hexdump(&sess->nr_cgi.plmn_id),
                     (long long)sess->nr_cgi.cell_id);
-            }
 
-            sess->nsmf_param.ue_location = true;
-            sess->nsmf_param.ue_timezone = true;
+                sess->nsmf_param.ue_location = true;
+                sess->nsmf_param.ue_timezone = true;
+            } else {
+                ogs_error("[%s:%d] Ignoring invalid NR location during release",
+                        smf_ue->supi, sess->psi);
+            }
         }
 
         if (ReleaseData->ng_ap_cause) {
-            sess->nsmf_param.ngap_cause.group =
-                ReleaseData->ng_ap_cause->group;
+            sess->nsmf_param.ngap_cause.group = OGS_NGAP_CAUSE_GROUP_FROM_SBI(
+                    ReleaseData->ng_ap_cause->group);
             sess->nsmf_param.ngap_cause.value =
                 ReleaseData->ng_ap_cause->value;
         }
@@ -2759,11 +2986,16 @@ bool smf_nsmf_callback_handle_sdm_data_change_notify(
     OpenAPI_modification_notification_t *ModificationNotification;
     OpenAPI_lnode_t *node;
 
+    ogs_sbi_message_t message;
+    ogs_sbi_header_t header;
+
     char *ueid = NULL;
     char *res_name = NULL;
 
     ogs_assert(stream);
     ogs_assert(recvmsg);
+
+    memset(&header, 0, sizeof(header));
 
     ModificationNotification = recvmsg->ModificationNotification;
     if (!ModificationNotification) {
@@ -2774,12 +3006,25 @@ bool smf_nsmf_callback_handle_sdm_data_change_notify(
 
     OpenAPI_list_for_each(ModificationNotification->notify_items, node) {
         OpenAPI_notify_item_t *item = node->data;
-        char *saveptr = NULL;
 
-        ueid = ogs_sbi_parse_uri(item->resource_id, "/", &saveptr);
-        if (!ueid) {
+        header.uri = item->resource_id;
+        if (ogs_sbi_parse_header(&message, &header) != OGS_OK) {
             status = OGS_SBI_HTTP_STATUS_BAD_REQUEST;
-            ogs_error("[%s] No UeId", item->resource_id);
+            ogs_error("[%s] Cannot parse resourceId", item->resource_id);
+            goto cleanup;
+        }
+
+        if (ogs_sbi_service_name_id_from_string(message.h.service.name) !=
+                OpenAPI_service_name_nudm_sdm) {
+            status = OGS_SBI_HTTP_STATUS_BAD_REQUEST;
+            ogs_error("[%s] Invalid Service Name", item->resource_id);
+            goto cleanup;
+        }
+
+        ueid = message.h.resource.component[0];
+        if (ogs_supi_is_valid(ueid) == false) {
+            status = OGS_SBI_HTTP_STATUS_BAD_REQUEST;
+            ogs_error("[%s] Invalid SUPI", item->resource_id);
             goto cleanup;
         }
 
@@ -2790,7 +3035,7 @@ bool smf_nsmf_callback_handle_sdm_data_change_notify(
             goto cleanup;
         }
 
-        res_name = ogs_sbi_parse_uri(NULL, "/", &saveptr);
+        res_name = message.h.resource.component[1];
         if (!res_name) {
             status = OGS_SBI_HTTP_STATUS_BAD_REQUEST;
             ogs_error("[%s] No Resource Name", item->resource_id);
@@ -2815,19 +3060,13 @@ bool smf_nsmf_callback_handle_sdm_data_change_notify(
             goto cleanup;
         END
 
-        ogs_free(ueid);
-        ogs_free(res_name);
-
-        ueid = NULL;
-        res_name = NULL;
+        ogs_sbi_header_free(&header);
+        memset(&header, 0, sizeof(header));
     }
 
 
 cleanup:
-    if (ueid)
-        ogs_free(ueid);
-    if (res_name)
-        ogs_free(res_name);
+    ogs_sbi_header_free(&header);
 
     memset(&sendmsg, 0, sizeof(sendmsg));
 

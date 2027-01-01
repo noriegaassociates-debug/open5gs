@@ -45,15 +45,12 @@ ogs_pkbuf_t *emm_build_attach_accept(
     ogs_nas_mobile_identity_tmsi_t *tmsi = &ms_identity->tmsi;;
     ogs_nas_emergency_number_list_t *emerg_numbers =
         &attach_accept->emergency_number_list;
+    ogs_nas_emm_cause_t emm_cause = OGS_NAS_EMM_CAUSE_CS_DOMAIN_NOT_AVAILABLE;
 
     ogs_assert(mme_ue);
     ogs_assert(esmbuf);
 
     memset(&message, 0, sizeof(message));
-    message.h.security_header_type =
-       OGS_NAS_SECURITY_HEADER_INTEGRITY_PROTECTED_AND_CIPHERED;
-    message.h.protocol_discriminator = OGS_NAS_PROTOCOL_DISCRIMINATOR_EMM;
-
     message.emm.h.protocol_discriminator = OGS_NAS_PROTOCOL_DISCRIMINATOR_EMM;
     message.emm.h.message_type = OGS_NAS_EPS_ATTACH_ACCEPT;
 
@@ -90,6 +87,13 @@ ogs_pkbuf_t *emm_build_attach_accept(
                 OGS_NAS_ATTACH_TYPE_COMBINED_EPS_IMSI_ATTACH;
         else
             eps_attach_result->result = OGS_NAS_ATTACH_TYPE_EPS_ATTACH;
+    } else if (mme_ue_vlr_is_unreachable(mme_ue)) {
+        /*
+         * TS 24.301 5.5.1.3.4.3: With EMM cause #16, the UE retries
+         * the IMSI attach with a combined tracking area update.
+         */
+        eps_attach_result->result = OGS_NAS_ATTACH_TYPE_EPS_ATTACH;
+        emm_cause = OGS_NAS_EMM_CAUSE_MSC_TEMPORARILY_NOT_REACHABLE;
     } else {
         eps_attach_result->result = mme_ue->nas_eps.attach.value;
     }
@@ -128,8 +132,7 @@ ogs_pkbuf_t *emm_build_attach_accept(
             (eps_attach_result->result == OGS_NAS_ATTACH_TYPE_EPS_ATTACH)) {
             attach_accept->presencemask |=
                 OGS_NAS_EPS_ATTACH_ACCEPT_EMM_CAUSE_PRESENT;
-            attach_accept->emm_cause =
-                OGS_NAS_EMM_CAUSE_CS_DOMAIN_NOT_AVAILABLE;
+            attach_accept->emm_cause = emm_cause;
         }
     } else {
         switch (eps_attach_result->result) {
@@ -277,7 +280,7 @@ ogs_pkbuf_t *emm_build_attach_accept(
             unsecured_redirection_to_geran_not_allowed = 1;
     }
 
-    pkbuf = nas_eps_security_encode(mme_ue, &message);
+    pkbuf = ogs_nas_eps_plain_encode(&message);
     ogs_pkbuf_free(esmbuf);
 
     return pkbuf;
@@ -388,10 +391,6 @@ ogs_pkbuf_t *emm_build_security_mode_command(mme_ue_t *mme_ue)
     ogs_assert(mme_ue);
 
     memset(&message, 0, sizeof(message));
-    message.h.security_header_type =
-       OGS_NAS_SECURITY_HEADER_INTEGRITY_PROTECTED_AND_NEW_SECURITY_CONTEXT;
-    message.h.protocol_discriminator = OGS_NAS_PROTOCOL_DISCRIMINATOR_EMM;
-
     message.emm.h.protocol_discriminator = OGS_NAS_PROTOCOL_DISCRIMINATOR_EMM;
     message.emm.h.message_type = OGS_NAS_EPS_SECURITY_MODE_COMMAND;
 
@@ -498,7 +497,7 @@ ogs_pkbuf_t *emm_build_security_mode_command(mme_ue_t *mme_ue)
     ogs_kdf_nas_eps(OGS_KDF_NAS_ENC_ALG, mme_ue->selected_enc_algorithm,
             mme_ue->kasme, mme_ue->knas_enc);
 
-    return nas_eps_security_encode(mme_ue, &message);
+    return ogs_nas_eps_plain_encode(&message);
 }
 
 ogs_pkbuf_t *emm_build_detach_request(mme_ue_t *mme_ue)
@@ -508,17 +507,13 @@ ogs_pkbuf_t *emm_build_detach_request(mme_ue_t *mme_ue)
     ogs_assert(mme_ue);
 
     memset(&message, 0, sizeof(message));
-    message.h.security_header_type =
-        OGS_NAS_SECURITY_HEADER_INTEGRITY_PROTECTED_AND_CIPHERED;
-    message.h.protocol_discriminator = OGS_NAS_PROTOCOL_DISCRIMINATOR_EMM;
-
     message.emm.h.protocol_discriminator = OGS_NAS_PROTOCOL_DISCRIMINATOR_EMM;
     message.emm.h.message_type = OGS_NAS_EPS_DETACH_REQUEST;
 
     message.emm.detach_request_to_ue.detach_type.value =
         mme_ue->nas_eps.detach.value;
 
-    return nas_eps_security_encode(mme_ue, &message);
+    return ogs_nas_eps_plain_encode(&message);
 }
 
 ogs_pkbuf_t *emm_build_detach_accept(mme_ue_t *mme_ue)
@@ -558,14 +553,21 @@ ogs_pkbuf_t *emm_build_tau_accept(mme_ue_t *mme_ue)
     ogs_assert(mme_ue);
 
     memset(&message, 0, sizeof(message));
-    message.h.security_header_type =
-        OGS_NAS_SECURITY_HEADER_INTEGRITY_PROTECTED_AND_CIPHERED;
-    message.h.protocol_discriminator = OGS_NAS_PROTOCOL_DISCRIMINATOR_EMM;
-
     message.emm.h.protocol_discriminator = OGS_NAS_PROTOCOL_DISCRIMINATOR_EMM;
     message.emm.h.message_type = OGS_NAS_EPS_TRACKING_AREA_UPDATE_ACCEPT;
 
-    if (mme_ue->nas_eps.update.value ==
+    if (mme_ue_vlr_is_unreachable(mme_ue)) {
+        /*
+         * TS 24.301 5.5.3.3.4.3: With EMM cause #16, the UE retries
+         * the combined tracking area update with IMSI attach.
+         */
+        tau_accept->eps_update_result.result =
+            OGS_NAS_EPS_UPDATE_RESULT_TA_UPDATED;
+        tau_accept->presencemask |=
+            OGS_NAS_EPS_TRACKING_AREA_UPDATE_ACCEPT_EMM_CAUSE_PRESENT;
+        tau_accept->emm_cause =
+            OGS_NAS_EMM_CAUSE_MSC_TEMPORARILY_NOT_REACHABLE;
+    } else if (mme_ue->nas_eps.update.value ==
             OGS_NAS_EPS_UPDATE_TYPE_COMBINED_TA_LA_UPDATING ||
         mme_ue->nas_eps.update.value ==
             OGS_NAS_EPS_UPDATE_TYPE_COMBINED_TA_LA_UPDATING_WITH_IMSI_ATTACH) {
@@ -718,7 +720,7 @@ ogs_pkbuf_t *emm_build_tau_accept(mme_ue_t *mme_ue)
             unsecured_redirection_to_geran_not_allowed = 1;
     }
 
-    return nas_eps_security_encode(mme_ue, &message);
+    return ogs_nas_eps_plain_encode(&message);
 }
 
 ogs_pkbuf_t *emm_build_tau_reject(
@@ -803,6 +805,12 @@ ogs_pkbuf_t *emm_build_downlink_nas_transport(
 
     message.emm.h.protocol_discriminator = OGS_NAS_PROTOCOL_DISCRIMINATOR_EMM;
     message.emm.h.message_type = OGS_NAS_EPS_DOWNLINK_NAS_TRANSPORT;
+
+    if (length > sizeof(nas_message_container->buffer)) {
+        ogs_error("NAS message container too long [%d], max [%d]",
+                length, (int)sizeof(nas_message_container->buffer));
+        return NULL;
+    }
 
     nas_message_container->length = length;
     memcpy(nas_message_container->buffer, buffer, length);

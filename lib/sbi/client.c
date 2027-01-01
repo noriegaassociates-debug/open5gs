@@ -84,7 +84,7 @@ void ogs_sbi_client_init(int num_of_sockinfo_pool, int num_of_connection_pool)
     curl_global_init(CURL_GLOBAL_DEFAULT);
 
     ogs_list_init(&ogs_sbi_self()->client_list);
-    ogs_pool_init(&client_pool, ogs_app()->pool.nf);
+    ogs_pool_init(&client_pool, ogs_runtime()->pool.nf);
 
     ogs_pool_init(&sockinfo_pool, num_of_sockinfo_pool);
     ogs_pool_init(&connection_pool, num_of_connection_pool);
@@ -150,7 +150,7 @@ ogs_sbi_client_t *ogs_sbi_client_add(
         ogs_assert(OGS_OK == ogs_copyaddrinfo(&client->addr6, addr6));
 
     client->t_curl = ogs_timer_add(
-            ogs_app()->timer_mgr, multi_timer_expired, client);
+            ogs_runtime()->timer_mgr, multi_timer_expired, client);
     if (!client->t_curl) {
         ogs_error("ogs_timer_add() failed");
         ogs_pool_free(&client_pool, client);
@@ -165,7 +165,7 @@ ogs_sbi_client_t *ogs_sbi_client_add(
     curl_multi_setopt(multi, CURLMOPT_TIMERDATA, client);
 #if CURL_AT_LEAST_VERSION(7,67,0)
     curl_multi_setopt(multi, CURLMOPT_MAX_CONCURRENT_STREAMS,
-                        ogs_app()->pool.stream);
+                        ogs_runtime()->pool.stream);
 #endif
 
     ogs_list_init(&client->connection_list);
@@ -287,6 +287,38 @@ ogs_sbi_client_t *ogs_sbi_client_find(
 
         break;
     }
+
+    return client;
+}
+
+ogs_sbi_client_t *ogs_sbi_client_from_uri(char *uri)
+{
+    bool rc;
+    OpenAPI_uri_scheme_e scheme = OpenAPI_uri_scheme_NULL;
+    char *fqdn = NULL;
+    uint16_t fqdn_port = 0;
+    ogs_sockaddr_t *addr = NULL, *addr6 = NULL;
+    ogs_sbi_client_t *client = NULL;
+
+    ogs_assert(uri);
+
+    rc = ogs_sbi_getaddr_from_uri(
+            &scheme, &fqdn, &fqdn_port, &addr, &addr6, uri);
+    if (rc == false || scheme == OpenAPI_uri_scheme_NULL) {
+        ogs_error("Cannot get SBI client address from URI [%s]", uri);
+        return NULL;
+    }
+
+    client = ogs_sbi_client_find(scheme, fqdn, fqdn_port, addr, addr6);
+    if (!client) {
+        client = ogs_sbi_client_add(scheme, fqdn, fqdn_port, addr, addr6);
+        if (!client)
+            ogs_error("ogs_sbi_client_add() failed for URI [%s]", uri);
+    }
+
+    ogs_free(fqdn);
+    ogs_freeaddrinfo(addr);
+    ogs_freeaddrinfo(addr6);
 
     return client;
 }
@@ -457,7 +489,7 @@ static connection_t *connection_add(
     }
 
     conn->timer = ogs_timer_add(
-            ogs_app()->timer_mgr, connection_timer_expired,
+            ogs_runtime()->timer_mgr, connection_timer_expired,
             OGS_UINT_TO_POINTER(conn->id));
     if (!conn->timer) {
         ogs_error("conn->timer is NULL");
@@ -866,7 +898,36 @@ static size_t write_cb(void *contents, size_t size, size_t nmemb, void *data)
     conn = data;
     ogs_assert(conn);
 
+    /*
+     * Upper bound of the body itself (the terminating NUL is extra):
+     *  - OGS_USE_TALLOC=1 : no new limit, only size_t arithmetic
+     *    (accumulation and the NUL byte) is guarded.
+     *  - OGS_USE_TALLOC=0 : one pool allocation must hold body + NUL, so
+     *    the body is at most OGS_MEM_POOL_MAX_SIZE - 1.
+     * On failure conn->memory is left untouched and stays owned by conn,
+     * which releases it in connection_remove(); only this response fails.
+     */
+#if OGS_USE_TALLOC == 1
+    const size_t max_body = SIZE_MAX - 1;
+#else
+    const size_t max_body = OGS_MEM_POOL_MAX_SIZE - 1;
+#endif
+    /*
+     * write_cb is registered only through CURLOPT_WRITEFUNCTION, and libcurl
+     * documents that "size is always 1" and that nmemb is the size of the
+     * delivered data. So size * nmemb equals nmemb and cannot overflow
+     * size_t; no separate multiplication check is needed, whichever
+     * OGS_USE_TALLOC setting is used. The accumulated size is still checked
+     * below.
+     */
     realsize = size * nmemb;
+    if (conn->size > max_body || realsize > max_body - conn->size) {
+        conn->memory_overflow = true;
+        ogs_error("Payload too large : conn->size[%zu], realsize[%zu]",
+                    conn->size, realsize);
+        return 0;
+    }
+
     ptr = ogs_realloc(conn->memory, conn->size + realsize + 1);
     if(!ptr) {
         conn->memory_overflow = true;
@@ -970,7 +1031,7 @@ static void sock_set(sockinfo_t *sockinfo, curl_socket_t s,
     sockinfo->easy = e;
 
     sockinfo->poll = ogs_pollset_add(
-            ogs_app()->pollset, kind, s, event_cb, sockinfo);
+            ogs_runtime()->pollset, kind, s, event_cb, sockinfo);
     ogs_assert(sockinfo->poll);
 }
 

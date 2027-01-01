@@ -28,8 +28,33 @@
 extern "C" {
 #endif
 
+/*
+ * Find the session of a DNN, for the PCF and PCRF. Look in this order, and use
+ * only the first that has the subscriber:
+ *
+ *   1. The policies in policy_file or in the configuration of the NF
+ *   2. subscriber_file
+ *   3. MongoDB
+ *
+ * The PCRF has neither a PLMN nor a slice, and passes NULL for plmn_id and
+ * s_nssai. session_data must be initialized. The caller frees it with
+ * OGS_SESSION_DATA_FREE(), also on failure.
+ */
 int ogs_dbi_session_data(
-        const char *supi, const ogs_s_nssai_t *s_nssai, const char *dnn,
+        const char *supi, const ogs_plmn_id_t *plmn_id,
+        const ogs_s_nssai_t *s_nssai, const char *dnn,
+        ogs_session_data_t *session_data);
+
+/*
+ * Read the session that iter points to, which is an entry of slice.session in
+ * a subscriber document. supi is only for the logs. If pre_emption_required,
+ * a PCC rule without its pre-emption capability or vulnerability is an error.
+ *
+ * session_data must be initialized. The caller frees it with
+ * OGS_SESSION_DATA_FREE(), also on failure.
+ */
+int ogs_dbi_parse_session_data(const bson_iter_t *iter,
+        const char *supi, const char *dnn, bool pre_emption_required,
         ogs_session_data_t *session_data);
 
 #ifdef __cplusplus

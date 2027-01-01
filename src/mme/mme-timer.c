@@ -28,7 +28,7 @@ static mme_timer_cfg_t g_mme_timer_cfg[MAX_NUM_OF_MME_TIMER] = {
 
     /* DETACH REQUEST sent */
     [MME_TIMER_T3422] =
-        { .have = true, .max_count = 4, .duration = ogs_time_from_sec(3) },
+        { .have = true, .max_count = 4, .duration = ogs_time_from_sec(6) },
 
     /* ATTACH ACCEPT sent
      * TRACKING AREA UPDATE ACCEPT sent with GUTI
@@ -40,11 +40,11 @@ static mme_timer_cfg_t g_mme_timer_cfg[MAX_NUM_OF_MME_TIMER] = {
     /* AUTHENTICATION REQUEST sent
      * SECURITY MODE COMMAND sent */
     [MME_TIMER_T3460] =
-        { .have = true, .max_count = 4, .duration = ogs_time_from_sec(3) },
+        { .have = true, .max_count = 4, .duration = ogs_time_from_sec(6) },
 
     /* IDENTITY REQUEST sent */
     [MME_TIMER_T3470] =
-        { .have = true, .max_count = 4, .duration = ogs_time_from_sec(3) },
+        { .have = true, .max_count = 4, .duration = ogs_time_from_sec(6) },
 
     /* ESM INFORMATION REQUEST sent */
     [MME_TIMER_T3489] =
@@ -115,7 +115,7 @@ void mme_timer_s1_delayed_send(void *data)
 
     e->timer_id = MME_TIMER_S1_DELAYED_SEND;
 
-    rv = ogs_queue_push(ogs_app()->queue, e);
+    rv = ogs_queue_push(ogs_runtime()->queue, e);
     if (rv != OGS_OK) {
         ogs_error("ogs_queue_push() failed:%d", (int)rv);
         ogs_timer_delete(e->timer);
@@ -135,7 +135,7 @@ static void emm_timer_event_send(mme_timer_e timer_id, void *data)
     e->timer_id = timer_id;
     e->mme_ue_id = OGS_POINTER_TO_UINT(data);
 
-    rv = ogs_queue_push(ogs_app()->queue, e);
+    rv = ogs_queue_push(ogs_runtime()->queue, e);
     if (rv != OGS_OK) {
         ogs_error("ogs_queue_push() failed:%d", (int)rv);
         mme_event_free(e);
@@ -182,7 +182,7 @@ static void esm_timer_event_send(mme_timer_e timer_id, void *data)
     e->timer_id = timer_id;
     e->bearer_id = OGS_POINTER_TO_UINT(data);
 
-    rv = ogs_queue_push(ogs_app()->queue, e);
+    rv = ogs_queue_push(ogs_runtime()->queue, e);
     if (rv != OGS_OK) {
         ogs_error("ogs_queue_push() failed:%d", (int)rv);
         mme_event_free(e);
@@ -204,7 +204,7 @@ void mme_timer_sgs_cli_conn_to_srv(void *data)
     e->timer_id = MME_TIMER_SGS_CLI_CONN_TO_SRV;
     e->vlr = data;
 
-    rv = ogs_queue_push(ogs_app()->queue, e);
+    rv = ogs_queue_push(ogs_runtime()->queue, e);
     if (rv != OGS_OK) {
         ogs_error("ogs_queue_push() failed:%d", (int)rv);
         mme_event_free(e);
@@ -223,7 +223,7 @@ void mme_timer_s1_holding_timer_expire(void *data)
     e->timer_id = MME_TIMER_S1_HOLDING;
     e->enb_ue_id = OGS_POINTER_TO_UINT(data);
 
-    rv = ogs_queue_push(ogs_app()->queue, e);
+    rv = ogs_queue_push(ogs_runtime()->queue, e);
     if (rv != OGS_OK) {
         ogs_error("ogs_queue_push() failed:%d", (int)rv);
         mme_event_free(e);
@@ -242,7 +242,7 @@ void mme_timer_s11_holding_timer_expire(void *data)
     e->timer_id = MME_TIMER_S11_HOLDING;
     e->sgw_ue_id = OGS_POINTER_TO_UINT(data);
 
-    rv = ogs_queue_push(ogs_app()->queue, e);
+    rv = ogs_queue_push(ogs_runtime()->queue, e);
     if (rv != OGS_OK) {
         ogs_error("ogs_queue_push() failed:%d", (int)rv);
         mme_event_free(e);
@@ -261,7 +261,7 @@ void mme_timer_gn_holding_timer_expire(void *data)
     e->timer_id = MME_TIMER_GN_HOLDING;
     e->mme_ue_id = OGS_POINTER_TO_UINT(data);
 
-    rv = ogs_queue_push(ogs_app()->queue, e);
+    rv = ogs_queue_push(ogs_runtime()->queue, e);
     if (rv != OGS_OK) {
         ogs_error("ogs_queue_push() failed:%d", (int)rv);
         mme_event_free(e);

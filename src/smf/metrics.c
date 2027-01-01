@@ -1,4 +1,4 @@
-#include "ogs-app.h"
+#include "ogs-runtime.h"
 #include "context.h"
 
 #include "metrics.h"
@@ -160,6 +160,7 @@ const char *labels_gtp_node[] = {
         .labels = labels_gtp_node, \
     },
 ogs_metrics_spec_t *smf_metrics_spec_gtp_node[_SMF_METR_GTP_NODE_MAX];
+ogs_hash_t *metrics_hash_gtp_node = NULL;   /* hash table for ADDR label */
 smf_metrics_spec_def_t smf_metrics_spec_def_gtp_node[_SMF_METR_GTP_NODE_MAX] = {
 /* Global Counters: */
 SMF_METR_GTP_NODE_CTR_ENTRY(
@@ -187,15 +188,51 @@ SMF_METR_GTP_NODE_CTR_ENTRY(
     "gtp_node_s5c_rx_deletesession",
     "Received GTPv2C DeleteSessionRequest messages")
 };
-int smf_metrics_init_inst_gtp_node(ogs_metrics_inst_t **inst, const char *addr)
+void smf_metrics_init_gtp_node(void);
+typedef struct smf_metric_key_gtp_node_s {
+    char                        addr[OGS_ADDRSTRLEN];
+    smf_metric_type_gtp_node_t  t;
+} smf_metric_key_gtp_node_t;
+
+void smf_metrics_init_gtp_node(void)
 {
-    return smf_metrics_init_inst(inst,
-                smf_metrics_spec_gtp_node, _SMF_METR_GTP_NODE_MAX,
-                smf_metrics_spec_def_gtp_node->num_labels, (const char *[]){ addr });
+    metrics_hash_gtp_node = ogs_hash_make();
+    ogs_assert(metrics_hash_gtp_node);
 }
-int smf_metrics_free_inst_gtp_node(ogs_metrics_inst_t **inst)
+
+/*
+ * Count a message from a GTP-C peer. The label is the IP address of the peer,
+ * so all ports of the same peer are counted together.
+ *
+ * The pool of ogs_gtp_node_t limits the number of addresses.
+ */
+void smf_metrics_inst_gtp_node_inc(
+    ogs_gtp_node_t *gnode, smf_metric_type_gtp_node_t t)
 {
-    return smf_metrics_free_inst(inst, _SMF_METR_GTP_NODE_MAX);
+    ogs_metrics_inst_t *metrics = NULL;
+    smf_metric_key_gtp_node_t gtp_node_key;
+
+    ogs_assert(gnode);
+
+    memset(&gtp_node_key, 0, sizeof(gtp_node_key));
+
+    OGS_ADDR(&gnode->addr, gtp_node_key.addr);
+    gtp_node_key.t = t;
+
+    metrics = ogs_hash_get(metrics_hash_gtp_node,
+            &gtp_node_key, sizeof(gtp_node_key));
+
+    if (!metrics) {
+        metrics = ogs_metrics_inst_new(smf_metrics_spec_gtp_node[t],
+                smf_metrics_spec_def_gtp_node->num_labels,
+                (const char *[]){ gtp_node_key.addr });
+
+        ogs_assert(metrics);
+        ogs_hash_set(metrics_hash_gtp_node,
+                &gtp_node_key, sizeof(gtp_node_key), metrics);
+    }
+
+    ogs_metrics_inst_inc(metrics);
 }
 
 /* BY SLICE */
@@ -255,26 +292,25 @@ void smf_metrics_inst_by_slice_add(ogs_plmn_id_t *plmn,
         ogs_s_nssai_t *snssai, smf_metric_type_by_slice_t t, int val)
 {
     ogs_metrics_inst_t *metrics = NULL;
-    smf_metric_key_by_slice_t *slice_key;
+    smf_metric_key_by_slice_t slice_key;
 
-    slice_key = ogs_calloc(1, sizeof(*slice_key));
-    ogs_assert(slice_key);
+    memset(&slice_key, 0, sizeof(slice_key));
 
     if (plmn) {
-        slice_key->plmn_id = *plmn;
+        slice_key.plmn_id = *plmn;
     }
 
     if (snssai) {
-        slice_key->snssai = *snssai;
+        slice_key.snssai = *snssai;
     } else {
-        slice_key->snssai.sst = 0;
-        slice_key->snssai.sd.v = OGS_S_NSSAI_NO_SD_VALUE;
+        slice_key.snssai.sst = 0;
+        slice_key.snssai.sd.v = OGS_S_NSSAI_NO_SD_VALUE;
     }
 
-    slice_key->t = t;
+    slice_key.t = t;
 
     metrics = ogs_hash_get(metrics_hash_by_slice,
-            slice_key, sizeof(*slice_key));
+            &slice_key, sizeof(slice_key));
 
     if (!metrics) {
         char plmn_id[OGS_PLMNIDSTRLEN] = "";
@@ -282,6 +318,20 @@ void smf_metrics_inst_by_slice_add(ogs_plmn_id_t *plmn,
 
         if (plmn) {
             ogs_plmn_id_to_string(plmn, plmn_id);
+        }
+
+        /*
+         * Bound the lifetime series count shared by all per-slice metrics.
+         * Existing counters and gauges must remain updatable at the limit.
+         */
+        if (ogs_hash_count(metrics_hash_by_slice) >=
+                OGS_METRICS_MAX_SERIES_PER_HASH) {
+            ogs_debug("Too many SMF per-slice metric series [%u:%d] - "
+                    "ignore [PLMN_ID:%s,SST:%d,SD:0x%x,TYPE:%d]",
+                    ogs_hash_count(metrics_hash_by_slice),
+                    OGS_METRICS_MAX_SERIES_PER_HASH, plmn_id,
+                    slice_key.snssai.sst, slice_key.snssai.sd.v, t);
+            return;
         }
 
         if (snssai) {
@@ -296,12 +346,18 @@ void smf_metrics_inst_by_slice_add(ogs_plmn_id_t *plmn,
 
         ogs_assert(metrics);
         ogs_hash_set(metrics_hash_by_slice,
-                slice_key, sizeof(*slice_key), metrics);
+                &slice_key, sizeof(slice_key), metrics);
+
+        /* This table only grows, so reaching the limit is a one-time event. */
+        if (ogs_hash_count(metrics_hash_by_slice) ==
+                OGS_METRICS_MAX_SERIES_PER_HASH) {
+            ogs_warn("Maximum SMF per-slice metric series reached [%d]; "
+                    "new series will be ignored",
+                    OGS_METRICS_MAX_SERIES_PER_HASH);
+        }
 
         if (s_nssai)
             ogs_free(s_nssai);
-    } else {
-        ogs_free(slice_key);
     }
 
     ogs_metrics_inst_add(metrics, val);
@@ -355,27 +411,26 @@ void smf_metrics_inst_by_5qi_add(ogs_plmn_id_t *plmn,
         smf_metric_type_by_5qi_t t, int val)
 {
     ogs_metrics_inst_t *metrics = NULL;
-    smf_metric_key_by_5qi_t *fiveqi_key;
+    smf_metric_key_by_5qi_t fiveqi_key;
 
-    fiveqi_key = ogs_calloc(1, sizeof(*fiveqi_key));
-    ogs_assert(fiveqi_key);
+    memset(&fiveqi_key, 0, sizeof(fiveqi_key));
 
     if (plmn) {
-        fiveqi_key->plmn_id = *plmn;
+        fiveqi_key.plmn_id = *plmn;
     }
 
     if (snssai) {
-        fiveqi_key->snssai = *snssai;
+        fiveqi_key.snssai = *snssai;
     } else {
-        fiveqi_key->snssai.sst = 0;
-        fiveqi_key->snssai.sd.v = OGS_S_NSSAI_NO_SD_VALUE;
+        fiveqi_key.snssai.sst = 0;
+        fiveqi_key.snssai.sd.v = OGS_S_NSSAI_NO_SD_VALUE;
     }
 
-    fiveqi_key->fiveqi = fiveqi;
-    fiveqi_key->t = t;
+    fiveqi_key.fiveqi = fiveqi;
+    fiveqi_key.t = t;
 
     metrics = ogs_hash_get(metrics_hash_by_5qi,
-            fiveqi_key, sizeof(*fiveqi_key));
+            &fiveqi_key, sizeof(fiveqi_key));
 
     if (!metrics) {
         char plmn_id[OGS_PLMNIDSTRLEN] = "";
@@ -384,6 +439,21 @@ void smf_metrics_inst_by_5qi_add(ogs_plmn_id_t *plmn,
 
         if (plmn) {
             ogs_plmn_id_to_string(plmn, plmn_id);
+        }
+
+        /*
+         * Bound the lifetime series count shared by all per-5QI metrics.
+         * Existing gauges must remain updatable at the limit.
+         */
+        if (ogs_hash_count(metrics_hash_by_5qi) >=
+                OGS_METRICS_MAX_SERIES_PER_HASH) {
+            ogs_debug("Too many SMF per-5QI metric series [%u:%d] - "
+                    "ignore [PLMN_ID:%s,SST:%d,SD:0x%x,5QI:%d,TYPE:%d]",
+                    ogs_hash_count(metrics_hash_by_5qi),
+                    OGS_METRICS_MAX_SERIES_PER_HASH, plmn_id,
+                    fiveqi_key.snssai.sst, fiveqi_key.snssai.sd.v,
+                    fiveqi, t);
+            return;
         }
 
         if (snssai) {
@@ -400,12 +470,18 @@ void smf_metrics_inst_by_5qi_add(ogs_plmn_id_t *plmn,
 
         ogs_assert(metrics);
         ogs_hash_set(metrics_hash_by_5qi,
-                fiveqi_key, sizeof(*fiveqi_key), metrics);
+                &fiveqi_key, sizeof(fiveqi_key), metrics);
+
+        /* This table only grows, so reaching the limit is a one-time event. */
+        if (ogs_hash_count(metrics_hash_by_5qi) ==
+                OGS_METRICS_MAX_SERIES_PER_HASH) {
+            ogs_warn("Maximum SMF per-5QI metric series reached [%d]; "
+                    "new series will be ignored",
+                    OGS_METRICS_MAX_SERIES_PER_HASH);
+        }
 
         if (s_nssai)
             ogs_free(s_nssai);
-    } else {
-        ogs_free(fiveqi_key);
     }
 
     ogs_metrics_inst_add(metrics, val);
@@ -459,16 +535,15 @@ void smf_metrics_inst_by_cause_add(int cause,
         smf_metric_type_by_cause_t t, int val)
 {
     ogs_metrics_inst_t *metrics = NULL;
-    smf_metric_key_by_cause_t *cause_key;
+    smf_metric_key_by_cause_t cause_key;
 
-    cause_key = ogs_calloc(1, sizeof(*cause_key));
-    ogs_assert(cause_key);
+    memset(&cause_key, 0, sizeof(cause_key));
 
-    cause_key->cause = cause;
-    cause_key->t = t;
+    cause_key.cause = cause;
+    cause_key.t = t;
 
     metrics = ogs_hash_get(metrics_hash_by_cause,
-            cause_key, sizeof(*cause_key));
+            &cause_key, sizeof(cause_key));
 
     if (!metrics) {
         char cause_str[4];
@@ -480,9 +555,7 @@ void smf_metrics_inst_by_cause_add(int cause,
 
         ogs_assert(metrics);
         ogs_hash_set(metrics_hash_by_cause,
-                cause_key, sizeof(*cause_key), metrics);
-    } else {
-        ogs_free(cause_key);
+                &cause_key, sizeof(cause_key), metrics);
     }
 
     ogs_metrics_inst_add(metrics, val);
@@ -512,6 +585,7 @@ void smf_metrics_init(void)
             smf_metrics_spec_def_by_cause, _SMF_METR_BY_CAUSE_MAX);
 
     smf_metrics_init_inst_global();
+    smf_metrics_init_gtp_node();
     smf_metrics_init_by_slice();
     smf_metrics_init_by_5qi();
     smf_metrics_init_by_cause();
@@ -519,53 +593,18 @@ void smf_metrics_init(void)
 
 void smf_metrics_final(void)
 {
-    ogs_hash_index_t *hi;
-
-    if (metrics_hash_by_slice) {
-        for (hi = ogs_hash_first(metrics_hash_by_slice); hi; hi = ogs_hash_next(hi)) {
-            smf_metric_key_by_slice_t *key =
-                (smf_metric_key_by_slice_t *)ogs_hash_this_key(hi);
-            //void *val = ogs_hash_this_val(hi);
-
-            ogs_hash_set(metrics_hash_by_slice, key, sizeof(*key), NULL);
-
-            ogs_free(key);
-            /* don't free val (metric itself) -
-             * it will be free'd by ogs_metrics_context_final() */
-            //ogs_free(val);
-        }
+    /*
+     * The hashes release their own keys. Their values, the metrics,
+     * are freed by ogs_metrics_context_final().
+     */
+    if (metrics_hash_gtp_node)
+        ogs_hash_destroy(metrics_hash_gtp_node);
+    if (metrics_hash_by_slice)
         ogs_hash_destroy(metrics_hash_by_slice);
-    }
-    if (metrics_hash_by_5qi) {
-        for (hi = ogs_hash_first(metrics_hash_by_5qi); hi; hi = ogs_hash_next(hi)) {
-            smf_metric_key_by_5qi_t *key =
-                (smf_metric_key_by_5qi_t *)ogs_hash_this_key(hi);
-            //void *val = ogs_hash_this_val(hi);
-
-            ogs_hash_set(metrics_hash_by_5qi, key, sizeof(*key), NULL);
-
-            ogs_free(key);
-            /* don't free val (metric itself) -
-             * it will be free'd by ogs_metrics_context_final() */
-            //ogs_free(val);
-        }
+    if (metrics_hash_by_5qi)
         ogs_hash_destroy(metrics_hash_by_5qi);
-    }
-    if (metrics_hash_by_cause) {
-        for (hi = ogs_hash_first(metrics_hash_by_cause); hi; hi = ogs_hash_next(hi)) {
-            smf_metric_key_by_cause_t *key =
-                (smf_metric_key_by_cause_t *)ogs_hash_this_key(hi);
-            //void *val = ogs_hash_this_val(hi);
-
-            ogs_hash_set(metrics_hash_by_cause, key, sizeof(*key), NULL);
-
-            ogs_free(key);
-            /* don't free val (metric itself) -
-             * it will be free'd by ogs_metrics_context_final() */
-            //ogs_free(val);
-        }
+    if (metrics_hash_by_cause)
         ogs_hash_destroy(metrics_hash_by_cause);
-    }
 
     ogs_metrics_context_final();
 }

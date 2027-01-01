@@ -27,7 +27,8 @@ int amf_npcf_am_policy_control_handle_create(
 {
     int r, rv;
 
-    uint64_t supported_features;
+    uint64_t supported_features = 0;
+    ogs_bitrate_t ue_ambr = { 0, 0 };
 
     OpenAPI_policy_association_t *PolicyAssociation = NULL;
     OpenAPI_lnode_t *node = NULL;
@@ -72,6 +73,23 @@ int amf_npcf_am_policy_control_handle_create(
 
     if (!PolicyAssociation->supp_feat) {
         ogs_error("No suppFeat");
+        r = nas_5gs_send_gmm_reject_from_sbi(
+                amf_ue, OGS_SBI_HTTP_STATUS_INTERNAL_SERVER_ERROR);
+        ogs_expect(r == OGS_OK);
+        ogs_assert(r != OGS_ERROR);
+        return OGS_ERROR;
+    }
+
+    /*
+     * Issue #5327: validate UE-AMBR before the policy association is
+     * stored. A malformed rate such as "nan Mbps" used to be stored as is,
+     * and the NGAP encoder failed on it later.
+     */
+    if (PolicyAssociation->ue_ambr &&
+        !ogs_sbi_parse_ambr(&ue_ambr,
+            PolicyAssociation->ue_ambr->uplink,
+            PolicyAssociation->ue_ambr->downlink)) {
+        ogs_error("[%s] Invalid UE-AMBR in PolicyAssociation", amf_ue->supi);
         r = nas_5gs_send_gmm_reject_from_sbi(
                 amf_ue, OGS_SBI_HTTP_STATUS_INTERNAL_SERVER_ERROR);
         ogs_expect(r == OGS_OK);
@@ -149,24 +167,23 @@ int amf_npcf_am_policy_control_handle_create(
     PCF_AM_POLICY_STORE(amf_ue, header.uri, message.h.resource.component[1]);
 
     /* SBI Features */
-    supported_features = ogs_uint64_from_string_hexadecimal(
-            PolicyAssociation->supp_feat);
+    /* An invalid value leaves 0, so no optional feature is used */
+    if (ogs_sbi_supported_features_from_string(
+                &supported_features, PolicyAssociation->supp_feat) == false)
+        ogs_error("Invalid PolicyAssociation->suppFeat [%s]",
+                PolicyAssociation->supp_feat);
     amf_ue->am_policy_control_features &= supported_features;
 
     OpenAPI_list_for_each(PolicyAssociation->triggers, node) {
         if (node->data) {
             OpenAPI_request_trigger_e trigger = (intptr_t)node->data;
-            OpenAPI_ambr_t *UeAmbr = NULL;
 
             switch (trigger) {
             case OpenAPI_request_trigger_UE_AMBR_CH:
-                UeAmbr = PolicyAssociation->ue_ambr;
-                if (UeAmbr) {
-                    amf_ue->ue_ambr.uplink =
-                        ogs_sbi_bitrate_from_string(UeAmbr->uplink);
-                    amf_ue->ue_ambr.downlink =
-                        ogs_sbi_bitrate_from_string(UeAmbr->downlink);
-                }
+                /* Parsed and validated above */
+                if (PolicyAssociation->ue_ambr)
+                    memcpy(&amf_ue->ue_ambr, &ue_ambr,
+                            sizeof(amf_ue->ue_ambr));
                 break;
             default:
                 ogs_error("Not implemented [%d]", trigger);

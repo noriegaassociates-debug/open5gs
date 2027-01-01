@@ -34,8 +34,15 @@ struct sess_state {
 
     int server_assignment_type;
 
+    bool record_uaa;
+
     struct timespec ts; /* Time of sending the message */
 };
+
+/* Answer to the last test_cx_send_uar_with_user_name() */
+bool test_cx_uaa_received;
+bool test_cx_uaa_experimental;
+uint32_t test_cx_uaa_result_code;
 
 static struct disp_hdl *hdl_cx_fb = NULL; 
 
@@ -74,7 +81,26 @@ static int test_cx_fb_cb(struct msg **msg, struct avp *avp,
     return ENOTSUP;
 }
 
+static void cx_send_uar(test_ue_t *test_ue, const char *user_name);
+
 void test_cx_send_uar(test_ue_t *test_ue, int id_type)
+{
+    cx_send_uar(test_ue, NULL);
+}
+
+/* Send a UAR with the given User-Name and record the answer only */
+void test_cx_send_uar_with_user_name(test_ue_t *test_ue, const char *user_name)
+{
+    ogs_assert(user_name);
+
+    test_cx_uaa_received = false;
+    test_cx_uaa_experimental = false;
+    test_cx_uaa_result_code = 0;
+
+    cx_send_uar(test_ue, user_name);
+}
+
+static void cx_send_uar(test_ue_t *test_ue, const char *user_name)
 {
     int ret;
 
@@ -97,6 +123,7 @@ void test_cx_send_uar(test_ue_t *test_ue, int id_type)
     ogs_assert(sess_data);
 
     sess_data->test_ue = test_ue;
+    sess_data->record_uaa = user_name ? true : false;
 
     /* Create the request */
     ret = fd_msg_new(ogs_diam_cx_cmd_uar, MSGFL_ALLOC_ETEID, &req);
@@ -134,7 +161,7 @@ void test_cx_send_uar(test_ue_t *test_ue, int id_type)
     /* Set the Destination-Host AVP */
     ret = fd_msg_avp_new(ogs_diam_destination_host, 0, &avp);
     ogs_assert(ret == 0);
-    val.os.data = TEST_HSS_IDENTITY;
+    val.os.data = (uint8_t *)TEST_HSS_IDENTITY;
     val.os.len  = strlen(TEST_HSS_IDENTITY);
     ret = fd_msg_avp_setvalue(avp, &val);
     ogs_assert(ret == 0);
@@ -154,8 +181,11 @@ void test_cx_send_uar(test_ue_t *test_ue, int id_type)
     /* Set the User-Name AVP */
     if (sess_data->user_name)
         ogs_free(sess_data->user_name);
-    sess_data->user_name =
-        ogs_msprintf("%s@%s", test_ue->imsi, fd_g_config->cnf_diamrlm);
+    if (user_name)
+        sess_data->user_name = ogs_strdup(user_name);
+    else
+        sess_data->user_name = ogs_msprintf("%s@%s",
+                test_ue->imsi, fd_g_config->cnf_diamrlm);
     ogs_assert(sess_data->user_name);
 
     ret = fd_msg_avp_new(ogs_diam_user_name, 0, &avp);
@@ -297,6 +327,22 @@ static void test_cx_uaa_cb(void *data, struct msg **msg)
         }
     }
 
+    if (sess_data->record_uaa) {
+        /* Check both AVPs even when Result-Code was found above. */
+        ret = fd_msg_search_avp(*msg, ogs_diam_experimental_result, &avp);
+        ogs_assert(ret == 0);
+        test_cx_uaa_experimental = (avp != NULL);
+        test_cx_uaa_result_code = (err || exp_err) ? result_code : 0;
+        test_cx_uaa_received = true;
+
+        ret = fd_msg_free(*msg);
+        ogs_assert(ret == 0);
+        *msg = NULL;
+
+        state_cleanup(sess_data, NULL, NULL);
+        return;
+    }
+
     ogs_assert(!err && exp_err);
 
     /* Free the message */
@@ -403,7 +449,7 @@ static void test_cx_send_mar(struct sess_state *sess_data)
     /* Set the Destination-Host AVP */
     ret = fd_msg_avp_new(ogs_diam_destination_host, 0, &avp);
     ogs_assert(ret == 0);
-    val.os.data = TEST_HSS_IDENTITY;
+    val.os.data = (uint8_t *)TEST_HSS_IDENTITY;
     val.os.len  = strlen(TEST_HSS_IDENTITY);
     ret = fd_msg_avp_setvalue(avp, &val);
     ogs_assert(ret == 0);
@@ -729,7 +775,7 @@ static void test_cx_send_sar(struct sess_state *sess_data)
     /* Set the Destination-Host AVP */
     ret = fd_msg_avp_new(ogs_diam_destination_host, 0, &avp);
     ogs_assert(ret == 0);
-    val.os.data = TEST_HSS_IDENTITY;
+    val.os.data = (uint8_t *)TEST_HSS_IDENTITY;
     val.os.len  = strlen(TEST_HSS_IDENTITY);
     ret = fd_msg_avp_setvalue(avp, &val);
     ogs_assert(ret == 0);
@@ -1010,7 +1056,7 @@ static void test_cx_send_lir(struct sess_state *sess_data)
     /* Set the Destination-Host AVP */
     ret = fd_msg_avp_new(ogs_diam_destination_host, 0, &avp);
     ogs_assert(ret == 0);
-    val.os.data = TEST_HSS_IDENTITY;
+    val.os.data = (uint8_t *)TEST_HSS_IDENTITY;
     val.os.len  = strlen(TEST_HSS_IDENTITY);
     ret = fd_msg_avp_setvalue(avp, &val);
     ogs_assert(ret == 0);
@@ -1030,7 +1076,7 @@ static void test_cx_send_lir(struct sess_state *sess_data)
     /* Set the Public-Identity AVP */
     ret = fd_msg_avp_new(ogs_diam_cx_public_identity, 0, &avp);
     ogs_assert(ret == 0);
-    public_identity = ogs_msprintf("tel:%s", TEST_ADDITIONAL_MSISDN);
+    public_identity = ogs_msprintf("tel:+%s", TEST_ADDITIONAL_MSISDN);
     ogs_assert(public_identity);
     val.os.data = (uint8_t *)public_identity;
     val.os.len = strlen(public_identity);
